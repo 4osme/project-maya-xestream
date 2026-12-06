@@ -1,9 +1,14 @@
 #include "qwen4_engine.hpp"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <iostream>
+#include <numeric>
+#include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -37,6 +42,87 @@ std::vector<std::uint32_t> parse_tokens(std::string_view value) {
     std::vector<std::uint32_t> out;
     for (auto v : numbers(value)) out.push_back(static_cast<std::uint32_t>(v));
     return out;
+}
+
+std::uint32_t sample_logits(const std::vector<float>& logits, float temperature,
+                            float top_p, std::size_t top_k, std::mt19937_64& rng) {
+    if (temperature <= 0.0f) return qwen4::greedy_token(logits);
+    const std::size_t n = logits.size();
+    const float inv_t = 1.0f / temperature;
+    // Fast path: collect finite candidates, apply top_k then top_p (nucleus)
+    std::vector<std::pair<float, std::uint32_t>> cand;
+    if (top_k > 0 && top_k < n) {
+        cand.resize(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            cand[i] = {std::isfinite(logits[i]) ? logits[i] : -1e30f, static_cast<std::uint32_t>(i)};
+        }
+        std::nth_element(cand.begin(), cand.begin() + top_k, cand.end(),
+                         [](const auto& a, const auto& b) { return a.first > b.first; });
+        cand.resize(top_k);
+        std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    } else if (top_p > 0.0f && top_p < 1.0f) {
+        // Compute max logit first and skip negligible tails (< max - 25*T) before sorting
+        float max_l = -1e30f;
+        for (float v : logits) if (std::isfinite(v) && v > max_l) max_l = v;
+        const float cutoff = max_l - 25.0f * temperature;
+        cand.reserve(1024);
+        for (std::size_t i = 0; i < n; ++i) {
+            if (std::isfinite(logits[i]) && logits[i] >= cutoff) {
+                cand.emplace_back(logits[i], static_cast<std::uint32_t>(i));
+            }
+        }
+        std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    } else {
+        // Full softmax sampling (temperature=1.0, top_p=1.0, top_k=0 — ISTA-DASLab exact setting)
+        float max_l = -1e30f;
+        for (float v : logits) if (std::isfinite(v) && v > max_l) max_l = v;
+        std::vector<double> probs(n);
+        double sum = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            const double p = std::isfinite(logits[i]) ? std::exp(static_cast<double>(logits[i] - max_l) * inv_t) : 0.0;
+            probs[i] = p;
+            sum += p;
+        }
+        if (!(sum > 0.0)) return qwen4::greedy_token(logits);
+        std::uniform_real_distribution<double> dist(0.0, sum);
+        double r = dist(rng);
+        for (std::size_t i = 0; i < n; ++i) {
+            r -= probs[i];
+            if (r <= 0.0) return static_cast<std::uint32_t>(i);
+        }
+        return static_cast<std::uint32_t>(n - 1);
+    }
+
+    if (cand.empty()) return qwen4::greedy_token(logits);
+    const float max_l = cand[0].first;
+    std::vector<double> probs(cand.size());
+    double sum = 0.0;
+    for (std::size_t i = 0; i < cand.size(); ++i) {
+        probs[i] = std::exp(static_cast<double>(cand[i].first - max_l) * inv_t);
+        sum += probs[i];
+    }
+    if (top_p > 0.0f && top_p < 1.0f && sum > 0.0) {
+        double cum = 0.0;
+        std::size_t keep = cand.size();
+        for (std::size_t i = 0; i < cand.size(); ++i) {
+            cum += probs[i] / sum;
+            if (cum >= static_cast<double>(top_p)) {
+                keep = i + 1;
+                break;
+            }
+        }
+        probs.resize(keep);
+        cand.resize(keep);
+        sum = std::accumulate(probs.begin(), probs.end(), 0.0);
+    }
+    if (!(sum > 0.0)) return cand[0].second;
+    std::uniform_real_distribution<double> dist(0.0, sum);
+    double r = dist(rng);
+    for (std::size_t i = 0; i < probs.size(); ++i) {
+        r -= probs[i];
+        if (r <= 0.0) return cand[i].second;
+    }
+    return cand.back().second;
 }
 
 void help() {
@@ -204,6 +290,67 @@ int main(int argc, char** argv) try {
                     if (s + 1 < max_tok) tok = engine.decode_greedy(0, tok);
                 }
                 std::cout << '\n' << std::flush;
+            } else if (head_sv.starts_with("SAMPLE ")) {
+                // SAMPLE <max_tokens> <temp> <top_p> <top_k> <seed> <stop_csv_or_none> | <tok_csv>
+                std::istringstream iss(std::string(head_sv.substr(7)));
+                std::size_t max_tok = 16;
+                float temp = 0.0f, top_p = 1.0f;
+                std::size_t top_k = 0;
+                std::uint64_t seed = 42;
+                std::string stop_csv;
+                iss >> max_tok >> temp >> top_p >> top_k >> seed >> stop_csv;
+                std::vector<std::uint32_t> stops;
+                if (!stop_csv.empty() && stop_csv != "-") {
+                    stops = parse_tokens(stop_csv);
+                }
+                auto is_stop = [&](std::uint32_t id) {
+                    return std::find(stops.begin(), stops.end(), id) != stops.end();
+                };
+                auto lg = run_prefill(tok_prompt);
+                std::size_t emitted = 0;
+                const char* finish_reason = "length";
+                if (temp <= 0.0f && engine.mtp_enabled()) {
+                    std::uint32_t expected = qwen4::greedy_token(lg);
+                    while (emitted < max_tok) {
+                        if (is_stop(expected)) { finish_reason = "stop"; break; }
+                        if (emitted + 1 == max_tok) {
+                            std::cout << "T " << expected << '\n' << std::flush;
+                            ++emitted;
+                            break;
+                        }
+                        auto step = engine.decode_speculative_greedy(0, expected);
+                        bool stopped = false;
+                        for (auto tok : step.committed) {
+                            if (emitted >= max_tok) break;
+                            if (is_stop(tok)) { finish_reason = "stop"; stopped = true; break; }
+                            std::cout << "T " << tok << '\n' << std::flush;
+                            ++emitted;
+                        }
+                        if (stopped) break;
+                        expected = step.next_token;
+                    }
+                } else if (temp <= 0.0f) {
+                    std::uint32_t tok = qwen4::greedy_token(lg);
+                    while (emitted < max_tok) {
+                        if (is_stop(tok)) { finish_reason = "stop"; break; }
+                        std::cout << "T " << tok << '\n' << std::flush;
+                        ++emitted;
+                        if (emitted < max_tok) tok = engine.decode_greedy(0, tok);
+                    }
+                } else {
+                    std::mt19937_64 rng(seed);
+                    std::uint32_t tok = sample_logits(lg, temp, top_p, top_k, rng);
+                    while (emitted < max_tok) {
+                        if (is_stop(tok)) { finish_reason = "stop"; break; }
+                        std::cout << "T " << tok << '\n' << std::flush;
+                        ++emitted;
+                        if (emitted < max_tok) {
+                            lg = engine.decode(std::array{qwen4::DecodeItem{0, tok}});
+                            tok = sample_logits(lg, temp, top_p, top_k, rng);
+                        }
+                    }
+                }
+                std::cout << "DONE " << tok_prompt.size() << ' ' << emitted << ' ' << finish_reason << '\n' << std::flush;
             } else {
                 std::cout << "ERR\n" << std::flush;
             }
