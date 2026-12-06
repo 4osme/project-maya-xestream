@@ -62,6 +62,7 @@ void help() {
         "  --xmx-dot MODE          subbyte (default: int2/int4/int8 XMX), integer, or bf16\n"
         "  --mixed-projections     allow int2/int4/int8 attention, HC, and shared FFN tensors\n"
         "  --allow-ram-offload     stream cold experts from pinned host RAM when VRAM is tight\n"
+        "  --cpu-cold-experts MODE cold expert mode: auto (default: PCIe vs CPU AVX-VNNI), on, off\n"
         "  --host-mib N            pinned RAM cap for cold experts (default: 65536)\n"
         "  --hot-profile FILE      calibrated 'layer expert count' rows for hot expert pinning\n"
         "  --hot-per-layer N       upper limit on VRAM-resident experts per layer (default: 256)\n"
@@ -101,6 +102,7 @@ int main(int argc, char** argv) try {
         const std::string_view val(argv[++i]);
         if (arg == "--pack") pack = val;
         else if (arg == "--mtp-quant") settings.mtp_quant = std::string(val);
+        else if (arg == "--cpu-cold-experts") settings.cpu_cold_experts = std::string(val);
         else if (arg == "--mtp-steps") {
             const auto v = number(val);
             if (v < 1 || v > 3) throw std::invalid_argument("--mtp-steps must be 1..3");

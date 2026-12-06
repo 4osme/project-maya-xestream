@@ -109,7 +109,7 @@ target_link_libraries(maya-qwen4-gdn-test PRIVATE maya_qwen4_ops)
 add_test(NAME maya-qwen4-gdn COMMAND maya-qwen4-gdn-test)
 set_tests_properties(maya-qwen4-qsa PROPERTIES LABELS "gpu;qwen4")
 
-add_library(maya_qwen4_engine STATIC src/sycl/qwen4_engine.cpp src/sycl/qwen4_sidecar.cpp src/sycl/qwen4_mtp.cpp src/sycl/qwen4_vision.cpp src/sycl/ling_pack.cpp)
+add_library(maya_qwen4_engine STATIC src/sycl/qwen4_engine.cpp src/sycl/qwen4_sidecar.cpp src/sycl/qwen4_mtp.cpp src/sycl/qwen4_vision.cpp src/sycl/cpu_cold_moe.cpp src/sycl/ling_pack.cpp)
 maya_xmx_target(maya_qwen4_engine)
 target_link_libraries(maya_qwen4_engine PUBLIC maya_qwen4_ops)
 

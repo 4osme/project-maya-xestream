@@ -1,4 +1,5 @@
 #include "qwen4_engine.hpp"
+#include "cpu_cold_moe.hpp"
 #include "qwen4_mtp.hpp"
 #include "qwen4_vision.hpp"
 #include "ling_pack.hpp"
@@ -65,12 +66,78 @@ std::array<void*, 3> expert_views(void* base, const Refs& refs) {
 }
 
 using Heat = std::array<std::array<std::uint64_t, expert_count>, layers>;
-Heat load_hot_profile(const std::filesystem::path& file) {
+Heat load_hot_profile(const std::filesystem::path& explicit_file, const std::filesystem::path& pack_root) {
     Heat heat{};
-    if (file.empty()) return heat;
+    std::filesystem::path file = explicit_file;
+    if (file.empty()) {
+        const auto auto_json = pack_root / "hot_experts.json";
+        if (std::filesystem::is_regular_file(auto_json)) {
+            file = auto_json;
+        } else {
+            return heat;
+        }
+    }
     std::ifstream in(file);
+    if (!in.is_open()) {
+        throw std::runtime_error("failed to open Qwen4 hot profile file: " + file.string());
+    }
+    std::stringstream ss;
+    ss << in.rdbuf();
+    const std::string text = ss.str();
+    const auto first_non_ws = text.find_first_not_of(" \t\r\n");
+    if (first_non_ws == std::string::npos) return heat;
+
+    if (text[first_non_ws] == '{') {
+        // Parse hot_experts.json: {"layers": {"0": [2, 3, ...], ...}}
+        const auto layers_pos = text.find("\"layers\"");
+        if (layers_pos == std::string::npos) return heat;
+        std::size_t pos = text.find('{', layers_pos);
+        if (pos == std::string::npos) return heat;
+        ++pos;
+        std::size_t loaded_entries = 0;
+        while (pos < text.size()) {
+            const auto q1 = text.find('"', pos);
+            if (q1 == std::string::npos) break;
+            const auto q2 = text.find('"', q1 + 1);
+            if (q2 == std::string::npos) break;
+            const std::string key = text.substr(q1 + 1, q2 - q1 - 1);
+            const auto lb = text.find('[', q2 + 1);
+            const auto rb = (lb != std::string::npos) ? text.find(']', lb + 1) : std::string::npos;
+            if (lb == std::string::npos || rb == std::string::npos) break;
+            std::size_t l = layers;
+            try { l = static_cast<std::size_t>(std::stoul(key)); } catch (...) { l = layers; }
+            if (l < layers) {
+                std::string body = text.substr(lb + 1, rb - lb - 1);
+                std::replace(body.begin(), body.end(), ',', ' ');
+                std::istringstream iss(body);
+                std::size_t e = 0;
+                std::uint64_t rank = 0;
+                while (iss >> e) {
+                    if (e < expert_count) {
+                        heat[l][e] = (10000ull > rank) ? (10000ull - rank) : 1ull;
+                        ++rank;
+                        ++loaded_entries;
+                    }
+                }
+            }
+            pos = rb + 1;
+            const auto next_brace = text.find('}', pos);
+            const auto next_quote = text.find('"', pos);
+            if (next_quote == std::string::npos || (next_brace != std::string::npos && next_brace < next_quote)) {
+                break;
+            }
+        }
+        if (loaded_entries > 0) {
+            std::cerr << "Qwen4 hot_experts profile auto-loaded from " << file
+                      << " (" << loaded_entries << " layer-expert entries)\n";
+        }
+        return heat;
+    }
+
+    std::istringstream lines(text);
     std::string line;
-    while (std::getline(in, line)) {
+    while (std::getline(lines, line)) {
+        if (line.empty()) continue;
         std::size_t l = 0, e = 0;
         std::uint64_t count = 0;
         std::istringstream row(line);
@@ -79,9 +146,6 @@ Heat load_hot_profile(const std::filesystem::path& file) {
             throw std::runtime_error("invalid Qwen4 hot profile row");
         }
         heat[l][e] = count;
-    }
-    if (!in.eof() || !in.is_open()) {
-        throw std::runtime_error("invalid Qwen4 hot profile file");
     }
     return heat;
 }
@@ -681,6 +745,10 @@ struct Lane {
                 }
             }
         }
+        if (allow_offload) {
+            cpu_cold_in = pinned.alloc<float>(8 * hidden);
+            cpu_cold_out = pinned.alloc<float>(2 * 8 * routes * hidden);
+        }
     }
     ~Lane() { copy.wait(); compute.wait(); }
 
@@ -729,6 +797,9 @@ struct Lane {
     std::array<xmx::Activation*, wave_cap> expert_in{};
     std::array<float*, wave_cap> expert_partial{};
     std::array<std::array<void*, 3>, wave_cap> staging{};
+    float *cpu_cold_in{}, *cpu_cold_out{};
+    std::array<Events, 2> cpu_cold_out_ready{};
+    std::size_t cpu_cold_slot = 0;
 };
 
 const float* fp(const Layer& l, Ref t) { return static_cast<const float*>(l.fixed.at(t)); }
@@ -917,10 +988,41 @@ struct Engine::Impl {
                 layer[l].hot.resize(expert_count, !s.allow_ram_offload);
             }
             if (s.allow_ram_offload) {
-                const auto heat = load_hot_profile(s.hot_profile);
-                // Reserve space for embedding/head/sidecar headroom before admitting hot experts.
+                const auto heat = load_hot_profile(s.hot_profile, root);
+                // Reserve space for embedding/head, Vision/MTP sidecars, and Level Zero runtime headroom
+                // so RAM-offload never oversubscribes VRAM even without an explicit --vram-mib cap.
+                std::size_t sidecar_reserve = 0;
+                if (d == 0 && s.enable_vision) {
+                    const auto vis_bin = root / "vision_bf16.bin";
+                    if (std::filesystem::is_regular_file(vis_bin)) {
+                        sidecar_reserve += std::filesystem::file_size(vis_bin) + 64 * mib;
+                    }
+                }
+                if (d + 1 == devices.size() && s.enable_mtp) {
+                    auto mtp_file_bytes = [&](const std::string& stem) -> std::size_t {
+                        const auto p = root / (stem + ".bin");
+                        return std::filesystem::is_regular_file(p) ? std::filesystem::file_size(p) : 0;
+                    };
+                    std::size_t mtp_w_est = 0;
+                    if (s.mtp_quant == "w4") mtp_w_est = mtp_file_bytes("mtp_w4");
+                    else if (s.mtp_quant == "w8") mtp_w_est = mtp_file_bytes("mtp_w8");
+                    else if (s.mtp_quant == "auto") {
+                        mtp_w_est = mtp_file_bytes("mtp_w4");
+                        if (!mtp_w_est) mtp_w_est = mtp_file_bytes("mtp_w8");
+                        if (!mtp_w_est) mtp_w_est = mtp_file_bytes("mtp_bf16");
+                    } else {
+                        mtp_w_est = mtp_file_bytes("mtp_bf16");
+                    }
+                    if (mtp_w_est > 0) {
+                        const std::size_t mtp_kv_est = s.context * (qsa_kv_width * 2 + qsa_kv_heads * 8) + 64 * mib;
+                        const std::size_t mtp_scr_est = s.prefill_batch * 320 * 1024 + 96 * mib;
+                        sidecar_reserve += mtp_w_est + mtp_kv_est + mtp_scr_est;
+                    }
+                }
+                const std::size_t runtime_headroom = s.vram_bytes.empty() ? (1024 * mib) : (256 * mib);
                 const std::size_t reserve = (d == 0 ? embed->bytes : 0) +
-                    (d + 1 == devices.size() ? head->bytes + 128 * mib : 0) + 128 * mib;
+                    (d + 1 == devices.size() ? head->bytes + 128 * mib : 0) +
+                    sidecar_reserve + runtime_headroom;
                 std::size_t left = budgets[d] > lane.vram.allocated() + reserve
                     ? budgets[d] - lane.vram.allocated() - reserve : 0;
                 std::vector<std::tuple<std::uint64_t, std::size_t, std::size_t>> ranked;
@@ -1057,6 +1159,89 @@ struct Engine::Impl {
                       << g.dev_total * to_mib << " MiB (remaining_incl_runtime="
                       << (g.dev_total > accounted ? (g.dev_total - accounted) * to_mib : 0.0) << " MiB)\n";
         }
+
+        // Auto-calibrate PCIe cold-expert DMA vs CPU AVX-VNNI execution when RAM offload is active.
+        if (s.allow_ram_offload && s.cpu_cold_experts != "off") {
+            std::size_t sample_l = layers, sample_e = expert_count;
+            for (std::size_t l = 0; l < layers && sample_l == layers; ++l) {
+                for (std::size_t e = 0; e < expert_count; ++e) {
+                    if (!layer[l].hot[e]) {
+                        const auto b0 = meta[l].experts[e][0]->bits;
+                        if (b0 == 4 || b0 == 8) { sample_l = l; sample_e = e; break; }
+                    }
+                }
+            }
+            if (sample_l < layers) {
+                cpu_cold = std::make_unique<CpuColdMoeExecutor>();
+                if (s.cpu_cold_experts == "on") {
+                    cpu_cold_max_rows = 8;
+                    std::cerr << "Qwen4 cold-expert CPU mode forced ON (avx_vnni="
+                              << (cpu_cold->has_avx_vnni() ? "yes" : "no")
+                              << ", threads=" << cpu_cold->thread_count()
+                              << ", max_rows=" << cpu_cold_max_rows << ")\n";
+                } else if (s.cpu_cold_experts == "auto") {
+                    std::size_t owner = 0;
+                    for (std::size_t d = 0; d < ranges.size(); ++d) {
+                        if (sample_l >= ranges[d].first && sample_l < ranges[d].second) { owner = d; break; }
+                    }
+                    auto& lane = *lanes[owner];
+                    const auto& refs = meta[sample_l].experts[sample_e];
+                    const std::size_t exp_bytes = total_bytes(refs);
+                    const auto& ptrs = layer[sample_l].experts[sample_e];
+
+                    // 1) Measure PCIe H2D bandwidth using 6 cold-expert transfers (1 typical decode layer)
+                    constexpr std::size_t kProbeExps = 6;
+                    double pcie_ms_total = 0.0;
+                    for (int rep = 0; rep < 3; ++rep) {
+                        const auto t0 = Clock::now();
+                        Events evs;
+                        for (std::size_t k = 0; k < kProbeExps; ++k) {
+                            evs.push_back(lane.copy.memcpy(lane.staging[k][0], ptrs[0], exp_bytes));
+                        }
+                        for (auto& ev : evs) ev.wait_and_throw();
+                        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                        if (rep == 2) pcie_ms_total = ms;
+                    }
+                    const double pcie_gbps = (static_cast<double>(kProbeExps * exp_bytes) / 1e9) / (pcie_ms_total * 1e-3);
+
+                    // 2) Measure CPU AVX-VNNI throughput on 6 cold experts in parallel
+                    std::fill_n(lane.cpu_cold_in, hidden, 0.01f);
+                    std::array<CpuColdJob, kProbeExps> probe_jobs{};
+                    for (std::size_t k = 0; k < kProbeExps; ++k) {
+                        probe_jobs[k] = {
+                            static_cast<const std::uint32_t*>(ptrs[0]),
+                            static_cast<const std::uint32_t*>(ptrs[1]),
+                            static_cast<const std::uint32_t*>(ptrs[2]),
+                            static_cast<std::uint8_t>(refs[0]->bits),
+                            static_cast<std::uint8_t>(refs[1]->bits),
+                            static_cast<std::uint8_t>(refs[2]->bits),
+                            lane.cpu_cold_in,
+                            lane.cpu_cold_out + k * hidden,
+                        };
+                    }
+                    cpu_cold->run_batch(probe_jobs, hidden, expert_intermediate); // warm
+                    const auto tc0 = Clock::now();
+                    cpu_cold->run_batch(probe_jobs, hidden, expert_intermediate);
+                    const double cpu_ms_total = std::chrono::duration<double, std::milli>(Clock::now() - tc0).count();
+                    const double cpu_gbps = (static_cast<double>(kProbeExps * exp_bytes) / 1e9) / (cpu_ms_total * 1e-3);
+
+                    if (cpu_ms_total < pcie_ms_total * 0.90) {
+                        const auto ratio = static_cast<std::size_t>(std::floor(pcie_ms_total / (cpu_ms_total * 0.90)));
+                        cpu_cold_max_rows = std::clamp<std::size_t>(ratio, 1, 8);
+                    } else {
+                        cpu_cold_max_rows = 0;
+                    }
+                    std::cerr << std::fixed << std::setprecision(2)
+                              << "Qwen4 cold-expert auto: pcie=" << pcie_gbps << " GB/s (" << pcie_ms_total
+                              << " ms/6exp) vs cpu_" << (cpu_cold->has_avx_vnni() ? "avx_vnni" : "avx2")
+                              << "=" << cpu_gbps << " GB/s (" << cpu_ms_total << " ms/6exp, "
+                              << cpu_cold->thread_count() << " threads) -> cpu_cold_max_rows="
+                              << cpu_cold_max_rows << "\n";
+                } else {
+                    throw std::invalid_argument("unknown --cpu-cold-experts mode: " + s.cpu_cold_experts);
+                }
+            }
+        }
     }
 
     ~Impl() {
@@ -1153,7 +1338,7 @@ struct Engine::Impl {
                 }
             }
         }
-        const bool usm_prefill = (rows > 2) && hot && (lane.dot == xmx::Dot::subbyte) &&
+        const bool usm_prefill = (rows > 2) && (lane.dot == xmx::Dot::subbyte) &&
             lane.prefill_q_values && lane.prefill_q_scales && !q_saved.empty() &&
             lane.fused_jobs_dev && lane.expert_partial_pool;
         const bool zero_scatter = usm_prefill && layer_pool_cursor && route_to_pool_host;
@@ -1973,7 +2158,15 @@ struct Engine::Impl {
                 }
                 Events reused;
                 auto& ring = lane.route_ring;
+                const bool use_cpu_cold = cpu_cold && (rows <= cpu_cold_max_rows) && !all_hot &&
+                    lane.cpu_cold_in && lane.cpu_cold_out;
+                sycl::event cpu_in_ev;
+                if (use_cpu_cold) {
+                    // Start tiny D2H copy of lane.x [rows, hidden] (8-24 KB) while GPU runs Hot + Shared experts.
+                    cpu_in_ev = lane.copy.memcpy(lane.cpu_cold_in, lane.x, rows * hidden * sizeof(float), {prep_m});
+                }
                 for (const bool hot : {true, false}) {
+                    if (!hot && use_cpu_cold) continue;
                     ring.clear();
                     for (auto e : active) {
                         if (w.hot[e] == hot) ring.push_back(&groups[e]);
@@ -1996,6 +2189,45 @@ struct Engine::Impl {
                         auto wave = std::span(ring).subspan(i, std::min(wcap, ring.size() - i));
                         reused = {route_wave(wave, hot, l, lane, rows, prep_m, reused, q_saved, cap_ptr,
                                              zero_scatter ? &layer_pool_cursor : nullptr, r2p_host)};
+                    }
+                }
+                if (use_cpu_cold) {
+                    const std::size_t cslot = lane.cpu_cold_slot++ & 1u;
+                    for (auto& ev : lane.cpu_cold_out_ready[cslot]) ev.wait_and_throw();
+                    lane.cpu_cold_out_ready[cslot].clear();
+                    float* out_base = lane.cpu_cold_out + cslot * (8 * routes * hidden);
+                    cpu_in_ev.wait_and_throw();
+                    std::vector<CpuColdJob> cjobs;
+                    std::vector<std::size_t> cdst_entries;
+                    cjobs.reserve(rows * routes);
+                    cdst_entries.reserve(rows * routes);
+                    for (auto e : active) {
+                        if (w.hot[e]) continue;
+                        const auto& refs = m.experts[e];
+                        const auto& ptrs = w.experts[e];
+                        groups[e].visit(rows, [&](std::size_t, std::size_t tok, std::size_t rslot) {
+                            const std::size_t idx = cjobs.size();
+                            cjobs.push_back({
+                                static_cast<const std::uint32_t*>(ptrs[0]),
+                                static_cast<const std::uint32_t*>(ptrs[1]),
+                                static_cast<const std::uint32_t*>(ptrs[2]),
+                                static_cast<std::uint8_t>(refs[0]->bits),
+                                static_cast<std::uint8_t>(refs[1]->bits),
+                                static_cast<std::uint8_t>(refs[2]->bits),
+                                lane.cpu_cold_in + tok * hidden,
+                                out_base + idx * hidden,
+                            });
+                            cdst_entries.push_back(tok * routes + rslot);
+                        });
+                    }
+                    cpu_cold->run_batch(cjobs, hidden, expert_intermediate);
+                    for (std::size_t i = 0; i < cjobs.size(); ++i) {
+                        auto cp_ev = lane.copy.memcpy(
+                            lane.expert_out + cdst_entries[i] * hidden,
+                            out_base + i * hidden,
+                            hidden * sizeof(float));
+                        lane.cpu_cold_out_ready[cslot].push_back(cp_ev);
+                        ffn_done.push_back(cp_ev);
                     }
                 }
                 for (auto e : active) {
@@ -2482,6 +2714,8 @@ struct Engine::Impl {
     PleSsdReader ple_reader;
     std::unique_ptr<VisionEncoder> vision;
     std::unique_ptr<MtpModule> mtp;
+    std::unique_ptr<CpuColdMoeExecutor> cpu_cold;
+    std::size_t cpu_cold_max_rows = 0;
     std::array<Schema, layers> meta;
     std::array<Layer, layers> layer;
     std::vector<std::unique_ptr<Lane>> lanes;

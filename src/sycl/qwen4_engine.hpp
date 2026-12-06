@@ -34,6 +34,7 @@ struct Settings {
     bool peer_access = true;
     bool boundary_bf16 = true;               // compress multi-GPU prefill boundary streams FP32->BF16 (halves PCIe traffic)
     bool allow_ram_offload = false;          // opt-in pinned host RAM cold-expert streaming (e.g. 12GB B580)
+    std::string cpu_cold_experts = "auto";   // cold expert execution: auto (PCIe vs CPU AVX-VNNI cost model), on, off
     bool coalesce_cold_dma = true;           // merge cold expert gate/up/down into 1 transfer
     bool ragged_experts = true;              // group unequal prefill expert row counts by DPAS M tile
     bool enable_mtp = true;
