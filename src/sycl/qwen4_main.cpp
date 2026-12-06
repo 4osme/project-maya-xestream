@@ -59,6 +59,7 @@ void help() {
         "  --context N             maximum context length up to 1048576 (default: 4096)\n"
         "  --prefill-batch N       prefill chunk width, 1-4096 (default: 256)\n"
         "  --generate N            number of greedy tokens to generate (default: 16)\n"
+        "  --eval-stdin            persistent stdin/stdout eval mode (CHOICE or GEN lines)\n"
         "  --xmx-dot MODE          subbyte (default: int2/int4/int8 XMX), integer, or bf16\n"
         "  --mixed-projections     allow int2/int4/int8 attention, HC, and shared FFN tensors\n"
         "  --allow-ram-offload     stream cold experts from pinned host RAM when VRAM is tight\n"
@@ -79,11 +80,13 @@ int main(int argc, char** argv) try {
     std::vector<std::size_t> gpu_ids;
     std::size_t generate = 16;
     bool list = false;
+    bool eval_stdin = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--help" || arg == "-h") { help(); return 0; }
         if (arg == "--list-devices") { list = true; continue; }
+        if (arg == "--eval-stdin") { eval_stdin = true; continue; }
         if (arg == "--host-staged") { settings.peer_access = false; continue; }
         if (arg == "--ple-ram") { settings.ple_ram = true; continue; }
         if (arg == "--boundary-fp32") { settings.boundary_bf16 = false; continue; }
@@ -136,7 +139,7 @@ int main(int argc, char** argv) try {
         }
         return all.empty() ? 1 : 0;
     }
-    if (pack.empty() || prompt.empty()) {
+    if (pack.empty() || (!eval_stdin && prompt.empty())) {
         help();
         return 1;
     }
@@ -152,6 +155,61 @@ int main(int argc, char** argv) try {
     }
 
     qwen4::Engine engine(pack, std::move(devices), settings);
+
+    if (eval_stdin) {
+        auto run_prefill = [&](const std::vector<std::uint32_t>& toks) {
+            std::vector<float> lg;
+            for (std::size_t pos = 0; pos < toks.size(); pos += settings.prefill_batch) {
+                const auto take = std::min(settings.prefill_batch, toks.size() - pos);
+                const bool is_last = (pos + take == toks.size());
+                lg = engine.prefill(0, std::span(toks).subspan(pos, take), is_last);
+            }
+            return lg;
+        };
+        std::cout << "READY\n" << std::flush;
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (line.empty()) continue;
+            if (line == "QUIT") break;
+            const auto bar = line.find('|');
+            if (bar == std::string::npos) {
+                std::cout << "ERR\n" << std::flush;
+                continue;
+            }
+            std::string_view head_sv(line.data(), bar);
+            std::string_view body_sv(line.data() + bar + 1, line.size() - bar - 1);
+            while (!head_sv.empty() && head_sv.back() == ' ') head_sv.remove_suffix(1);
+            while (!body_sv.empty() && body_sv.front() == ' ') body_sv.remove_prefix(1);
+            auto tok_prompt = parse_tokens(body_sv);
+            engine.reset_sequence(0);
+            if (head_sv.starts_with("CHOICE ")) {
+                auto choice_ids = parse_tokens(head_sv.substr(7));
+                auto lg = run_prefill(tok_prompt);
+                const auto top1 = qwen4::greedy_token(lg);
+                for (std::size_t i = 0; i < choice_ids.size(); ++i) {
+                    const auto cid = choice_ids[i];
+                    const float lv = (cid < lg.size()) ? lg[cid] : -1e30f;
+                    std::cout << (i ? " " : "") << lv;
+                }
+                std::cout << " " << top1 << '\n' << std::flush;
+            } else if (head_sv.starts_with("GEN ")) {
+                auto gen_args = numbers(head_sv.substr(4));
+                const std::size_t max_tok = gen_args.size() >= 1 ? gen_args[0] : 16;
+                const std::uint32_t stop_id = gen_args.size() >= 2 ? static_cast<std::uint32_t>(gen_args[1]) : 0xFFFFFFFFu;
+                auto lg = run_prefill(tok_prompt);
+                std::uint32_t tok = qwen4::greedy_token(lg);
+                for (std::size_t s = 0; s < max_tok; ++s) {
+                    if (tok == stop_id) break;
+                    std::cout << (s ? " " : "") << tok;
+                    if (s + 1 < max_tok) tok = engine.decode_greedy(0, tok);
+                }
+                std::cout << '\n' << std::flush;
+            } else {
+                std::cout << "ERR\n" << std::flush;
+            }
+        }
+        return 0;
+    }
     const auto t0 = Clock::now();
     std::vector<float> logits;
     for (std::size_t pos = 0; pos < prompt.size(); pos += settings.prefill_batch) {
