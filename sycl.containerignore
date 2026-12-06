@@ -1,0 +1,9 @@
+**
+!CMakeLists.txt
+!cmake/
+cmake/*
+!cmake/sycl_backend.cmake
+!src/
+src/*
+!src/sycl/
+!src/sycl/**

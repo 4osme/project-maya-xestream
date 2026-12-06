@@ -1,0 +1,2451 @@
+#include "xmx_quant.hpp"
+
+#include <sycl/ext/oneapi/matrix/matrix.hpp>
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/esimd/xmx/dpas.hpp>
+#include <sycl/ext/intel/experimental/esimd/math.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+
+namespace maya::xmx {
+namespace {
+
+namespace mx = sycl::ext::oneapi::experimental::matrix;
+namespace es = sycl::ext::intel::esimd;
+constexpr std::size_t tile_k = 16;
+constexpr std::size_t sg_size = 16;
+constexpr std::size_t vnni = 2; // bfloat16: interleave pairs of K rows.
+constexpr std::size_t split_k_parts = 4;
+
+static_assert(group_k % tile_k == 0 && sg_size == tile_n);
+
+constexpr std::size_t blocks(std::size_t x, std::size_t width) {
+    return x / width + (x % width != 0);
+}
+
+std::size_t checked_product(std::size_t a, std::size_t b) {
+    if (!a || !b) {
+        throw std::invalid_argument("empty XMX matrix");
+    }
+    if (a > std::numeric_limits<std::size_t>::max() / b) {
+        throw std::overflow_error("XMX matrix size overflow");
+    }
+    return a * b;
+}
+
+unsigned bit_count(Bits bits) {
+    switch (bits) {
+        case Bits::i2: return 2;
+        case Bits::i4: return 4;
+        case Bits::i8: return 8;
+        case Bits::bf16: break; // not a group-scaled integer format
+    }
+    throw std::invalid_argument("unsupported XMX weight bit width");
+}
+
+template <std::size_t M>
+struct alignas(64) TileStorage {
+    alignas(64) Activation a[M * tile_k];
+    alignas(64) Activation b[tile_k * tile_n];
+    alignas(64) float c[M * tile_n];
+};
+
+struct Jobs {
+    std::array<Job, max_jobs> items{};
+    std::array<std::uint8_t, max_jobs> input_slot{}, input_source{};
+    std::size_t input_count = 0;
+
+    const Job& operator[](std::size_t i) const { return items[i]; }
+};
+static_assert(max_jobs <= 255);
+
+struct PreparedJobs {
+    std::array<PreparedJob, max_jobs> items{};
+    const PreparedJob& operator[](std::size_t i) const { return items[i]; }
+};
+
+struct ActivationSlots {
+    std::array<ActivationSlot, max_jobs> items{};
+    const ActivationSlot& operator[](std::size_t i) const { return items[i]; }
+};
+
+struct FusedJobs {
+    std::array<FusedSwigluJob, max_jobs> items{};
+    const FusedSwigluJob& operator[](std::size_t i) const { return items[i]; }
+};
+
+struct DevPreparedJobs {
+    const PreparedJob* ptr{};
+    const PreparedJob& operator[](std::size_t i) const { return ptr[i]; }
+};
+
+struct DevFusedJobs {
+    const FusedSwigluJob* ptr{};
+    const FusedSwigluJob& operator[](std::size_t i) const { return ptr[i]; }
+};
+
+template <typename Group>
+float quantize_group(Group sg, const Activation* source, std::size_t count, std::int8_t* packed) {
+    const auto lane = sg.get_local_linear_id();
+    float values[group_k / sg_size], peak = 0;
+    bool bad = false;
+    for (std::size_t t = 0; t < group_k / sg_size; ++t) {
+        const auto k = t * sg_size + lane;
+        const float v = k < count ? static_cast<float>(source[k]) : 0.0f;
+        values[t] = v;
+        bad |= !sycl::isfinite(v);
+        peak = sycl::fmax(peak, sycl::fabs(v));
+    }
+    peak = sycl::reduce_over_group(sg, peak, sycl::maximum<float>());
+    const bool invalid = sycl::any_of_group(sg, bad);
+    const float inv = peak > 0 ? 127.0f / peak : 0.0f;
+    for (std::size_t t = 0; t < group_k / sg_size; ++t) {
+        packed[t * sg_size + lane] = peak > 0 && !invalid
+            ? static_cast<std::int8_t>(sycl::rint(values[t] * inv)) : 0;
+    }
+    return invalid ? sycl::nan(0u) : peak / 127.0f;
+}
+
+template <int Mode> // 0 = single/strided, 1 = Jobs, 2 = ActivationSlots
+sycl::event prepare_integer_impl(sycl::queue& queue, std::size_t matrices, std::size_t rows,
+                                 std::size_t inputs, const Activation* a_base, std::size_t a_stride,
+                                 const Jobs& jobs, const ActivationSlots& slots, IntegerScratch& scratch,
+                                 const std::vector<sycl::event>& deps) {
+    const auto groups = blocks(inputs, group_k);
+    const auto padded = row_pad(rows);
+    const auto sources = Mode == 1 ? jobs.input_count : matrices;
+    const auto count = checked_product(checked_product(sources, padded), groups);
+    if (!scratch.values || !scratch.scales || count > scratch.groups ||
+        reinterpret_cast<std::uintptr_t>(scratch.values) % 16) {
+        throw std::invalid_argument("insufficient or unaligned integer XMX activation scratch");
+    }
+    auto* q = scratch.values;
+    auto* scales = scratch.scales;
+    auto dependencies = deps;
+    if (scratch.busy) dependencies.push_back(*scratch.busy);
+    constexpr std::size_t wg_groups = 8;
+    const auto total_groups = blocks(count, wg_groups) * wg_groups;
+    const auto work = checked_product(total_groups, sg_size);
+    return queue.submit([&](sycl::handler& handler) {
+        handler.depends_on(dependencies);
+        handler.parallel_for(sycl::nd_range<1>(work, wg_groups * sg_size),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(sg_size)]] {
+                const auto sg = item.get_sub_group();
+                const auto i = item.get_group_linear_id() * wg_groups + sg.get_group_linear_id();
+                if (i >= count) return;
+                const auto r = i / groups % padded;
+                const auto batch = i / groups / padded;
+                const auto k = (i % groups) * group_k;
+                const auto* a = Mode == 1 ? jobs[jobs.input_source[batch]].input
+                              : Mode == 2 ? slots[batch].input
+                              : a_base + batch * a_stride;
+                const auto live_rows = Mode == 1 ? jobs[jobs.input_source[batch]].rows
+                                     : Mode == 2 ? slots[batch].rows
+                                     : rows;
+                const auto len = r < live_rows ? sycl::min(group_k, inputs - k) : 0;
+                const auto* source = r < live_rows ? a + r * inputs + k : a;
+                const float scale = quantize_group(sg, source, len, q + i * group_k);
+                if (sg.leader()) scales[i] = scale;
+            });
+    });
+}
+
+template <unsigned B, std::size_t M, bool Indirect, bool Prepared = false>
+sycl::event submit_integer(sycl::queue& queue, std::size_t matrices, std::size_t rows, std::size_t outputs,
+                           std::size_t inputs, const Activation* a_base, std::size_t a_stride,
+                           const std::uint32_t* weights, float* c_base, std::size_t c_stride,
+                           const std::vector<sycl::event>& deps, const Jobs& jobs,
+                           const std::int8_t* prepared = nullptr, const float* scales = nullptr) {
+    constexpr unsigned values_per_word = 32 / B, mask = (1u << B) - 1;
+    constexpr std::size_t k_tile = 32, interleave = 4, block_words = tile_n * (1 + group_k / values_per_word);
+    static_assert(k_tile % values_per_word == 0 && group_k % k_tile == 0);
+    struct alignas(64) Storage {
+        alignas(64) std::int8_t a[(Prepared && M > 1) ? 1 : M * group_k];
+        alignas(64) std::uint32_t b[B == 8 ? 1 : group_k * tile_n / interleave];
+        alignas(64) std::int32_t c[M * tile_n];
+    };
+    const auto groups = blocks(inputs, group_k);
+    const auto n_tiles = blocks(outputs, tile_n);
+    const auto work_items = checked_product(n_tiles, sg_size);
+    const auto m_tiles = blocks(rows, M);
+    const auto padded = row_pad(rows);
+    return queue.submit([&](sycl::handler& handler) {
+        handler.depends_on(deps);
+        sycl::local_accessor<Storage, 1> slm(1, handler);
+        handler.parallel_for(sycl::nd_range<3>({matrices, m_tiles, work_items}, {1, 1, sg_size}),
+            [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(sg_size)]] {
+                using Group = sycl::sub_group;
+                using sycl::access::address_space;
+                using sycl::access::decorated;
+                const auto sg = item.get_sub_group();
+                const auto lane = sg.get_local_linear_id();
+                const auto batch = item.get_group(0), row = item.get_group(1) * M;
+                const auto live_rows = Indirect ? jobs[batch].rows : rows;
+                if (row >= live_rows) return;
+                const auto nt = item.get_group(2), col = nt * tile_n;
+                const auto* a = Indirect ? jobs[batch].input : a_base + batch * a_stride;
+                const auto* w_base = Indirect ? jobs[batch].weights : weights + batch * n_tiles * groups * block_words;
+                auto* c = Indirect ? jobs[batch].output : c_base + batch * c_stride;
+                auto& local = slm[0];
+                auto c_slm = sycl::address_space_cast<address_space::local_space, decorated::no>(local.c);
+                mx::joint_matrix<Group, std::int8_t, mx::use::a, M, k_tile, mx::layout::row_major> x;
+                mx::joint_matrix<Group, std::int8_t, mx::use::b, k_tile, tile_n, mx::layout::ext_intel_packed> w;
+                mx::joint_matrix<Group, std::int32_t, mx::use::accumulator, M, tile_n> acc;
+                float total[M]{};
+                for (std::size_t g = 0; g < groups; ++g) {
+                    const auto* block = w_base + (nt * groups + g) * block_words;
+                    const auto base = g * group_k;
+                    const auto count = sycl::min(group_k, inputs - base);
+                    const float w_scale = sycl::bit_cast<float>(block[lane]);
+                    float a_scale[M];
+                    const auto a_matrix = Prepared && Indirect ? jobs.input_slot[batch] : batch;
+                    const auto a_group = (a_matrix * padded + row) * groups + g;
+                    for (std::size_t r = 0; r < M; ++r) {
+                        if constexpr (Prepared) {
+                            a_scale[r] = scales[a_group + r * groups];
+                        } else {
+                            const bool valid_row = r < live_rows - row;
+                            const auto* source = valid_row ? a + (row + r) * inputs + base : a;
+                            a_scale[r] = quantize_group(sg, source, valid_row ? count : 0,
+                                                        local.a + r * group_k);
+                        }
+                    }
+                    mx::joint_matrix_fill(sg, acc, 0);
+                    if constexpr (B != 8) {
+                        const auto words = blocks(count, k_tile) * k_tile / values_per_word;
+                        for (std::size_t p = 0; p < words; ++p) {
+                            const auto word = block[tile_n + p * tile_n + lane];
+                            constexpr auto vnni_words = values_per_word / interleave;
+                            constexpr auto signs = (1u << (B - 1)) * 0x01010101u;
+                            constexpr auto guard = 0x80808080u;
+                            for (std::size_t j = 0; j < vnni_words; ++j) {
+                                const auto four = word >> (j * interleave * B);
+                                const auto bytes = (four & mask) |
+                                    (((four >> B) & mask) << 8) |
+                                    (((four >> (2 * B)) & mask) << 16) |
+                                    (((four >> (3 * B)) & mask) << 24);
+                                local.b[(p * vnni_words + j) * tile_n + lane] =
+                                    (((bytes ^ signs) | guard) - signs) ^ guard;
+                            }
+                        }
+                    }
+                    if constexpr (Prepared && M == 1) {
+                        for (std::size_t t = 0; t < group_k / sg_size; ++t) {
+                            const auto idx = t * sg_size + lane;
+                            local.a[idx] = prepared[a_group * group_k + idx];
+                        }
+                    }
+                    if (!Prepared || M == 1 || B != 8) sycl::group_barrier(sg);
+                    for (std::size_t k = 0; k < count; k += k_tile) {
+                        if constexpr (Prepared && M > 1) {
+                            const auto a_ptr = sycl::address_space_cast<address_space::global_space, decorated::no>(
+                                prepared + a_group * group_k + k);
+                            mx::joint_matrix_load(sg, x, a_ptr, groups * group_k);
+                        } else {
+                            const auto a_slm = sycl::address_space_cast<address_space::local_space, decorated::no>(
+                                local.a + k);
+                            mx::joint_matrix_load(sg, x, a_slm, group_k);
+                        }
+                        if constexpr (B == 8) {
+                            const auto* tile = reinterpret_cast<const std::int8_t*>(
+                                block + tile_n + k / interleave * tile_n);
+                            const auto ptr = sycl::address_space_cast<address_space::global_space, decorated::no>(tile);
+                            mx::joint_matrix_load(sg, w, ptr, tile_n * interleave);
+                        } else {
+                            const auto ptr = sycl::address_space_cast<address_space::local_space, decorated::no>(
+                                reinterpret_cast<const std::int8_t*>(local.b + k / interleave * tile_n));
+                            mx::joint_matrix_load(sg, w, ptr, tile_n * interleave);
+                        }
+                        mx::joint_matrix_mad(sg, acc, x, w, acc);
+                    }
+                    mx::joint_matrix_store(sg, acc, c_slm, tile_n, mx::layout::row_major);
+                    sycl::group_barrier(sg);
+                    for (std::size_t r = 0; r < M; ++r) {
+                        total[r] = sycl::fma(static_cast<float>(local.c[r * tile_n + lane]),
+                                             w_scale * a_scale[r], total[r]);
+                    }
+                }
+                if (lane < outputs - col) {
+                    for (std::size_t r = 0; r < M && r < live_rows - row; ++r) {
+                        c[(row + r) * outputs + col + lane] = total[r];
+                    }
+                }
+            });
+    });
+}
+
+template <int Words>
+ESIMD_INLINE es::simd<std::uint32_t, Words> load_b_tile(const std::uint32_t* ptr) {
+    if constexpr (Words <= 64) {
+        return es::block_load<std::uint32_t, Words>(ptr);
+    } else {
+        es::simd<std::uint32_t, Words> out;
+        out.template select<64, 1>(0) = es::block_load<std::uint32_t, 64>(ptr);
+        out.template select<Words - 64, 1>(64) = es::block_load<std::uint32_t, Words - 64>(ptr + 64);
+        return out;
+    }
+}
+
+// Battlemage Xe2 ESIMD integer DPAS kernel for s2, s4, and s8 weights.
+// Supports MR (1 or 2) M_DPAS-row tiles and NR (1, 2, or 4) 16-col N-tiles per thread.
+ESIMD_INLINE es::simd<float, tile_n> scaled_accumulate(
+    es::simd<float, tile_n> value, es::simd<float, tile_n> scale, es::simd<float, tile_n> acc) {
+    // Do not let M=1 and M=4 code generation choose different multiply/add
+    // contraction. Tiny differences can cross the next BF16/INT8 boundary.
+    return sycl::ext::intel::experimental::esimd::fma(value, scale, acc);
+}
+
+template <unsigned B, int M_DPAS, int MR, int NR, int IndirectMode, typename PJobs = PreparedJobs>
+sycl::event submit_esimd_quant(sycl::queue& queue, std::size_t matrices, std::size_t rows, std::size_t outputs,
+                               std::size_t inputs, const std::uint32_t* weights, float* c_base, std::size_t c_stride,
+                               const Jobs& jobs, const PJobs& pjobs, const IntegerScratch& scratch,
+                               const std::vector<sycl::event>& deps, std::size_t a_slot_base = 0) {
+    static_assert(B == 2 || B == 4 || B == 8);
+    static_assert(MR == 1 || (MR == 2 && M_DPAS == 8));
+    using Precision = es::xmx::dpas_argument_type;
+    constexpr auto precision = B == 2 ? Precision::s2 : B == 4 ? Precision::s4 : Precision::s8;
+    constexpr int k_tile = 32, pack = 32 / B;
+    constexpr int block_words = tile_n * (1 + group_k / pack);
+    constexpr int a_words = k_tile / 4, b_words = k_tile * tile_n / pack;
+    constexpr int m_block = MR * M_DPAS;
+    const auto groups = blocks(inputs, group_k);
+    const auto n_tiles = blocks(outputs, tile_n);
+    const auto n_blocks = blocks(n_tiles, NR);
+    const auto m_blocks = blocks(rows, m_block);
+    const auto padded = row_pad(rows);
+    const std::size_t wg_n = (n_blocks >= 4 && n_blocks % 4 == 0) ? 4 : (n_blocks >= 2 && n_blocks % 2 == 0) ? 2 : 1;
+    const auto* a = scratch.values;
+    const auto* a_scales = scratch.scales;
+    const auto grf_props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::intel::experimental::grf_size<(MR == 2 || NR >= 2) ? 256 : 128>};
+    return queue.submit([&](sycl::handler& handler) {
+        handler.depends_on(deps);
+        handler.parallel_for(
+            sycl::nd_range<3>({matrices, m_blocks, n_blocks}, {1, 1, wg_n}), grf_props,
+            [=](sycl::nd_item<3> item) SYCL_ESIMD_KERNEL {
+                const auto batch = item.get_group(0);
+                const auto row = item.get_group(1) * m_block;
+                const auto live_rows = IndirectMode == 1 ? jobs[batch].rows
+                                     : IndirectMode == 2 ? pjobs[batch].rows
+                                     : rows;
+                if (row >= live_rows) return;
+                const auto nt_base = item.get_global_id(2) * NR;
+                if (nt_base >= n_tiles) return;
+                const auto* b = IndirectMode == 1 ? jobs[batch].weights
+                              : IndirectMode == 2 ? pjobs[batch].weights
+                              : weights + batch * n_tiles * groups * block_words;
+                auto* c = IndirectMode == 1 ? jobs[batch].output
+                        : IndirectMode == 2 ? pjobs[batch].output
+                        : c_base + batch * c_stride;
+                const auto a_matrix = IndirectMode == 1 ? jobs.input_slot[batch]
+                                    : IndirectMode == 2 ? pjobs[batch].input_slot
+                                    : a_slot_base + batch;
+                const bool has_hi = (MR == 2) && (row + M_DPAS < live_rows);
+
+                es::simd<float, MR * NR * M_DPAS * tile_n> total(0.0f);
+                for (std::size_t g = 0; g < groups; ++g) {
+                    const auto group_lo = (a_matrix * padded + row) * groups + g;
+                    const auto group_hi = group_lo + M_DPAS * groups;
+
+                    es::simd<float, MR * M_DPAS> a_scale;
+                    #pragma unroll
+                    for (int m = 0; m < MR; ++m) {
+                        if (m == 0 || has_hi) {
+                            const auto grp = m == 0 ? group_lo : group_hi;
+                            #pragma unroll
+                            for (int r = 0; r < M_DPAS; ++r) {
+                                a_scale[m * M_DPAS + r] = a_scales[grp + r * groups];
+                            }
+                        }
+                    }
+
+                    es::simd<float, NR * tile_n> w_scale;
+                    #pragma unroll
+                    for (int n = 0; n < NR; ++n) {
+                        const auto nt = nt_base + n;
+                        if (nt < n_tiles) {
+                            const auto* blk = b + (nt * groups + g) * block_words;
+                            w_scale.template select<tile_n, 1>(n * tile_n) =
+                                es::block_load<float, tile_n>(reinterpret_cast<const float*>(blk));
+                        }
+                    }
+
+                    es::simd<std::int32_t, MR * NR * M_DPAS * tile_n> acc(0);
+                    if constexpr (M_DPAS == 1 && MR == 1 && NR == 1 && (B == 2 || B == 4)) {
+                        // Batch-1 decode fast path: 128B single load of A + 4-way parallel B loads for max GDDR6 MLP.
+                        const auto* a_ptr = reinterpret_cast<const std::uint32_t*>(a + group_lo * group_k);
+                        auto ax_all = es::block_load<std::uint32_t, 4 * a_words>(a_ptr);
+                        const auto* blk = b + (nt_base * groups + g) * block_words + tile_n;
+                        constexpr int step_w = k_tile / pack * tile_n;
+                        auto bw0 = load_b_tile<b_words>(blk);
+                        auto bw1 = load_b_tile<b_words>(blk + step_w);
+                        auto bw2 = load_b_tile<b_words>(blk + 2 * step_w);
+                        auto bw3 = load_b_tile<b_words>(blk + 3 * step_w);
+                        acc = es::xmx::dpas<8, 1, std::int32_t, std::int32_t, std::uint32_t, std::uint32_t,
+                                            precision, Precision::s8>(acc, bw0, ax_all.template select<a_words, 1>(0).read());
+                        acc = es::xmx::dpas<8, 1, std::int32_t, std::int32_t, std::uint32_t, std::uint32_t,
+                                            precision, Precision::s8>(acc, bw1, ax_all.template select<a_words, 1>(a_words).read());
+                        acc = es::xmx::dpas<8, 1, std::int32_t, std::int32_t, std::uint32_t, std::uint32_t,
+                                            precision, Precision::s8>(acc, bw2, ax_all.template select<a_words, 1>(2 * a_words).read());
+                        acc = es::xmx::dpas<8, 1, std::int32_t, std::int32_t, std::uint32_t, std::uint32_t,
+                                            precision, Precision::s8>(acc, bw3, ax_all.template select<a_words, 1>(3 * a_words).read());
+                    } else if constexpr (M_DPAS == 1 && MR == 1 && NR == 1 && B == 8) {
+                        // Batch-1 int8 decode fast path: single 128B A load + 2-stage pipelined B loads.
+                        const auto* a_ptr = reinterpret_cast<const std::uint32_t*>(a + group_lo * group_k);
+                        auto ax_all = es::block_load<std::uint32_t, 4 * a_words>(a_ptr);
+                        const auto* blk = b + (nt_base * groups + g) * block_words + tile_n;
+                        constexpr int step_w = k_tile / pack * tile_n;
+                        auto bw0 = load_b_tile<b_words>(blk);
+                        auto bw1 = load_b_tile<b_words>(blk + step_w);
+                        acc = es::xmx::dpas<8, 1, std::int32_t, std::int32_t, std::uint32_t, std::uint32_t,
+                                            precision, Precision::s8>(acc, bw0, ax_all.template select<a_words, 1>(0).read());
+                        acc = es::xmx::dpas<8, 1, std::int32_t, std::int32_t, std::uint32_t, std::uint32_t,
+                                            precision, Precision::s8>(acc, bw1, ax_all.template select<a_words, 1>(a_words).read());
+                        auto bw2 = load_b_tile<b_words>(blk + 2 * step_w);
+                        auto bw3 = load_b_tile<b_words>(blk + 3 * step_w);
+                        acc = es::xmx::dpas<8, 1, std::int32_t, std::int32_t, std::uint32_t, std::uint32_t,
+                                            precision, Precision::s8>(acc, bw2, ax_all.template select<a_words, 1>(2 * a_words).read());
+                        acc = es::xmx::dpas<8, 1, std::int32_t, std::int32_t, std::uint32_t, std::uint32_t,
+                                            precision, Precision::s8>(acc, bw3, ax_all.template select<a_words, 1>(3 * a_words).read());
+                    } else if constexpr (M_DPAS == 1 && MR == 1 && NR == 2) {
+                        // Batch-1 wide-N decode fast path (lm_head, qkv, q_gate, hc_up):
+                        // single 128B A load reused across both N-tiles + paired B-tile loads per k-step.
+                        const auto* a_ptr = reinterpret_cast<const std::uint32_t*>(a + group_lo * group_k);
+                        auto ax_all = es::block_load<std::uint32_t, 4 * a_words>(a_ptr);
+                        const auto* blk0 = b + (nt_base * groups + g) * block_words + tile_n;
+                        const bool has_nt1 = (nt_base + 1) < n_tiles;
+                        const auto* blk1 = has_nt1 ? (b + ((nt_base + 1) * groups + g) * block_words + tile_n) : blk0;
+                        constexpr int step_w = k_tile / pack * tile_n;
+                        #pragma unroll
+                        for (int ks = 0; ks < 4; ++ks) {
+                            auto a_slice = ax_all.template select<a_words, 1>(ks * a_words).read();
+                            auto bw0 = load_b_tile<b_words>(blk0 + ks * step_w);
+                            auto bw1 = has_nt1 ? load_b_tile<b_words>(blk1 + ks * step_w) : bw0;
+                            auto c0 = acc.template select<tile_n, 1>(0);
+                            c0 = es::xmx::dpas<8, 1, std::int32_t, std::int32_t, std::uint32_t, std::uint32_t,
+                                               precision, Precision::s8>(c0.read(), bw0, a_slice);
+                            if (has_nt1) {
+                                auto c1 = acc.template select<tile_n, 1>(tile_n);
+                                c1 = es::xmx::dpas<8, 1, std::int32_t, std::int32_t, std::uint32_t, std::uint32_t,
+                                                   precision, Precision::s8>(c1.read(), bw1, a_slice);
+                            }
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int k = 0; k < static_cast<int>(group_k); k += k_tile) {
+                            es::simd<std::uint32_t, MR * M_DPAS * a_words> ax(0u);
+                            #pragma unroll
+                            for (int m = 0; m < MR; ++m) {
+                                if (m == 0 || has_hi) {
+                                    const auto grp = m == 0 ? group_lo : group_hi;
+                                    const auto row_base = row + m * M_DPAS;
+                                    #pragma unroll
+                                    for (int r = 0; r < M_DPAS; ++r) {
+                                        if (row_base + r < live_rows) {
+                                            const auto* ptr = reinterpret_cast<const std::uint32_t*>(
+                                                a + (grp + r * groups) * group_k + k);
+                                            ax.template select<a_words, 1>((m * M_DPAS + r) * a_words) =
+                                                es::block_load<std::uint32_t, a_words>(ptr);
+                                        }
+                                    }
+                                }
+                            }
+                            #pragma unroll
+                            for (int n = 0; n < NR; ++n) {
+                                const auto nt = nt_base + n;
+                                if (nt < n_tiles) {
+                                    const auto* blk = b + (nt * groups + g) * block_words;
+                                    auto bw = load_b_tile<b_words>(blk + tile_n + k / pack * tile_n);
+                                    #pragma unroll
+                                    for (int m = 0; m < MR; ++m) {
+                                        if (m == 0 || has_hi) {
+                                            auto c_slice = acc.template select<M_DPAS * tile_n, 1>(
+                                                (m * NR + n) * M_DPAS * tile_n);
+                                            auto a_slice = ax.template select<M_DPAS * a_words, 1>(
+                                                m * M_DPAS * a_words);
+                                            c_slice = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                                                    std::uint32_t, std::uint32_t,
+                                                                    precision, Precision::s8>(
+                                                c_slice.read(), bw, a_slice.read());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    #pragma unroll
+                    for (int m = 0; m < MR; ++m) {
+                        if (m == 0 || has_hi) {
+                            #pragma unroll
+                            for (int n = 0; n < NR; ++n) {
+                                const auto nt = nt_base + n;
+                                if (nt < n_tiles) {
+                                    auto ws = w_scale.template select<tile_n, 1>(n * tile_n);
+                                    #pragma unroll
+                                    for (int r = 0; r < M_DPAS; ++r) {
+                                        const int idx = ((m * NR + n) * M_DPAS + r) * tile_n;
+                                        es::simd<float, tile_n> val = acc.template select<tile_n, 1>(idx).read();
+                                        total.template select<tile_n, 1>(idx) = scaled_accumulate(
+                                            val, ws * a_scale[m * M_DPAS + r],
+                                            total.template select<tile_n, 1>(idx).read());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                const bool c_aligned = (reinterpret_cast<std::uintptr_t>(c) % 16 == 0) && (outputs % 4 == 0);
+                es::simd<std::uint32_t, tile_n> lanes(0, 1);
+                #pragma unroll
+                for (int n = 0; n < NR; ++n) {
+                    const auto nt = nt_base + n;
+                    if (nt >= n_tiles) break;
+                    const auto col = nt * tile_n;
+                    const auto rem = outputs - col;
+                    const bool full_tile = c_aligned && (rem >= tile_n);
+                    es::simd_mask<tile_n> valid = lanes < static_cast<std::uint32_t>(rem > tile_n ? tile_n : rem);
+                    #pragma unroll
+                    for (int m = 0; m < MR; ++m) {
+                        if (m == 1 && !has_hi) break;
+                        const auto row_base = row + m * M_DPAS;
+                        #pragma unroll
+                        for (int r = 0; r < M_DPAS; ++r) {
+                            if (row_base + r < live_rows) {
+                                const int idx = ((m * NR + n) * M_DPAS + r) * tile_n;
+                                es::simd<float, tile_n> val = total.template select<tile_n, 1>(idx).read();
+                                float* dst = c + (row_base + r) * outputs + col;
+                                if (full_tile) {
+                                    es::block_store<float, tile_n>(dst, val);
+                                } else {
+                                    es::scatter<float, tile_n>(dst, lanes * sizeof(float), val, valid);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+    });
+}
+
+template <int Words>
+ESIMD_INLINE void slm_store_b_tile(std::uint32_t byte_off, es::simd<std::uint32_t, Words>& v) {
+    if constexpr (Words <= 64) {
+        es::slm_block_store<std::uint32_t, Words>(byte_off, v);
+    } else {
+        es::slm_block_store<std::uint32_t, 64>(byte_off, v.template select<64, 1>(0).read());
+        es::slm_block_store<std::uint32_t, Words - 64>(byte_off + 256u, v.template select<Words - 64, 1>(64).read());
+    }
+}
+
+template <int Words>
+ESIMD_INLINE es::simd<std::uint32_t, Words> slm_load_b_tile(std::uint32_t byte_off) {
+    if constexpr (Words <= 64) {
+        return es::slm_block_load<std::uint32_t, Words>(byte_off);
+    } else {
+        es::simd<std::uint32_t, Words> out;
+        out.template select<64, 1>(0) = es::slm_block_load<std::uint32_t, 64>(byte_off);
+        out.template select<Words - 64, 1>(64) = es::slm_block_load<std::uint32_t, Words - 64>(byte_off + 256u);
+        return out;
+    }
+}
+
+// Battlemage Xe2 2D Workgroup (WG_M x 4 threads, WG_M*16 rows x 128 cols, MR=2, NR=2) + double-buffered SLM
+// cooperative tiling for Prefill. WG_M=4 (64x128) doubles B-tile SLM reuse across 4 M-threads at batch >= 64.
+template <unsigned B, int IndirectMode, int WG_M = 2, typename PJobs = PreparedJobs>
+sycl::event submit_esimd_quant_slm(sycl::queue& queue, std::size_t matrices, std::size_t rows, std::size_t outputs,
+                                   std::size_t inputs, const std::uint32_t* weights, float* c_base, std::size_t c_stride,
+                                   const Jobs& jobs, const PJobs& pjobs, const IntegerScratch& scratch,
+                                   const std::vector<sycl::event>& deps, std::size_t a_slot_base = 0) {
+    static_assert(B == 2 || B == 4 || B == 8);
+    static_assert(WG_M == 2 || WG_M == 4);
+    using Precision = es::xmx::dpas_argument_type;
+    constexpr auto precision = B == 2 ? Precision::s2 : B == 4 ? Precision::s4 : Precision::s8;
+    constexpr int M_DPAS = 8, MR = 2, NR = 2, WG_N = 4;
+    constexpr int m_block = MR * M_DPAS;          // 16 rows/thread
+    constexpr int wg_rows = WG_M * m_block;       // 32 rows/wg
+    constexpr int wg_ntiles = WG_N * NR;          // 8 N-tiles (128 cols)/wg
+    constexpr int k_tile = 32, pack = 32 / B;
+    constexpr int block_words = tile_n * (1 + group_k / pack);
+    constexpr int a_words = k_tile / 4;           // 8 uint32/row (32 B)
+    constexpr int b_words = k_tile * tile_n / pack;
+    constexpr std::uint32_t a_slm_bytes = wg_rows * a_words * sizeof(std::uint32_t);      // 1024 B
+    constexpr std::uint32_t b_slm_bytes = wg_ntiles * b_words * sizeof(std::uint32_t);    // 1/2/4 KB
+    constexpr std::uint32_t buf_stride = a_slm_bytes + b_slm_bytes;
+    constexpr std::uint32_t total_slm = 2u * buf_stride;
+
+    const auto groups = blocks(inputs, group_k);
+    const auto n_tiles = blocks(outputs, tile_n);
+    const auto m_wgs = blocks(rows, wg_rows);
+    const auto n_wgs = blocks(n_tiles, wg_ntiles);
+    const auto padded = row_pad(rows);
+    const auto* a = scratch.values;
+    const auto* a_scales = scratch.scales;
+
+    const auto grf256 = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::intel::experimental::grf_size<256>};
+    return queue.submit([&](sycl::handler& handler) {
+        handler.depends_on(deps);
+        handler.parallel_for(
+            sycl::nd_range<3>({matrices, m_wgs * WG_M, n_wgs * WG_N}, {1, WG_M, WG_N}), grf256,
+            [=](sycl::nd_item<3> item) SYCL_ESIMD_KERNEL {
+                es::slm_init<total_slm>();
+                const auto batch = item.get_group(0);
+                const auto tm = item.get_local_id(1);
+                const auto tn = item.get_local_id(2);
+                const auto tid = tm * WG_N + tn; // 0..7
+                const auto row_wg = item.get_group(1) * wg_rows;
+                const auto nt_wg = item.get_group(2) * wg_ntiles;
+                const auto row = row_wg + tm * m_block;
+                const auto nt_base = nt_wg + tn * NR;
+
+                const auto live_rows = IndirectMode == 1 ? jobs[batch].rows
+                                     : IndirectMode == 2 ? pjobs[batch].rows
+                                     : rows;
+                if (row_wg >= live_rows) return;
+                const auto* b = IndirectMode == 1 ? jobs[batch].weights
+                              : IndirectMode == 2 ? pjobs[batch].weights
+                              : weights + batch * n_tiles * groups * block_words;
+                auto* c = IndirectMode == 1 ? jobs[batch].output
+                        : IndirectMode == 2 ? pjobs[batch].output
+                        : c_base + batch * c_stride;
+                const auto a_matrix = IndirectMode == 1 ? jobs.input_slot[batch]
+                                    : IndirectMode == 2 ? pjobs[batch].input_slot
+                                    : a_slot_base + batch;
+                const bool active_row = row < live_rows;
+                const bool has_hi = row + M_DPAS < live_rows;
+
+                es::simd<float, MR * NR * M_DPAS * tile_n> total(0.0f);
+                std::uint32_t step = 0;
+                for (std::size_t g = 0; g < groups; ++g) {
+                    const auto group_lo = (a_matrix * padded + row) * groups + g;
+                    const auto group_hi = group_lo + M_DPAS * groups;
+
+                    es::simd<float, MR * M_DPAS> a_scale(0.0f);
+                    if (active_row) {
+                        #pragma unroll
+                        for (int m = 0; m < MR; ++m) {
+                            if (m == 0 || has_hi) {
+                                const auto grp = m == 0 ? group_lo : group_hi;
+                                #pragma unroll
+                                for (int r = 0; r < M_DPAS; ++r) {
+                                    a_scale[m * M_DPAS + r] = a_scales[grp + r * groups];
+                                }
+                            }
+                        }
+                    }
+
+                    es::simd<float, NR * tile_n> w_scale(0.0f);
+                    #pragma unroll
+                    for (int n = 0; n < NR; ++n) {
+                        const auto nt = nt_base + n;
+                        if (nt < n_tiles) {
+                            const auto* blk = b + (nt * groups + g) * block_words;
+                            w_scale.template select<tile_n, 1>(n * tile_n) =
+                                es::block_load<float, tile_n>(reinterpret_cast<const float*>(blk));
+                        }
+                    }
+
+                    es::simd<std::int32_t, MR * NR * M_DPAS * tile_n> acc(0);
+                    const bool loads_b = (tid < wg_ntiles);
+                    const auto b_nt = nt_wg + tid;
+                    const std::uint32_t* b_blk = (loads_b && b_nt < n_tiles) ? (b + (b_nt * groups + g) * block_words) : nullptr;
+                    auto load_stage = [&](int k_off, es::simd<std::uint32_t, 4 * a_words>& av_out,
+                                          es::simd<std::uint32_t, b_words>& bv_out) SYCL_ESIMD_FUNCTION {
+                        #pragma unroll
+                        for (int ar = 0; ar < 4; ++ar) {
+                            const auto local_r = tid * 4 + ar;
+                            const auto global_r = row_wg + local_r;
+                            es::simd<std::uint32_t, a_words> av(0u);
+                            if (global_r < live_rows) {
+                                const auto* ptr = reinterpret_cast<const std::uint32_t*>(
+                                    a + ((a_matrix * padded + global_r) * groups + g) * group_k + k_off);
+                                av = es::block_load<std::uint32_t, a_words>(ptr);
+                            }
+                            av_out.template select<a_words, 1>(ar * a_words) = av;
+                        }
+                        if (b_blk) {
+                            bv_out = load_b_tile<b_words>(b_blk + tile_n + k_off / pack * tile_n);
+                        } else {
+                            bv_out = 0u;
+                        }
+                    };
+                    auto store_stage = [&](std::uint32_t buf_base,
+                                           es::simd<std::uint32_t, 4 * a_words>& av_in,
+                                           es::simd<std::uint32_t, b_words>& bv_in) SYCL_ESIMD_FUNCTION {
+                        #pragma unroll
+                        for (int ar = 0; ar < 4; ++ar) {
+                            const auto local_r = tid * 4 + ar;
+                            es::slm_block_store<std::uint32_t, a_words>(
+                                buf_base + local_r * a_words * 4u,
+                                av_in.template select<a_words, 1>(ar * a_words).read());
+                        }
+                        if (loads_b) {
+                            slm_store_b_tile<b_words>(buf_base + a_slm_bytes + static_cast<std::uint32_t>(tid * b_words * 4u), bv_in);
+                        }
+                    };
+
+                    // Software-pipelined K-loop: prefetch k+1 from GDDR6 into registers while XMX DPAS runs on k.
+                    es::simd<std::uint32_t, 4 * a_words> av_reg;
+                    es::simd<std::uint32_t, b_words> bv_reg;
+                    load_stage(0, av_reg, bv_reg);
+                    store_stage((step & 1u) * buf_stride, av_reg, bv_reg);
+                    es::barrier();
+
+                    #pragma unroll
+                    for (int ks = 0; ks < 4; ++ks) {
+                        const std::uint32_t cur_base = (step & 1u) * buf_stride;
+                        ++step;
+                        const std::uint32_t next_base = (step & 1u) * buf_stride;
+                        if (ks + 1 < 4) {
+                            load_stage((ks + 1) * k_tile, av_reg, bv_reg);
+                        }
+                        if (active_row) {
+                            auto a_lo = es::slm_block_load<std::uint32_t, M_DPAS * a_words>(
+                                cur_base + static_cast<std::uint32_t>((tm * m_block) * a_words * 4u));
+                            es::simd<std::uint32_t, M_DPAS * a_words> a_hi;
+                            if (has_hi) {
+                                a_hi = es::slm_block_load<std::uint32_t, M_DPAS * a_words>(
+                                    cur_base + static_cast<std::uint32_t>((tm * m_block + M_DPAS) * a_words * 4u));
+                            }
+                            #pragma unroll
+                            for (int n = 0; n < NR; ++n) {
+                                const auto nt = nt_base + n;
+                                if (nt < n_tiles) {
+                                    auto bw = slm_load_b_tile<b_words>(
+                                        cur_base + a_slm_bytes + static_cast<std::uint32_t>((tn * NR + n) * b_words * 4u));
+                                    auto c0 = acc.template select<M_DPAS * tile_n, 1>(n * M_DPAS * tile_n);
+                                    c0 = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                                       std::uint32_t, std::uint32_t,
+                                                       precision, Precision::s8>(c0.read(), bw, a_lo);
+                                    if (has_hi) {
+                                        auto c1 = acc.template select<M_DPAS * tile_n, 1>((NR + n) * M_DPAS * tile_n);
+                                        c1 = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                                           std::uint32_t, std::uint32_t,
+                                                           precision, Precision::s8>(c1.read(), bw, a_hi);
+                                    }
+                                }
+                            }
+                        }
+                        if (ks + 1 < 4) {
+                            store_stage(next_base, av_reg, bv_reg);
+                            es::barrier();
+                        }
+                    }
+
+                    if (active_row) {
+                        #pragma unroll
+                        for (int m = 0; m < MR; ++m) {
+                            if (m == 0 || has_hi) {
+                                #pragma unroll
+                                for (int n = 0; n < NR; ++n) {
+                                    const auto nt = nt_base + n;
+                                    if (nt < n_tiles) {
+                                        auto ws = w_scale.template select<tile_n, 1>(n * tile_n);
+                                        #pragma unroll
+                                        for (int r = 0; r < M_DPAS; ++r) {
+                                            const int idx = ((m * NR + n) * M_DPAS + r) * tile_n;
+                                            es::simd<float, tile_n> val = acc.template select<tile_n, 1>(idx).read();
+                                            total.template select<tile_n, 1>(idx) = scaled_accumulate(
+                                                val, ws * a_scale[m * M_DPAS + r],
+                                                total.template select<tile_n, 1>(idx).read());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!active_row) return;
+                const bool c_aligned = (reinterpret_cast<std::uintptr_t>(c) % 16 == 0) && (outputs % 4 == 0);
+                es::simd<std::uint32_t, tile_n> lanes(0, 1);
+                #pragma unroll
+                for (int n = 0; n < NR; ++n) {
+                    const auto nt = nt_base + n;
+                    if (nt >= n_tiles) break;
+                    const auto col = nt * tile_n;
+                    const auto rem = outputs - col;
+                    const bool full_tile = c_aligned && (rem >= tile_n);
+                    es::simd_mask<tile_n> valid = lanes < static_cast<std::uint32_t>(rem > tile_n ? tile_n : rem);
+                    #pragma unroll
+                    for (int m = 0; m < MR; ++m) {
+                        if (m == 1 && !has_hi) break;
+                        const auto row_base = row + m * M_DPAS;
+                        #pragma unroll
+                        for (int r = 0; r < M_DPAS; ++r) {
+                            if (row_base + r < live_rows) {
+                                const int idx = ((m * NR + n) * M_DPAS + r) * tile_n;
+                                es::simd<float, tile_n> val = total.template select<tile_n, 1>(idx).read();
+                                float* dst = c + (row_base + r) * outputs + col;
+                                if (full_tile) {
+                                    es::block_store<float, tile_n>(dst, val);
+                                } else {
+                                    es::scatter<float, tile_n>(dst, lanes * sizeof(float), val, valid);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+    });
+}
+
+// Split-K kernel for narrow-N, wide-K matrices on Battlemage (decode M <= 4 and prefill M > 4).
+template <unsigned B, int M_DPAS, std::size_t SK_PARTS = split_k_parts>
+sycl::event submit_esimd_splitk(sycl::queue& queue, std::size_t matrices, std::size_t rows, std::size_t outputs,
+                                std::size_t inputs, const std::uint32_t* weights, float* c_base, std::size_t c_stride,
+                                const IntegerScratch& scratch, const std::vector<sycl::event>& deps,
+                                std::size_t a_slot_base) {
+    static_assert(B == 2 || B == 4 || B == 8);
+    static_assert(SK_PARTS == 4 || SK_PARTS == 8);
+    using Precision = es::xmx::dpas_argument_type;
+    constexpr auto precision = B == 2 ? Precision::s2 : B == 4 ? Precision::s4 : Precision::s8;
+    constexpr int k_tile = 32, pack = 32 / B;
+    constexpr int block_words = tile_n * (1 + group_k / pack);
+    constexpr int a_words = k_tile / 4, b_words = k_tile * tile_n / pack;
+    const auto groups = blocks(inputs, group_k);
+    const auto n_tiles = blocks(outputs, tile_n);
+    const auto m_blocks = blocks(rows, M_DPAS);
+    const auto padded = row_pad(rows);
+    const auto* a = scratch.values;
+    const auto* a_scales = scratch.scales;
+    float* partials = scratch.split_k;
+    const auto slice_stride = matrices * rows * outputs;
+
+    auto part = queue.submit([&](sycl::handler& handler) {
+        handler.depends_on(deps);
+        handler.parallel_for(
+            sycl::nd_range<3>({matrices * m_blocks, SK_PARTS, n_tiles}, {1, 1, 1}),
+            [=](sycl::nd_item<3> item) SYCL_ESIMD_KERNEL {
+                const auto bm = item.get_group(0);
+                const auto batch = bm / m_blocks;
+                const auto row = (bm % m_blocks) * M_DPAS;
+                const auto sk = item.get_group(1);
+                const auto nt = item.get_group(2);
+                const auto col = nt * tile_n;
+                const auto g_begin = sk * groups / SK_PARTS;
+                const auto g_end = (sk + 1) * groups / SK_PARTS;
+                if (g_begin >= g_end) return;
+
+                const auto* b = weights + batch * n_tiles * groups * block_words;
+                const auto a_matrix = a_slot_base + batch;
+                es::simd<float, M_DPAS * tile_n> total(0.0f);
+
+                for (std::size_t g = g_begin; g < g_end; ++g) {
+                    const auto* blk = b + (nt * groups + g) * block_words;
+                    es::simd<float, tile_n> w_scale =
+                        es::block_load<float, tile_n>(reinterpret_cast<const float*>(blk));
+                    const auto group = (a_matrix * padded + row) * groups + g;
+                    es::simd<std::int32_t, M_DPAS * tile_n> acc(0);
+                    #pragma unroll
+                    for (int k = 0; k < static_cast<int>(group_k); k += k_tile) {
+                        es::simd<std::uint32_t, M_DPAS * a_words> ax;
+                        #pragma unroll
+                        for (int r = 0; r < M_DPAS; ++r) {
+                            const auto* ptr = reinterpret_cast<const std::uint32_t*>(
+                                a + (group + r * groups) * group_k + k);
+                            ax.template select<a_words, 1>(r * a_words) = es::block_load<std::uint32_t, a_words>(ptr);
+                        }
+                        auto bw = load_b_tile<b_words>(blk + tile_n + k / pack * tile_n);
+                        acc = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t, std::uint32_t, std::uint32_t,
+                                            precision, Precision::s8>(acc, bw, ax);
+                    }
+                    #pragma unroll
+                    for (int r = 0; r < M_DPAS; ++r) {
+                        es::simd<float, tile_n> val = acc.template select<tile_n, 1>(r * tile_n).read();
+                        total.template select<tile_n, 1>(r * tile_n) = scaled_accumulate(
+                            val, w_scale * a_scales[group + r * groups],
+                            total.template select<tile_n, 1>(r * tile_n).read());
+                    }
+                }
+
+                float* dst_base = partials + sk * slice_stride + (matrices > 1 ? batch * rows * outputs : 0);
+                const bool c_aligned = (reinterpret_cast<std::uintptr_t>(dst_base) % 16 == 0) && (outputs % 4 == 0);
+                const auto rem = outputs - col;
+                es::simd<std::uint32_t, tile_n> lanes(0, 1);
+                es::simd_mask<tile_n> valid = lanes < static_cast<std::uint32_t>(rem > tile_n ? tile_n : rem);
+                for (std::size_t r = 0; r < static_cast<std::size_t>(M_DPAS) && row + r < rows; ++r) {
+                    es::simd<float, tile_n> val = total.template select<tile_n, 1>(r * tile_n).read();
+                    float* dst = dst_base + (row + r) * outputs + col;
+                    if (c_aligned && rem >= tile_n) {
+                        es::block_store<float, tile_n>(dst, val);
+                    } else {
+                        es::scatter<float, tile_n>(dst, lanes * sizeof(float), val, valid);
+                    }
+                }
+            });
+    });
+
+    const auto total_out = checked_product(matrices, checked_product(rows, outputs));
+    return queue.submit([&](sycl::handler& handler) {
+        handler.depends_on(part);
+        handler.parallel_for(sycl::range<1>(total_out), [=](sycl::id<1> idx) {
+            const auto i = idx[0];
+            const auto batch = i / (rows * outputs);
+            const auto rem = i % (rows * outputs);
+            float sum = 0.0f;
+            for (std::size_t sk = 0; sk < SK_PARTS; ++sk) {
+                sum += partials[sk * slice_stride + i];
+            }
+            c_base[batch * c_stride + rem] = sum;
+        });
+    });
+}
+
+// Aligned Battlemage ESIMD BF16 DPAS kernel.
+template <int M_DPAS, int MR, int NR, bool Indirect>
+sycl::event submit_esimd_bf16(sycl::queue& queue, std::size_t matrices, std::size_t rows, std::size_t outputs,
+                              std::size_t inputs, const Activation* a_base, std::size_t a_stride,
+                              const std::uint32_t* weights, float* c_base, std::size_t c_stride,
+                              const std::vector<sycl::event>& deps, const Jobs& jobs) {
+    static_assert(MR == 1 || (MR == 2 && M_DPAS == 8));
+    constexpr int k_tile = 16; // 8 pairs of BF16
+    constexpr int a_words = k_tile / 2;
+    constexpr int b_words = k_tile * tile_n / 2; // 128 dwords
+    constexpr int block_words = group_k * tile_n / 2;
+    constexpr int m_block = MR * M_DPAS;
+    const auto groups = blocks(inputs, group_k);
+    const auto n_tiles = blocks(outputs, tile_n);
+    const auto n_blocks = blocks(n_tiles, NR);
+    const auto m_blocks = blocks(rows, m_block);
+    const std::size_t wg_n = (n_blocks >= 4 && n_blocks % 4 == 0) ? 4 : (n_blocks >= 2 && n_blocks % 2 == 0) ? 2 : 1;
+
+    return queue.submit([&](sycl::handler& handler) {
+        handler.depends_on(deps);
+        handler.parallel_for(
+            sycl::nd_range<3>({matrices, m_blocks, n_blocks}, {1, 1, wg_n}),
+            [=](sycl::nd_item<3> item) SYCL_ESIMD_KERNEL {
+                const auto batch = item.get_group(0);
+                const auto row = item.get_group(1) * m_block;
+                const auto live_rows = Indirect ? jobs[batch].rows : rows;
+                if (row >= live_rows) return;
+                const auto nt_base = item.get_global_id(2) * NR;
+                if (nt_base >= n_tiles) return;
+                const auto* a = Indirect ? jobs[batch].input : a_base + batch * a_stride;
+                const auto* b = Indirect ? jobs[batch].weights : weights + batch * n_tiles * groups * block_words;
+                auto* c = Indirect ? jobs[batch].output : c_base + batch * c_stride;
+                const bool has_hi = (MR == 2) && (row + M_DPAS < live_rows);
+
+                es::simd<float, MR * NR * M_DPAS * tile_n> acc(0.0f);
+                for (std::size_t g = 0; g < groups; ++g) {
+                    for (int k = 0; k < static_cast<int>(group_k); k += k_tile) {
+                        const auto col_k = g * group_k + k;
+                        if (col_k >= inputs) break;
+                        es::simd<Activation, MR * M_DPAS * k_tile> ax;
+                        #pragma unroll
+                        for (int m = 0; m < MR; ++m) {
+                            if (m == 0 || has_hi) {
+                                const auto row_base = row + m * M_DPAS;
+                                #pragma unroll
+                                for (int r = 0; r < M_DPAS; ++r) {
+                                    if (row_base + r < live_rows) {
+                                        ax.template select<k_tile, 1>((m * M_DPAS + r) * k_tile) =
+                                            es::block_load<Activation, k_tile>(a + (row_base + r) * inputs + col_k);
+                                    } else {
+                                        ax.template select<k_tile, 1>((m * M_DPAS + r) * k_tile) = Activation(0.0f);
+                                    }
+                                }
+                            }
+                        }
+                        #pragma unroll
+                        for (int n = 0; n < NR; ++n) {
+                            const auto nt = nt_base + n;
+                            if (nt < n_tiles) {
+                                const auto* blk = b + (nt * groups + g) * block_words;
+                                auto bw_u = load_b_tile<b_words>(blk + k / 2 * tile_n);
+                                auto bw = bw_u.template bit_cast_view<Activation>().read();
+                                #pragma unroll
+                                for (int m = 0; m < MR; ++m) {
+                                    if (m == 0 || has_hi) {
+                                        auto c_slice = acc.template select<M_DPAS * tile_n, 1>(
+                                            (m * NR + n) * M_DPAS * tile_n);
+                                        auto a_slice = ax.template select<M_DPAS * k_tile, 1>(
+                                            m * M_DPAS * k_tile);
+                                        c_slice = es::xmx::dpas<8, M_DPAS, float, float, Activation, Activation,
+                                                                es::xmx::dpas_argument_type::bf16,
+                                                                es::xmx::dpas_argument_type::bf16>(
+                                            c_slice.read(), bw, a_slice.read());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                const bool c_aligned = (reinterpret_cast<std::uintptr_t>(c) % 16 == 0) && (outputs % 4 == 0);
+                es::simd<std::uint32_t, tile_n> lanes(0, 1);
+                #pragma unroll
+                for (int n = 0; n < NR; ++n) {
+                    const auto nt = nt_base + n;
+                    if (nt >= n_tiles) break;
+                    const auto col = nt * tile_n;
+                    const auto rem = outputs - col;
+                    const bool full_tile = c_aligned && (rem >= tile_n);
+                    es::simd_mask<tile_n> valid = lanes < static_cast<std::uint32_t>(rem > tile_n ? tile_n : rem);
+                    #pragma unroll
+                    for (int m = 0; m < MR; ++m) {
+                        if (m == 1 && !has_hi) break;
+                        const auto row_base = row + m * M_DPAS;
+                        #pragma unroll
+                        for (int r = 0; r < M_DPAS; ++r) {
+                            if (row_base + r < live_rows) {
+                                const int idx = ((m * NR + n) * M_DPAS + r) * tile_n;
+                                es::simd<float, tile_n> val = acc.template select<tile_n, 1>(idx).read();
+                                float* dst = c + (row_base + r) * outputs + col;
+                                if (full_tile) {
+                                    es::block_store<float, tile_n>(dst, val);
+                                } else {
+                                    es::scatter<float, tile_n>(dst, lanes * sizeof(float), val, valid);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+    });
+}
+
+template <unsigned B, int IndirectMode, typename PJobs = PreparedJobs>
+sycl::event dispatch_esimd_quant(sycl::queue& queue, std::size_t matrices, std::size_t rows, std::size_t outputs,
+                                 std::size_t inputs, const std::uint32_t* weights, float* c_base, std::size_t c_stride,
+                                 const Jobs& jobs, const PJobs& pjobs, const IntegerScratch& scratch,
+                                 const std::vector<sycl::event>& deps, std::size_t a_slot_base = 0) {
+    const auto n_tiles = blocks(outputs, tile_n);
+    const auto groups = blocks(inputs, group_k);
+    if (rows == 1) {
+        if constexpr (IndirectMode == 0) {
+            if (scratch.split_k && matrices <= 2 && n_tiles <= 16 && groups >= 16 &&
+                scratch.split_k_floats >= 8 * matrices * rows * outputs) {
+                return submit_esimd_splitk<B, 1, 8>(queue, matrices, rows, outputs, inputs, weights, c_base, c_stride,
+                                                    scratch, deps, a_slot_base);
+            }
+            if (scratch.split_k && matrices <= 2 && n_tiles < 32 && groups >= 16 &&
+                scratch.split_k_floats >= split_k_parts * matrices * rows * outputs) {
+                return submit_esimd_splitk<B, 1, 4>(queue, matrices, rows, outputs, inputs, weights, c_base, c_stride,
+                                                    scratch, deps, a_slot_base);
+            }
+        }
+        if (n_tiles >= 512 && n_tiles % 2 == 0) {
+            return submit_esimd_quant<B, 1, 1, 2, IndirectMode>(
+                queue, matrices, rows, outputs, inputs, weights, c_base, c_stride, jobs, pjobs, scratch, deps, a_slot_base);
+        }
+        return submit_esimd_quant<B, 1, 1, 1, IndirectMode>(
+            queue, matrices, rows, outputs, inputs, weights, c_base, c_stride, jobs, pjobs, scratch, deps, a_slot_base);
+    }
+    if (rows == 2) {
+        if constexpr (IndirectMode == 0) {
+            if (scratch.split_k && matrices <= 2 && n_tiles <= 16 && groups >= 16 &&
+                scratch.split_k_floats >= 8 * matrices * rows * outputs) {
+                return submit_esimd_splitk<B, 2, 8>(queue, matrices, rows, outputs, inputs, weights, c_base, c_stride,
+                                                    scratch, deps, a_slot_base);
+            }
+            if (scratch.split_k && matrices <= 2 && n_tiles < 32 && groups >= 16 &&
+                scratch.split_k_floats >= split_k_parts * matrices * rows * outputs) {
+                return submit_esimd_splitk<B, 2, 4>(queue, matrices, rows, outputs, inputs, weights, c_base, c_stride,
+                                                    scratch, deps, a_slot_base);
+            }
+        }
+        if (n_tiles % 2 == 0 && matrices * n_tiles >= 512) {
+            return submit_esimd_quant<B, 2, 1, 2, IndirectMode>(
+                queue, matrices, rows, outputs, inputs, weights, c_base, c_stride, jobs, pjobs, scratch, deps, a_slot_base);
+        }
+        return submit_esimd_quant<B, 2, 1, 1, IndirectMode>(
+            queue, matrices, rows, outputs, inputs, weights, c_base, c_stride, jobs, pjobs, scratch, deps, a_slot_base);
+    }
+    if (rows <= 4) {
+        if constexpr (IndirectMode == 0) {
+            if (scratch.split_k && matrices <= 2 && n_tiles <= 16 && groups >= 16 &&
+                scratch.split_k_floats >= 8 * matrices * rows * outputs) {
+                return submit_esimd_splitk<B, 4, 8>(queue, matrices, rows, outputs, inputs, weights, c_base, c_stride,
+                                                    scratch, deps, a_slot_base);
+            }
+            if (scratch.split_k && matrices <= 2 && n_tiles < 32 && groups >= 16 &&
+                scratch.split_k_floats >= split_k_parts * matrices * rows * outputs) {
+                return submit_esimd_splitk<B, 4, 4>(queue, matrices, rows, outputs, inputs, weights, c_base, c_stride,
+                                                    scratch, deps, a_slot_base);
+            }
+        }
+        if (n_tiles % 2 == 0 && matrices * n_tiles >= 256) {
+            return submit_esimd_quant<B, 4, 1, 2, IndirectMode>(
+                queue, matrices, rows, outputs, inputs, weights, c_base, c_stride, jobs, pjobs, scratch, deps, a_slot_base);
+        }
+        return submit_esimd_quant<B, 4, 1, 1, IndirectMode>(
+            queue, matrices, rows, outputs, inputs, weights, c_base, c_stride, jobs, pjobs, scratch, deps, a_slot_base);
+    }
+    if (rows <= 8) {
+        if (n_tiles % 4 == 0 && matrices * n_tiles >= 128) {
+            return submit_esimd_quant<B, 8, 1, 4, IndirectMode>(
+                queue, matrices, rows, outputs, inputs, weights, c_base, c_stride, jobs, pjobs, scratch, deps, a_slot_base);
+        }
+        if (n_tiles % 2 == 0) {
+            return submit_esimd_quant<B, 8, 1, 2, IndirectMode>(
+                queue, matrices, rows, outputs, inputs, weights, c_base, c_stride, jobs, pjobs, scratch, deps, a_slot_base);
+        }
+        return submit_esimd_quant<B, 8, 1, 1, IndirectMode>(
+            queue, matrices, rows, outputs, inputs, weights, c_base, c_stride, jobs, pjobs, scratch, deps, a_slot_base);
+    }
+    // Test before SLM dispatch: actual HC rank 256 has exactly 16 N tiles.
+    // Use split-K only for narrow M (rows < 64); at rows >= 64, 64x128 SLM cooperative
+    // tiling already saturates all Xe2 cores with 4x better weight reuse and zero split-K partials.
+    if constexpr (IndirectMode == 0) {
+        if (rows < 64 && scratch.split_k && matrices <= 2 && n_tiles <= 16 && groups >= 16 &&
+            scratch.split_k_floats >= 8 * matrices * rows * outputs) {
+            return submit_esimd_splitk<B, 8, 8>(queue, matrices, rows, outputs, inputs, weights, c_base, c_stride,
+                                                scratch, deps, a_slot_base);
+        }
+    }
+    // Prefill (rows >= 64, n_tiles >= 16): 4x4 workgroup (64x128) doubles B-tile SLM reuse across 4 M-threads.
+    if (rows >= 64 && n_tiles >= 16) {
+        return submit_esimd_quant_slm<B, IndirectMode, 4>(
+            queue, matrices, rows, outputs, inputs, weights, c_base, c_stride, jobs, pjobs, scratch, deps, a_slot_base);
+    }
+    // Prefill (rows >= 32, n_tiles >= 16): 2x4 workgroup (32x128) + double-buffered SLM cooperative tiling.
+    if (rows >= 32 && n_tiles >= 16) {
+        return submit_esimd_quant_slm<B, IndirectMode, 2>(
+            queue, matrices, rows, outputs, inputs, weights, c_base, c_stride, jobs, pjobs, scratch, deps, a_slot_base);
+    }
+    // Prefill (rows >= 9): 2D register-blocked MR=2 (16 rows) x NR=4/2/1 (up to 64 cols) per thread.
+    if (n_tiles % 4 == 0) {
+        return submit_esimd_quant<B, 8, 2, 4, IndirectMode>(
+            queue, matrices, rows, outputs, inputs, weights, c_base, c_stride, jobs, pjobs, scratch, deps, a_slot_base);
+    }
+    if (n_tiles % 2 == 0) {
+        return submit_esimd_quant<B, 8, 2, 2, IndirectMode>(
+            queue, matrices, rows, outputs, inputs, weights, c_base, c_stride, jobs, pjobs, scratch, deps, a_slot_base);
+    }
+    return submit_esimd_quant<B, 8, 2, 1, IndirectMode>(
+        queue, matrices, rows, outputs, inputs, weights, c_base, c_stride, jobs, pjobs, scratch, deps, a_slot_base);
+}
+
+template <unsigned B, std::size_t M, bool Indirect = false>
+sycl::event submit(sycl::queue& queue, std::size_t matrices, std::size_t rows, std::size_t outputs,
+                   std::size_t inputs, const Activation* a_base, std::size_t a_stride,
+                   const std::uint32_t* weights, float* c_base, std::size_t c_stride,
+                   const std::vector<sycl::event>& deps, Dot dot, const Jobs& jobs = {},
+                   IntegerScratch* scratch = nullptr) {
+    if constexpr (B != 16) {
+        if (dot != Dot::bf16) {
+            if (dot == Dot::subbyte && !scratch) {
+                throw std::invalid_argument("native subbyte DPAS requires integer activation scratch");
+            }
+            if (scratch) {
+                scratch->prepared = prepare_integer_impl<Indirect ? 1 : 0>(
+                    queue, matrices, rows, inputs, a_base, a_stride, jobs, {}, *scratch, deps);
+                scratch->busy = scratch->prepared;
+                auto run = [&] {
+                    const bool use_esimd = (dot == Dot::subbyte) || (B == 8 && dot == Dot::integer);
+                    if (use_esimd) {
+                        return dispatch_esimd_quant<B, Indirect ? 1 : 0>(
+                            queue, matrices, rows, outputs, inputs, weights, c_base, c_stride,
+                            jobs, {}, *scratch, {*scratch->prepared});
+                    }
+                    return submit_integer<B, M, Indirect, true>(
+                        queue, matrices, rows, outputs, inputs, a_base, a_stride, weights, c_base, c_stride,
+                        {*scratch->prepared}, jobs, scratch->values, scratch->scales);
+                };
+                auto done = run();
+                scratch->busy = done;
+                return done;
+            }
+            return submit_integer<B, M, Indirect>(queue, matrices, rows, outputs, inputs, a_base, a_stride,
+                                                  weights, c_base, c_stride, deps, jobs);
+        }
+    }
+    constexpr unsigned values_per_word = 32 / B;
+    constexpr unsigned mask = (1u << B) - 1;
+    constexpr int sign = 1 << (B - 1);
+    constexpr std::size_t header_words = B == 16 ? 0 : tile_n;
+    constexpr std::size_t block_words = header_words + tile_n * group_k / values_per_word;
+    const auto groups = blocks(inputs, group_k);
+    const auto n_tiles = blocks(outputs, tile_n);
+    const auto m_tiles = blocks(rows, M);
+    const auto work_items = checked_product(n_tiles, sg_size);
+    constexpr auto io_alignment = 16;
+    const bool aligned_a = inputs % (io_alignment / sizeof(Activation)) == 0 && (Indirect ?
+        std::all_of(jobs.items.begin(), jobs.items.begin() + matrices, [](const Job& j) {
+            return reinterpret_cast<std::uintptr_t>(j.input) % io_alignment == 0;
+        }) : (reinterpret_cast<std::uintptr_t>(a_base) % io_alignment == 0 &&
+              (matrices == 1 || a_stride % (io_alignment / sizeof(Activation)) == 0)));
+    const bool aligned_c = outputs % (io_alignment / sizeof(float)) == 0 && (Indirect ?
+        std::all_of(jobs.items.begin(), jobs.items.begin() + matrices, [](const Job& j) {
+            return reinterpret_cast<std::uintptr_t>(j.output) % io_alignment == 0;
+        }) : (reinterpret_cast<std::uintptr_t>(c_base) % io_alignment == 0 &&
+              (matrices == 1 || c_stride % (io_alignment / sizeof(float)) == 0)));
+
+    if constexpr (B == 16) {
+        if (aligned_a && inputs % tile_k == 0) {
+            if (rows == 1) {
+                return submit_esimd_bf16<1, 1, 1, Indirect>(queue, matrices, rows, outputs, inputs, a_base, a_stride,
+                                                            weights, c_base, c_stride, deps, jobs);
+            }
+            if (rows <= 4) {
+                return submit_esimd_bf16<4, 1, 2, Indirect>(queue, matrices, rows, outputs, inputs, a_base, a_stride,
+                                                            weights, c_base, c_stride, deps, jobs);
+            }
+            if (rows <= 8) {
+                return submit_esimd_bf16<8, 1, 2, Indirect>(queue, matrices, rows, outputs, inputs, a_base, a_stride,
+                                                            weights, c_base, c_stride, deps, jobs);
+            }
+            return submit_esimd_bf16<8, 2, 4, Indirect>(queue, matrices, rows, outputs, inputs, a_base, a_stride,
+                                                        weights, c_base, c_stride, deps, jobs);
+        }
+    }
+
+    return queue.submit([&](sycl::handler& handler) {
+        handler.depends_on(deps);
+        sycl::local_accessor<TileStorage<M>, 1> slm(1, handler);
+        handler.parallel_for(sycl::nd_range<3>({matrices, m_tiles, work_items}, {1, 1, sg_size}),
+            [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(sg_size)]] {
+                using Group = sycl::sub_group;
+                using sycl::access::address_space;
+                using sycl::access::decorated;
+                const auto sg = item.get_sub_group();
+                const auto lane = sg.get_local_linear_id();
+                const auto batch = item.get_group(0);
+                const auto row = item.get_group(1) * M;
+                const auto live_rows = Indirect ? jobs[batch].rows : rows;
+                if (row >= live_rows) return;
+                const auto col = item.get_group(2) * tile_n;
+                const auto* a = Indirect ? jobs[batch].input : a_base + batch * a_stride;
+                auto* c = Indirect ? jobs[batch].output : c_base + batch * c_stride;
+                const auto* w_base = Indirect ? jobs[batch].weights : weights + batch * n_tiles * groups * block_words;
+                const auto* weight_tile = w_base + item.get_group(2) * groups * block_words;
+                auto& local = slm[0];
+                auto a_slm = sycl::address_space_cast<address_space::local_space, decorated::no>(local.a);
+                auto b_slm = sycl::address_space_cast<address_space::local_space, decorated::no>(local.b);
+                auto c_slm = sycl::address_space_cast<address_space::local_space, decorated::no>(local.c);
+                mx::joint_matrix<Group, Activation, mx::use::a, M, tile_k, mx::layout::row_major> x;
+                mx::joint_matrix<Group, Activation, mx::use::b, tile_k, tile_n, mx::layout::ext_intel_packed> w;
+                mx::joint_matrix<Group, float, mx::use::accumulator, M, tile_n> acc;
+                mx::joint_matrix_fill(sg, acc, 0.0f);
+                const bool full_rows = live_rows - row >= M;
+                for (std::size_t g = 0; g < groups; ++g) {
+                    const auto* group = weight_tile + g * block_words;
+                    const auto group_start = g * group_k;
+                    const auto available = sycl::min(group_k, inputs - group_start);
+                    for (std::size_t offset = 0; offset < available; offset += tile_k) {
+                        if constexpr (B != 16) {
+                            const float scale = sycl::bit_cast<float>(group[lane]);
+                            static_assert(tile_k % values_per_word == 0);
+                            for (std::size_t widx = 0; widx < tile_k / values_per_word; ++widx) {
+                                const auto p = offset / values_per_word + widx;
+                                const auto word = group[header_words + p * tile_n + lane];
+                                for (std::size_t j = 0; j < values_per_word; ++j) {
+                                    const auto kk = widx * values_per_word + j;
+                                    const auto code = static_cast<int>((word >> (j * B)) & mask);
+                                    const int quant = (code ^ sign) - sign;
+                                    local.b[(kk / vnni) * tile_n * vnni + lane * vnni + kk % vnni] =
+                                        Activation(scale * static_cast<float>(quant));
+                                }
+                            }
+                        }
+                        const auto base = group_start + offset;
+                        const bool direct_a = aligned_a && full_rows && inputs - base >= tile_k;
+                        if (!direct_a) {
+                            for (std::size_t r = 0; r < M; ++r) {
+                                local.a[r * tile_k + lane] = r < live_rows - row && lane < inputs - base
+                                    ? a[(row + r) * inputs + base + lane] : Activation(0.0f);
+                            }
+                        }
+                        if (B != 16 || !direct_a) sycl::group_barrier(sg);
+                        if (direct_a) {
+                            auto a_global = sycl::address_space_cast<address_space::global_space, decorated::no>(
+                                a + row * inputs + base);
+                            mx::joint_matrix_load(sg, x, a_global, inputs);
+                        } else {
+                            mx::joint_matrix_load(sg, x, a_slm, tile_k);
+                        }
+                        if constexpr (B == 16) {
+                            const auto* tile = reinterpret_cast<const Activation*>(group + offset / vnni * tile_n);
+                            const auto ptr = sycl::address_space_cast<address_space::global_space, decorated::no>(tile);
+                            mx::joint_matrix_load(sg, w, ptr, tile_n * vnni);
+                        } else {
+                            mx::joint_matrix_load(sg, w, b_slm, tile_n * vnni);
+                        }
+                        mx::joint_matrix_mad(sg, acc, x, w, acc);
+                        if (B != 16 || !direct_a) sycl::group_barrier(sg);
+                    }
+                }
+                if (aligned_c && full_rows && outputs - col >= tile_n) {
+                    auto c_global = sycl::address_space_cast<address_space::global_space, decorated::no>(
+                        c + row * outputs + col);
+                    mx::joint_matrix_store(sg, acc, c_global, outputs, mx::layout::row_major);
+                } else {
+                    mx::joint_matrix_store(sg, acc, c_slm, tile_n, mx::layout::row_major);
+                    sycl::group_barrier(sg);
+                    if (lane < outputs - col) {
+                        for (std::size_t r = 0; r < M && r < live_rows - row; ++r) {
+                            c[(row + r) * outputs + col + lane] = local.c[r * tile_n + lane];
+                        }
+                    }
+                }
+            });
+    });
+}
+
+template <unsigned B>
+sycl::event submit_rows(sycl::queue& queue, std::size_t matrices, std::size_t rows, std::size_t outputs,
+                        std::size_t inputs, const Activation* a, std::size_t a_stride,
+                        const std::uint32_t* weights, float* c, std::size_t c_stride,
+                        const std::vector<sycl::event>& deps, Dot dot, IntegerScratch* scratch = nullptr) {
+    if (rows == 1) {
+        return submit<B, 1>(queue, matrices, rows, outputs, inputs, a, a_stride, weights, c, c_stride, deps, dot, {}, scratch);
+    }
+    if (rows <= 4) {
+        return submit<B, 4>(queue, matrices, rows, outputs, inputs, a, a_stride, weights, c, c_stride, deps, dot, {}, scratch);
+    }
+    return submit<B, 8>(queue, matrices, rows, outputs, inputs, a, a_stride, weights, c, c_stride, deps, dot, {}, scratch);
+}
+
+ESIMD_INLINE es::simd<float, tile_n> eval_sigmoid(es::simd<float, tile_n> x) {
+    es::simd<float, tile_n> z = es::exp(-es::abs(x));
+    es::simd<float, tile_n> sig = z / (1.0f + z);
+    sig.merge(1.0f / (1.0f + z), x >= 0.0f);
+    return sig;
+}
+
+ESIMD_INLINE es::simd<float, tile_n> eval_swiglu_bf16(
+    es::simd<float, tile_n> gv, es::simd<float, tile_n> uv, float limit, bool clamp_product) {
+    es::simd<float, tile_n> z = es::exp(-es::abs(gv));
+    es::simd<float, tile_n> sig = z / (1.0f + z);
+    sig.merge(1.0f / (1.0f + z), gv >= 0.0f);
+    es::simd<float, tile_n> g_act = gv * sig;
+    es::simd<float, tile_n> res;
+    if (limit == 0.0f) {
+        res = g_act * uv;
+    } else if (clamp_product) {
+        res = es::min(es::max(g_act * uv, -limit), limit);
+    } else {
+        res = es::min(g_act, limit) * es::min(es::max(uv, -limit), limit);
+    }
+    es::simd<Activation, tile_n> bf = res;
+    es::simd<float, tile_n> out = bf;
+    return out;
+}
+
+template <unsigned B, int M_DPAS, int MR = 1, typename JobView = FusedJobs>
+sycl::event submit_fused_swiglu_quant(
+    sycl::queue& queue, std::size_t rows, std::size_t intermediate, std::size_t inputs,
+    std::size_t job_count, const JobView& jobs,
+    const IntegerScratch& in_scratch, IntegerScratch& out_scratch,
+    bool clamp_product, const std::vector<sycl::event>& deps) {
+    static_assert(B == 2 || B == 4 || B == 8);
+    static_assert(MR == 1 || (MR == 2 && M_DPAS == 8));
+    using Precision = es::xmx::dpas_argument_type;
+    constexpr auto precision = B == 2 ? Precision::s2 : B == 4 ? Precision::s4 : Precision::s8;
+    constexpr int k_tile = 32, pack = 32 / B;
+    constexpr int block_words = tile_n * (1 + group_k / pack);
+    constexpr int a_words = k_tile / 4, b_words = k_tile * tile_n / pack;
+    constexpr int threads_per_group = 4;
+    constexpr int m_block = MR * M_DPAS;
+    const auto in_groups = blocks(inputs, group_k);
+    const auto out_groups = intermediate / group_k;
+    const auto m_tiles = blocks(rows, m_block);
+    const auto padded = row_pad(rows);
+    const auto* a = in_scratch.values;
+    const auto* a_scales = in_scratch.scales;
+    auto* out_q = out_scratch.values;
+    auto* out_s = out_scratch.scales;
+
+    const auto grf_props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::intel::experimental::grf_size<(M_DPAS >= 4) ? 256 : 128>};
+    return queue.submit([&](sycl::handler& handler) {
+        handler.depends_on(deps);
+        handler.parallel_for(
+            sycl::nd_range<3>({job_count, m_tiles, out_groups * threads_per_group}, {1, 1, threads_per_group}), grf_props,
+            [=](sycl::nd_item<3> item) SYCL_ESIMD_KERNEL {
+                constexpr std::uint32_t meta_slm_bytes = M_DPAS * 16 * sizeof(float);
+                constexpr std::uint32_t a_slm_bytes = (M_DPAS == 8) ? (m_block * a_words * sizeof(std::uint32_t)) : 0u;
+                es::slm_init<meta_slm_bytes + a_slm_bytes>();
+                const auto batch = item.get_group(0);
+                const auto row = item.get_group(1) * m_block;
+                const auto ig = item.get_group(2);
+                const auto tid = item.get_local_id(2);
+                const auto& job = jobs[batch];
+                const auto live_rows = job.rows;
+                if (!live_rows) return;
+                if (row >= live_rows) {
+                    for (int r = 0; r < m_block && row + r < padded; ++r) {
+                        const auto out_g = (job.output_slot * padded + row + r) * out_groups + ig;
+                        auto* dst = reinterpret_cast<std::uint32_t*>(out_q + out_g * group_k + tid * 32);
+                        es::block_store<std::uint32_t, 8>(dst, es::simd<std::uint32_t, 8>(0));
+                        if (tid == 0) out_s[out_g] = 0.0f;
+                    }
+                    return;
+                }
+
+                const bool has_hi = (MR == 2) && (row + M_DPAS < live_rows);
+                const auto nt0 = ig * 8 + tid * 2;
+                const auto nt1 = nt0 + 1;
+                es::simd<float, MR * 2 * M_DPAS * tile_n> g_total(0.0f);
+                es::simd<float, MR * 2 * M_DPAS * tile_n> u_total(0.0f);
+
+                for (std::size_t g = 0; g < in_groups; ++g) {
+                    const auto a_grp_lo = (job.input_slot * padded + row) * in_groups + g;
+                    const auto a_grp_hi = a_grp_lo + M_DPAS * in_groups;
+                    es::simd<float, MR * M_DPAS> a_scale(0.0f);
+                    #pragma unroll
+                    for (int m = 0; m < MR; ++m) {
+                        if (m == 0 || has_hi) {
+                            const auto a_grp = m == 0 ? a_grp_lo : a_grp_hi;
+                            #pragma unroll
+                            for (int r = 0; r < M_DPAS; ++r) {
+                                a_scale[m * M_DPAS + r] = a_scales[a_grp + r * in_groups];
+                            }
+                        }
+                    }
+                    const auto* gb0 = job.gate_weights + (nt0 * in_groups + g) * block_words;
+                    const auto* gb1 = job.gate_weights + (nt1 * in_groups + g) * block_words;
+                    const auto* ub0 = job.up_weights + (nt0 * in_groups + g) * block_words;
+                    const auto* ub1 = job.up_weights + (nt1 * in_groups + g) * block_words;
+
+                    es::simd<float, tile_n> gs0 = es::block_load<float, tile_n>(reinterpret_cast<const float*>(gb0));
+                    es::simd<float, tile_n> gs1 = es::block_load<float, tile_n>(reinterpret_cast<const float*>(gb1));
+                    es::simd<float, tile_n> us0 = es::block_load<float, tile_n>(reinterpret_cast<const float*>(ub0));
+                    es::simd<float, tile_n> us1 = es::block_load<float, tile_n>(reinterpret_cast<const float*>(ub1));
+
+                    es::simd<std::int32_t, MR * M_DPAS * tile_n> gacc0(0), gacc1(0), uacc0(0), uacc1(0);
+                    #pragma unroll
+                    for (int k = 0; k < static_cast<int>(group_k); k += k_tile) {
+                        es::simd<std::uint32_t, M_DPAS * a_words> ax_lo;
+                        es::simd<std::uint32_t, M_DPAS * a_words> ax_hi;
+                        if constexpr (M_DPAS == 8) {
+                            #pragma unroll
+                            for (int m = 0; m < MR; ++m) {
+                                if (m == 0 || has_hi) {
+                                    const auto a_grp = m == 0 ? a_grp_lo : a_grp_hi;
+                                    #pragma unroll
+                                    for (int lr = 0; lr < 2; ++lr) {
+                                        const int r = static_cast<int>(tid) * 2 + lr;
+                                        const auto* ptr = reinterpret_cast<const std::uint32_t*>(
+                                            a + (a_grp + r * in_groups) * group_k + k);
+                                        auto av = es::block_load<std::uint32_t, a_words>(ptr);
+                                        es::slm_block_store<std::uint32_t, a_words>(
+                                            meta_slm_bytes + static_cast<std::uint32_t>((m * M_DPAS + r) * a_words * 4u), av);
+                                    }
+                                }
+                            }
+                            es::barrier();
+                            ax_lo = es::slm_block_load<std::uint32_t, M_DPAS * a_words>(meta_slm_bytes);
+                            if constexpr (MR == 2) {
+                                if (has_hi) {
+                                    ax_hi = es::slm_block_load<std::uint32_t, M_DPAS * a_words>(
+                                        meta_slm_bytes + static_cast<std::uint32_t>(M_DPAS * a_words * 4u));
+                                }
+                            }
+                        } else {
+                            #pragma unroll
+                            for (int r = 0; r < M_DPAS; ++r) {
+                                const auto* ptr = reinterpret_cast<const std::uint32_t*>(
+                                    a + (a_grp_lo + r * in_groups) * group_k + k);
+                                ax_lo.template select<a_words, 1>(r * a_words) = es::block_load<std::uint32_t, a_words>(ptr);
+                            }
+                        }
+                        const auto off = tile_n + k / pack * tile_n;
+                        if constexpr (B == 2 || B == 4) {
+                            // Issue all 4 B-tile loads in parallel for max GDDR6 MLP on subbyte weights.
+                            auto bg0 = load_b_tile<b_words>(gb0 + off);
+                            auto bg1 = load_b_tile<b_words>(gb1 + off);
+                            auto bu0 = load_b_tile<b_words>(ub0 + off);
+                            auto bu1 = load_b_tile<b_words>(ub1 + off);
+                            gacc0.template select<M_DPAS * tile_n, 1>(0) = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                std::uint32_t, std::uint32_t, precision, Precision::s8>(
+                                gacc0.template select<M_DPAS * tile_n, 1>(0).read(), bg0, ax_lo);
+                            gacc1.template select<M_DPAS * tile_n, 1>(0) = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                std::uint32_t, std::uint32_t, precision, Precision::s8>(
+                                gacc1.template select<M_DPAS * tile_n, 1>(0).read(), bg1, ax_lo);
+                            uacc0.template select<M_DPAS * tile_n, 1>(0) = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                std::uint32_t, std::uint32_t, precision, Precision::s8>(
+                                uacc0.template select<M_DPAS * tile_n, 1>(0).read(), bu0, ax_lo);
+                            uacc1.template select<M_DPAS * tile_n, 1>(0) = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                std::uint32_t, std::uint32_t, precision, Precision::s8>(
+                                uacc1.template select<M_DPAS * tile_n, 1>(0).read(), bu1, ax_lo);
+                            if constexpr (MR == 2) if (has_hi) {
+                                gacc0.template select<M_DPAS * tile_n, 1>(M_DPAS * tile_n) = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                    std::uint32_t, std::uint32_t, precision, Precision::s8>(
+                                    gacc0.template select<M_DPAS * tile_n, 1>(M_DPAS * tile_n).read(), bg0, ax_hi);
+                                gacc1.template select<M_DPAS * tile_n, 1>(M_DPAS * tile_n) = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                    std::uint32_t, std::uint32_t, precision, Precision::s8>(
+                                    gacc1.template select<M_DPAS * tile_n, 1>(M_DPAS * tile_n).read(), bg1, ax_hi);
+                                uacc0.template select<M_DPAS * tile_n, 1>(M_DPAS * tile_n) = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                    std::uint32_t, std::uint32_t, precision, Precision::s8>(
+                                    uacc0.template select<M_DPAS * tile_n, 1>(M_DPAS * tile_n).read(), bu0, ax_hi);
+                                uacc1.template select<M_DPAS * tile_n, 1>(M_DPAS * tile_n) = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                    std::uint32_t, std::uint32_t, precision, Precision::s8>(
+                                    uacc1.template select<M_DPAS * tile_n, 1>(M_DPAS * tile_n).read(), bu1, ax_hi);
+                            }
+                        } else {
+                            auto bg0 = load_b_tile<b_words>(gb0 + off);
+                            gacc0.template select<M_DPAS * tile_n, 1>(0) = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                std::uint32_t, std::uint32_t, precision, Precision::s8>(
+                                gacc0.template select<M_DPAS * tile_n, 1>(0).read(), bg0, ax_lo);
+                            if constexpr (MR == 2) if (has_hi) {
+                                gacc0.template select<M_DPAS * tile_n, 1>(M_DPAS * tile_n) = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                    std::uint32_t, std::uint32_t, precision, Precision::s8>(
+                                    gacc0.template select<M_DPAS * tile_n, 1>(M_DPAS * tile_n).read(), bg0, ax_hi);
+                            }
+                            auto bg1 = load_b_tile<b_words>(gb1 + off);
+                            gacc1.template select<M_DPAS * tile_n, 1>(0) = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                std::uint32_t, std::uint32_t, precision, Precision::s8>(
+                                gacc1.template select<M_DPAS * tile_n, 1>(0).read(), bg1, ax_lo);
+                            if constexpr (MR == 2) if (has_hi) {
+                                gacc1.template select<M_DPAS * tile_n, 1>(M_DPAS * tile_n) = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                    std::uint32_t, std::uint32_t, precision, Precision::s8>(
+                                    gacc1.template select<M_DPAS * tile_n, 1>(M_DPAS * tile_n).read(), bg1, ax_hi);
+                            }
+                            auto bu0 = load_b_tile<b_words>(ub0 + off);
+                            uacc0.template select<M_DPAS * tile_n, 1>(0) = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                std::uint32_t, std::uint32_t, precision, Precision::s8>(
+                                uacc0.template select<M_DPAS * tile_n, 1>(0).read(), bu0, ax_lo);
+                            if constexpr (MR == 2) if (has_hi) {
+                                uacc0.template select<M_DPAS * tile_n, 1>(M_DPAS * tile_n) = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                    std::uint32_t, std::uint32_t, precision, Precision::s8>(
+                                    uacc0.template select<M_DPAS * tile_n, 1>(M_DPAS * tile_n).read(), bu0, ax_hi);
+                            }
+                            auto bu1 = load_b_tile<b_words>(ub1 + off);
+                            uacc1.template select<M_DPAS * tile_n, 1>(0) = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                std::uint32_t, std::uint32_t, precision, Precision::s8>(
+                                uacc1.template select<M_DPAS * tile_n, 1>(0).read(), bu1, ax_lo);
+                            if constexpr (MR == 2) if (has_hi) {
+                                uacc1.template select<M_DPAS * tile_n, 1>(M_DPAS * tile_n) = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                    std::uint32_t, std::uint32_t, precision, Precision::s8>(
+                                    uacc1.template select<M_DPAS * tile_n, 1>(M_DPAS * tile_n).read(), bu1, ax_hi);
+                            }
+                        }
+                        if constexpr (M_DPAS == 8) es::barrier();
+                    }
+                    #pragma unroll
+                    for (int m = 0; m < MR; ++m) {
+                        if (m == 0 || has_hi) {
+                            #pragma unroll
+                            for (int r = 0; r < M_DPAS; ++r) {
+                                const float as = a_scale[m * M_DPAS + r];
+                                const int src_idx = (m * M_DPAS + r) * tile_n;
+                                const int dst0 = (m * 2 * M_DPAS + r) * tile_n;
+                                const int dst1 = ((m * 2 + 1) * M_DPAS + r) * tile_n;
+                                es::simd<float, tile_n> gv0 = gacc0.template select<tile_n, 1>(src_idx).read();
+                                es::simd<float, tile_n> gv1 = gacc1.template select<tile_n, 1>(src_idx).read();
+                                es::simd<float, tile_n> uv0 = uacc0.template select<tile_n, 1>(src_idx).read();
+                                es::simd<float, tile_n> uv1 = uacc1.template select<tile_n, 1>(src_idx).read();
+                                g_total.template select<tile_n, 1>(dst0) = scaled_accumulate(
+                                    gv0, gs0 * as, g_total.template select<tile_n, 1>(dst0).read());
+                                g_total.template select<tile_n, 1>(dst1) = scaled_accumulate(
+                                    gv1, gs1 * as, g_total.template select<tile_n, 1>(dst1).read());
+                                u_total.template select<tile_n, 1>(dst0) = scaled_accumulate(
+                                    uv0, us0 * as, u_total.template select<tile_n, 1>(dst0).read());
+                                u_total.template select<tile_n, 1>(dst1) = scaled_accumulate(
+                                    uv1, us1 * as, u_total.template select<tile_n, 1>(dst1).read());
+                            }
+                        }
+                    }
+                }
+
+                const float limit = job.limit;
+                #pragma unroll
+                for (int m = 0; m < MR; ++m) {
+                    const auto row_base = row + m * M_DPAS;
+                    es::simd<float, 2 * M_DPAS * tile_n> act_vals;
+                    for (int r = 0; r < M_DPAS; ++r) {
+                        if (row_base + r < live_rows) {
+                            const int idx0 = (m * 2 * M_DPAS + r) * tile_n;
+                            const int idx1 = ((m * 2 + 1) * M_DPAS + r) * tile_n;
+                            auto r0 = eval_swiglu_bf16(g_total.template select<tile_n, 1>(idx0).read(),
+                                                       u_total.template select<tile_n, 1>(idx0).read(),
+                                                       limit, clamp_product);
+                            auto r1 = eval_swiglu_bf16(g_total.template select<tile_n, 1>(idx1).read(),
+                                                       u_total.template select<tile_n, 1>(idx1).read(),
+                                                       limit, clamp_product);
+                            act_vals.template select<tile_n, 1>(r * tile_n) = r0;
+                            act_vals.template select<tile_n, 1>((M_DPAS + r) * tile_n) = r1;
+                            const float p0 = es::hmax<float>(es::abs(r0));
+                            const float p1 = es::hmax<float>(es::abs(r1));
+                            const float lpeak = p0 > p1 ? p0 : p1;
+                            const bool bad = (r0 != r0).any() || (r1 != r1).any() ||
+                                             (es::abs(r0) == std::numeric_limits<float>::infinity()).any() ||
+                                             (es::abs(r1) == std::numeric_limits<float>::infinity()).any();
+                            es::simd<float, 4> meta(0.0f);
+                            meta[0] = lpeak;
+                            meta[1] = bad ? 1.0f : 0.0f;
+                            es::slm_block_store<float, 4>((r * 16 + tid * 4) * sizeof(float), meta);
+                        }
+                    }
+                    es::barrier();
+
+                    for (int r = 0; r < M_DPAS; ++r) {
+                        const auto out_g = (job.output_slot * padded + row_base + r) * out_groups + ig;
+                        auto* dst = reinterpret_cast<std::uint32_t*>(out_q + out_g * group_k + tid * 32);
+                        if (row_base + r < live_rows) {
+                            auto meta = es::slm_block_load<float, 16>(r * 16 * sizeof(float));
+                            float peak = meta[0];
+                            if (meta[4] > peak) peak = meta[4];
+                            if (meta[8] > peak) peak = meta[8];
+                            if (meta[12] > peak) peak = meta[12];
+                            const bool invalid = (meta[1] + meta[5] + meta[9] + meta[13]) > 0.0f;
+                            const float inv = (peak > 0.0f && !invalid) ? (127.0f / peak) : 0.0f;
+                            auto r0 = act_vals.template select<tile_n, 1>(r * tile_n).read();
+                            auto r1 = act_vals.template select<tile_n, 1>((M_DPAS + r) * tile_n).read();
+                            es::simd<std::int8_t, 32> q32(0);
+                            if (peak > 0.0f && !invalid) {
+                                q32.template select<tile_n, 1>(0) = es::rnde<float>(
+                                    es::min(es::max(r0 * inv, -127.0f), 127.0f));
+                                q32.template select<tile_n, 1>(tile_n) = es::rnde<float>(
+                                    es::min(es::max(r1 * inv, -127.0f), 127.0f));
+                            }
+                            es::block_store<std::uint32_t, 8>(dst, q32.template bit_cast_view<std::uint32_t>().read());
+                            if (tid == 0) out_s[out_g] = invalid ? std::numeric_limits<float>::quiet_NaN() : peak / 127.0f;
+                        } else if (row_base + r < padded) {
+                            es::block_store<std::uint32_t, 8>(dst, es::simd<std::uint32_t, 8>(0));
+                            if (tid == 0) out_s[out_g] = 0.0f;
+                        }
+                    }
+                    if constexpr (MR == 2) {
+                        if (m == 0) es::barrier();
+                    }
+                }
+            });
+    });
+}
+
+} // namespace
+
+std::size_t packed_word_count(std::size_t outputs, std::size_t inputs, Bits bits) {
+    const auto tiles = checked_product(blocks(outputs, tile_n), blocks(inputs, group_k));
+    return checked_product(tiles, tile_n * (1 + group_k * bit_count(bits) / 32));
+}
+
+std::size_t bf16_word_count(std::size_t outputs, std::size_t inputs) {
+    return checked_product(checked_product(blocks(outputs, tile_n), blocks(inputs, group_k)),
+                           tile_n * group_k / 2);
+}
+
+sycl::event prepare_integer(sycl::queue& queue, std::size_t rows, std::size_t inputs,
+                            const Activation* a, IntegerScratch& scratch,
+                            const std::vector<sycl::event>& deps) {
+    if (!a || !rows || !inputs) throw std::invalid_argument("invalid XMX activation preparation");
+    auto done = prepare_integer_impl<0>(queue, 1, rows, inputs, a, 0, {}, {}, scratch, deps);
+    scratch.prepared = done;
+    scratch.busy = done;
+    return done;
+}
+
+sycl::event prepare_integer_slots(sycl::queue& queue, std::size_t rows, std::size_t inputs,
+                                  std::span<const ActivationSlot> slots, IntegerScratch& scratch,
+                                  const std::vector<sycl::event>& deps) {
+    if (slots.empty() || slots.size() > max_jobs || !rows || rows > max_indirect_rows || !inputs) {
+        throw std::invalid_argument("invalid XMX activation slot preparation");
+    }
+    ActivationSlots copy{};
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+        if (!slots[i].input || slots[i].rows > rows) throw std::invalid_argument("invalid XMX activation slot");
+        copy.items[i] = slots[i];
+        if (!copy.items[i].rows) copy.items[i].rows = rows;
+    }
+    auto done = prepare_integer_impl<2>(queue, slots.size(), rows, inputs, nullptr, 0, {}, copy, scratch, deps);
+    scratch.prepared = done;
+    scratch.busy = done;
+    return done;
+}
+
+sycl::event multiply_prepared(sycl::queue& queue, Bits bits, std::size_t matrices,
+                              std::size_t rows, std::size_t outputs, std::size_t inputs,
+                              const std::uint32_t* weights, float* c, std::size_t c_stride,
+                              const std::vector<sycl::event>& deps, Dot dot,
+                              const IntegerScratch& scratch, std::size_t matrix_slot) {
+    if (queue.get_backend() != sycl::backend::ext_oneapi_level_zero || !queue.get_device().is_gpu()) {
+        throw std::invalid_argument("XMX GEMM requires a Level Zero GPU queue");
+    }
+    if (!weights || !c || !scratch.values || !scratch.scales || bits == Bits::bf16 || dot == Dot::bf16) {
+        throw std::invalid_argument("invalid prepared XMX GEMM arguments");
+    }
+    if ((dot == Dot::subbyte || bits == Bits::i8) && reinterpret_cast<std::uintptr_t>(weights) % 16) {
+        throw std::invalid_argument("direct XMX payload must be 16-byte aligned");
+    }
+    const auto c_elements = checked_product(rows, outputs);
+    checked_product(matrices, packed_word_count(outputs, inputs, bits));
+    if (matrices > 1 && c_stride < c_elements) {
+        throw std::invalid_argument("XMX grouped output stride too short");
+    }
+    const auto groups = blocks(inputs, group_k);
+    const auto need_groups = checked_product(checked_product(matrix_slot + matrices, row_pad(rows)), groups);
+    if (need_groups > scratch.groups) {
+        throw std::invalid_argument("prepared XMX scratch out of bounds");
+    }
+    if (dot == Dot::subbyte || bits == Bits::i8) {
+        switch (bits) {
+            case Bits::i2: return dispatch_esimd_quant<2, 0>(queue, matrices, rows, outputs, inputs, weights, c, c_stride, {}, {}, scratch, deps, matrix_slot);
+            case Bits::i4: return dispatch_esimd_quant<4, 0>(queue, matrices, rows, outputs, inputs, weights, c, c_stride, {}, {}, scratch, deps, matrix_slot);
+            case Bits::i8: return dispatch_esimd_quant<8, 0>(queue, matrices, rows, outputs, inputs, weights, c, c_stride, {}, {}, scratch, deps, matrix_slot);
+            case Bits::bf16: break;
+        }
+    }
+    Jobs dummy{};
+    auto run_s8 = [&]<unsigned B>() {
+        if (rows == 1) return submit_integer<B, 1, false, true>(queue, matrices, rows, outputs, inputs, nullptr, 0, weights, c, c_stride, deps, dummy, scratch.values, scratch.scales);
+        if (rows <= 4) return submit_integer<B, 4, false, true>(queue, matrices, rows, outputs, inputs, nullptr, 0, weights, c, c_stride, deps, dummy, scratch.values, scratch.scales);
+        return submit_integer<B, 8, false, true>(queue, matrices, rows, outputs, inputs, nullptr, 0, weights, c, c_stride, deps, dummy, scratch.values, scratch.scales);
+    };
+    if (matrix_slot != 0) throw std::invalid_argument("widened prepared fallback requires slot 0");
+    if (bits == Bits::i2) return run_s8.template operator()<2>();
+    if (bits == Bits::i4) return run_s8.template operator()<4>();
+    throw std::invalid_argument("unsupported prepared XMX bit width");
+}
+
+sycl::event multiply_indirect_prepared(sycl::queue& queue, Bits bits, std::size_t rows,
+                                       std::size_t outputs, std::size_t inputs,
+                                       std::span<const PreparedJob> jobs,
+                                       const IntegerScratch& scratch,
+                                       const std::vector<sycl::event>& deps, Dot dot) {
+    if (queue.get_backend() != sycl::backend::ext_oneapi_level_zero || !queue.get_device().is_gpu() ||
+        jobs.empty() || jobs.size() > max_jobs || rows == 0 || rows > max_indirect_rows ||
+        bits == Bits::bf16 || dot == Dot::bf16 || !scratch.values || !scratch.scales) {
+        throw std::invalid_argument("invalid prepared indirect XMX submission");
+    }
+    checked_product(rows, inputs);
+    checked_product(rows, outputs);
+    packed_word_count(outputs, inputs, bits);
+    const auto groups = blocks(inputs, group_k);
+    const auto padded = row_pad(rows);
+    PreparedJobs copy{};
+    for (std::size_t i = 0; i < jobs.size(); ++i) {
+        copy.items[i] = jobs[i];
+        if (!copy.items[i].weights || !copy.items[i].output || copy.items[i].rows > rows) {
+            throw std::invalid_argument("invalid prepared XMX job");
+        }
+        if (!copy.items[i].rows) copy.items[i].rows = rows;
+        if (reinterpret_cast<std::uintptr_t>(copy.items[i].weights) % 16) {
+            throw std::invalid_argument("direct XMX payload must be 16-byte aligned");
+        }
+        if ((copy.items[i].input_slot + 1) * padded * groups > scratch.groups) {
+            throw std::invalid_argument("prepared indirect XMX scratch slot out of bounds");
+        }
+    }
+    if (dot == Dot::subbyte || bits == Bits::i8) {
+        switch (bits) {
+            case Bits::i2: return dispatch_esimd_quant<2, 2>(queue, jobs.size(), rows, outputs, inputs, nullptr, nullptr, 0, {}, copy, scratch, deps);
+            case Bits::i4: return dispatch_esimd_quant<4, 2>(queue, jobs.size(), rows, outputs, inputs, nullptr, nullptr, 0, {}, copy, scratch, deps);
+            case Bits::i8: return dispatch_esimd_quant<8, 2>(queue, jobs.size(), rows, outputs, inputs, nullptr, nullptr, 0, {}, copy, scratch, deps);
+            case Bits::bf16: break;
+        }
+    }
+    Jobs widened{};
+    for (std::size_t i = 0; i < jobs.size(); ++i) {
+        widened.items[i] = {nullptr, copy.items[i].weights, copy.items[i].output, copy.items[i].rows};
+        widened.input_slot[i] = static_cast<std::uint8_t>(copy.items[i].input_slot);
+    }
+    auto run_s8 = [&]<unsigned B>() {
+        if (rows == 1) return submit_integer<B, 1, true, true>(queue, jobs.size(), rows, outputs, inputs, nullptr, 0, nullptr, nullptr, 0, deps, widened, scratch.values, scratch.scales);
+        if (rows <= 4) return submit_integer<B, 4, true, true>(queue, jobs.size(), rows, outputs, inputs, nullptr, 0, nullptr, nullptr, 0, deps, widened, scratch.values, scratch.scales);
+        return submit_integer<B, 8, true, true>(queue, jobs.size(), rows, outputs, inputs, nullptr, 0, nullptr, nullptr, 0, deps, widened, scratch.values, scratch.scales);
+    };
+    if (bits == Bits::i2) return run_s8.template operator()<2>();
+    if (bits == Bits::i4) return run_s8.template operator()<4>();
+    throw std::invalid_argument("unsupported prepared indirect XMX bit width");
+}
+
+sycl::event multiply_indirect_prepared_dev(sycl::queue& queue, Bits bits, std::size_t rows,
+                                           std::size_t outputs, std::size_t inputs,
+                                           const PreparedJob* jobs_dev, std::size_t job_count,
+                                           const IntegerScratch& scratch,
+                                           const std::vector<sycl::event>& deps, Dot dot) {
+    if (queue.get_backend() != sycl::backend::ext_oneapi_level_zero || !queue.get_device().is_gpu() ||
+        !jobs_dev || job_count == 0 || rows == 0 || rows > max_indirect_rows ||
+        bits == Bits::bf16 || dot == Dot::bf16 || !scratch.values || !scratch.scales) {
+        throw std::invalid_argument("invalid XMX device-USM prepared indirect submission");
+    }
+    checked_product(rows, inputs);
+    checked_product(rows, outputs);
+    packed_word_count(outputs, inputs, bits);
+    auto dependencies = deps;
+    if (scratch.prepared) dependencies.push_back(*scratch.prepared);
+    const DevPreparedJobs view{jobs_dev};
+    switch (bits) {
+        case Bits::i2: return dispatch_esimd_quant<2, 2>(queue, job_count, rows, outputs, inputs, nullptr, nullptr, 0, {}, view, scratch, dependencies);
+        case Bits::i4: return dispatch_esimd_quant<4, 2>(queue, job_count, rows, outputs, inputs, nullptr, nullptr, 0, {}, view, scratch, dependencies);
+        case Bits::i8: return dispatch_esimd_quant<8, 2>(queue, job_count, rows, outputs, inputs, nullptr, nullptr, 0, {}, view, scratch, dependencies);
+        case Bits::bf16: throw std::invalid_argument("bf16 prepared indirect unsupported");
+    }
+    throw std::invalid_argument("unsupported XMX bit width");
+}
+
+sycl::event fused_swiglu_quant_indirect(
+    sycl::queue& queue, Bits bits, std::size_t rows, std::size_t intermediate,
+    std::size_t inputs, std::span<const FusedSwigluJob> jobs,
+    const IntegerScratch& in_scratch, IntegerScratch& out_scratch,
+    bool clamp_product, const std::vector<sycl::event>& deps) {
+    if (queue.get_backend() != sycl::backend::ext_oneapi_level_zero || !queue.get_device().is_gpu() ||
+        jobs.empty() || jobs.size() > max_jobs || rows == 0 || rows > max_indirect_rows ||
+        intermediate == 0 || intermediate % group_k != 0 || bits == Bits::bf16 ||
+        !in_scratch.values || !in_scratch.scales || !out_scratch.values || !out_scratch.scales) {
+        throw std::invalid_argument("invalid fused SwiGLU XMX submission");
+    }
+    checked_product(rows, inputs);
+    packed_word_count(intermediate, inputs, bits);
+    const auto in_groups = blocks(inputs, group_k);
+    const auto out_groups = intermediate / group_k;
+    const auto padded = row_pad(rows);
+    FusedJobs copy{};
+    for (std::size_t i = 0; i < jobs.size(); ++i) {
+        copy.items[i] = jobs[i];
+        auto& j = copy.items[i];
+        if (!j.gate_weights || !j.up_weights || !(j.limit >= 0.0f) || j.rows > rows) {
+            throw std::invalid_argument("invalid fused SwiGLU job");
+        }
+        if (!j.rows) j.rows = rows;
+        if (reinterpret_cast<std::uintptr_t>(j.gate_weights) % 16 ||
+            reinterpret_cast<std::uintptr_t>(j.up_weights) % 16) {
+            throw std::invalid_argument("direct XMX payload must be 16-byte aligned");
+        }
+        if ((j.input_slot + 1) * padded * in_groups > in_scratch.groups ||
+            (j.output_slot + 1) * padded * out_groups > out_scratch.groups) {
+            throw std::invalid_argument("fused SwiGLU scratch out of bounds");
+        }
+    }
+    auto dependencies = deps;
+    if (out_scratch.busy) dependencies.push_back(*out_scratch.busy);
+
+    auto launch = [&]<unsigned B>() {
+        if (rows == 1) {
+            return submit_fused_swiglu_quant<B, 1>(queue, rows, intermediate, inputs, jobs.size(), copy,
+                                                   in_scratch, out_scratch, clamp_product, dependencies);
+        }
+        if (rows == 2) {
+            return submit_fused_swiglu_quant<B, 2>(queue, rows, intermediate, inputs, jobs.size(), copy,
+                                                   in_scratch, out_scratch, clamp_product, dependencies);
+        }
+        if (rows <= 4) {
+            return submit_fused_swiglu_quant<B, 4>(queue, rows, intermediate, inputs, jobs.size(), copy,
+                                                   in_scratch, out_scratch, clamp_product, dependencies);
+        }
+        if (rows <= 8) {
+            return submit_fused_swiglu_quant<B, 8, 1>(queue, rows, intermediate, inputs, jobs.size(), copy,
+                                                      in_scratch, out_scratch, clamp_product, dependencies);
+        }
+        return submit_fused_swiglu_quant<B, 8, 2>(queue, rows, intermediate, inputs, jobs.size(), copy,
+                                                  in_scratch, out_scratch, clamp_product, dependencies);
+    };
+    sycl::event done;
+    switch (bits) {
+        case Bits::i2: done = launch.template operator()<2>(); break;
+        case Bits::i4: done = launch.template operator()<4>(); break;
+        case Bits::i8: done = launch.template operator()<8>(); break;
+        case Bits::bf16: throw std::invalid_argument("bf16 fused SwiGLU unsupported");
+    }
+    out_scratch.prepared = done;
+    out_scratch.busy = done;
+    return done;
+}
+
+sycl::event fused_swiglu_quant_indirect_dev(
+    sycl::queue& queue, Bits bits, std::size_t rows, std::size_t intermediate,
+    std::size_t inputs, const FusedSwigluJob* jobs_dev, std::size_t job_count,
+    const IntegerScratch& in_scratch, IntegerScratch& out_scratch,
+    bool clamp_product, const std::vector<sycl::event>& deps) {
+    if (queue.get_backend() != sycl::backend::ext_oneapi_level_zero || !queue.get_device().is_gpu() ||
+        !jobs_dev || job_count == 0 || rows == 0 || rows > max_indirect_rows ||
+        intermediate == 0 || intermediate % group_k != 0 || bits == Bits::bf16 ||
+        !in_scratch.values || !in_scratch.scales || !out_scratch.values || !out_scratch.scales) {
+        throw std::invalid_argument("invalid device-USM fused SwiGLU XMX submission");
+    }
+    checked_product(rows, inputs);
+    packed_word_count(intermediate, inputs, bits);
+    auto dependencies = deps;
+    if (out_scratch.busy) dependencies.push_back(*out_scratch.busy);
+    const DevFusedJobs view{jobs_dev};
+
+    auto launch = [&]<unsigned B>() {
+        if (rows == 1) {
+            return submit_fused_swiglu_quant<B, 1>(queue, rows, intermediate, inputs, job_count, view,
+                                                   in_scratch, out_scratch, clamp_product, dependencies);
+        }
+        if (rows == 2) {
+            return submit_fused_swiglu_quant<B, 2>(queue, rows, intermediate, inputs, job_count, view,
+                                                   in_scratch, out_scratch, clamp_product, dependencies);
+        }
+        if (rows <= 4) {
+            return submit_fused_swiglu_quant<B, 4>(queue, rows, intermediate, inputs, job_count, view,
+                                                   in_scratch, out_scratch, clamp_product, dependencies);
+        }
+        if (rows <= 8) {
+            return submit_fused_swiglu_quant<B, 8, 1>(queue, rows, intermediate, inputs, job_count, view,
+                                                      in_scratch, out_scratch, clamp_product, dependencies);
+        }
+        return submit_fused_swiglu_quant<B, 8, 2>(queue, rows, intermediate, inputs, job_count, view,
+                                                  in_scratch, out_scratch, clamp_product, dependencies);
+    };
+    sycl::event done;
+    switch (bits) {
+        case Bits::i2: done = launch.template operator()<2>(); break;
+        case Bits::i4: done = launch.template operator()<4>(); break;
+        case Bits::i8: done = launch.template operator()<8>(); break;
+        case Bits::bf16: throw std::invalid_argument("bf16 fused SwiGLU unsupported");
+    }
+    out_scratch.prepared = done;
+    out_scratch.busy = done;
+    return done;
+}
+
+sycl::event multiply_bf16(sycl::queue& queue, std::size_t rows, std::size_t outputs,
+                          std::size_t inputs, const Activation* a, const std::uint32_t* weights,
+                          float* c, const std::vector<sycl::event>& deps) {
+    return multiply_grouped(queue, Bits::bf16, 1, rows, outputs, inputs, a, 0, weights, c, 0, deps);
+}
+
+sycl::event multiply_indirect(sycl::queue& queue, Bits bits, std::size_t rows,
+                              std::size_t outputs, std::size_t inputs, std::span<const Job> jobs,
+                              const std::vector<sycl::event>& deps, Dot dot, IntegerScratch* scratch) {
+    if (queue.get_backend() != sycl::backend::ext_oneapi_level_zero || !queue.get_device().is_gpu() ||
+        jobs.empty() || jobs.size() > max_jobs || rows == 0 || rows > max_indirect_rows) {
+        throw std::invalid_argument("invalid XMX grouped expert submission");
+    }
+    checked_product(rows, inputs);
+    checked_product(rows, outputs);
+    if (bits == Bits::bf16) bf16_word_count(outputs, inputs);
+    else packed_word_count(outputs, inputs, bits);
+    Jobs copy{};
+    std::copy(jobs.begin(), jobs.end(), copy.items.begin());
+    for (auto& job : std::span(copy.items).first(jobs.size())) {
+        if (job.rows > rows) throw std::invalid_argument("XMX job exceeds submission row count");
+        if (!job.rows) job.rows = rows;
+    }
+    for (const auto& job : jobs) {
+        if (!job.input || !job.weights || !job.output) throw std::invalid_argument("null grouped XMX operand");
+        if ((bits == Bits::bf16 || (dot == Dot::integer && bits == Bits::i8) || dot == Dot::subbyte) &&
+            reinterpret_cast<std::uintptr_t>(job.weights) % 16) {
+            throw std::invalid_argument("direct XMX payload must be 16-byte aligned");
+        }
+    }
+    if (scratch && dot != Dot::bf16 && bits != Bits::bf16) {
+        for (std::size_t i = 0; i < jobs.size(); ++i) {
+            std::size_t slot = 0;
+            for (; slot < copy.input_count; ++slot) {
+                const auto& source = copy.items[copy.input_source[slot]];
+                if (source.input == copy.items[i].input && source.rows == copy.items[i].rows) break;
+            }
+            if (slot == copy.input_count) {
+                copy.input_source[copy.input_count++] = static_cast<std::uint8_t>(i);
+            }
+            copy.input_slot[i] = static_cast<std::uint8_t>(slot);
+        }
+    }
+    auto launch = [&]<unsigned B>() {
+        if (rows == 1) {
+            return submit<B, 1, true>(queue, jobs.size(), rows, outputs, inputs, nullptr, 0, nullptr,
+                                       nullptr, 0, deps, dot, copy, scratch);
+        }
+        if (rows > 4) {
+            return submit<B, 8, true>(queue, jobs.size(), rows, outputs, inputs, nullptr, 0, nullptr,
+                                       nullptr, 0, deps, dot, copy, scratch);
+        }
+        return submit<B, 4, true>(queue, jobs.size(), rows, outputs, inputs, nullptr, 0, nullptr,
+                                   nullptr, 0, deps, dot, copy, scratch);
+    };
+    switch (bits) {
+        case Bits::i2: return launch.template operator()<2>();
+        case Bits::i4: return launch.template operator()<4>();
+        case Bits::i8: return launch.template operator()<8>();
+        case Bits::bf16: return launch.template operator()<16>();
+    }
+    throw std::invalid_argument("unsupported XMX weight bit width");
+}
+
+PackedMatrix pack_weights(std::span<const float> weights, std::size_t outputs,
+                          std::size_t inputs, Bits bits) {
+    if (weights.size() != checked_product(outputs, inputs)) {
+        throw std::invalid_argument("weight size must match outputs * inputs");
+    }
+    PackedMatrix packed{bits, outputs, inputs, std::vector<std::uint32_t>(packed_word_count(outputs, inputs, bits))};
+    const unsigned b = bit_count(bits);
+    const auto values_per_word = 32 / b;
+    const auto mask = (1u << b) - 1;
+    const int qmin = -(1 << (b - 1));
+    const int qmax = -qmin - 1;
+    const auto groups = blocks(inputs, group_k);
+    const auto block_words = tile_n * (1 + group_k / values_per_word);
+
+    for (std::size_t n = 0; n < outputs; ++n) {
+        const auto lane = n % tile_n;
+        for (std::size_t g = 0; g < groups; ++g) {
+            const auto base = g * group_k;
+            const auto count = std::min(group_k, inputs - base);
+            const auto offset = (n / tile_n * groups + g) * block_words;
+            const auto src = weights.subspan(n * inputs + base, count);
+            float lo = 0.0f;
+            float hi = 0.0f;
+            for (const auto value : src) {
+                if (!std::isfinite(value)) {
+                    throw std::invalid_argument("non-finite XMX source weight");
+                }
+                lo = std::min(lo, value);
+                hi = std::max(hi, value);
+            }
+            const float scale = std::max(lo / static_cast<float>(qmin), hi / static_cast<float>(qmax));
+            packed.words[offset + lane] = std::bit_cast<std::uint32_t>(scale);
+            if (scale == 0.0f) {
+                continue;
+            }
+            for (std::size_t k = 0; k < count; ++k) {
+                const int q = std::clamp(static_cast<int>(std::round(src[k] / scale)), qmin, qmax);
+                auto& word = packed.words[offset + tile_n + k / values_per_word * tile_n + lane];
+                word |= (static_cast<std::uint32_t>(q) & mask) << (k % values_per_word * b);
+            }
+        }
+    }
+    return packed;
+}
+
+sycl::event multiply(sycl::queue& queue, Bits bits, std::size_t rows, std::size_t outputs,
+                     std::size_t inputs, const Activation* a, const std::uint32_t* weights,
+                     float* c, const std::vector<sycl::event>& deps, Dot dot, IntegerScratch* scratch) {
+    return multiply_grouped(queue, bits, 1, rows, outputs, inputs, a, 0, weights, c, 0, deps, dot, scratch);
+}
+
+sycl::event multiply_grouped(sycl::queue& queue, Bits bits, std::size_t matrices,
+                             std::size_t rows, std::size_t outputs, std::size_t inputs,
+                             const Activation* a, std::size_t a_stride, const std::uint32_t* weights,
+                             float* c, std::size_t c_stride, const std::vector<sycl::event>& deps, Dot dot,
+                             IntegerScratch* scratch) {
+    if (queue.get_backend() != sycl::backend::ext_oneapi_level_zero || !queue.get_device().is_gpu()) {
+        throw std::invalid_argument("XMX GEMM requires a Level Zero GPU queue");
+    }
+    if (!a || !weights || !c) {
+        throw std::invalid_argument("XMX GEMM requires non-null matrix pointers");
+    }
+    if ((bits == Bits::bf16 || (dot == Dot::integer && bits == Bits::i8) || dot == Dot::subbyte) &&
+        reinterpret_cast<std::uintptr_t>(weights) % 16) {
+        throw std::invalid_argument("direct XMX payload must be 16-byte aligned");
+    }
+    const auto a_elements = checked_product(rows, inputs);
+    const auto c_elements = checked_product(rows, outputs);
+    checked_product(matrices, bits == Bits::bf16 ? bf16_word_count(outputs, inputs) :
+                                                  packed_word_count(outputs, inputs, bits));
+    if (matrices > 1) {
+        if (a_stride < a_elements || c_stride < c_elements) {
+            throw std::invalid_argument("XMX grouped matrix stride too short");
+        }
+        checked_product(matrices, a_stride);
+        checked_product(matrices, c_stride);
+    }
+    switch (bits) {
+        case Bits::i2: return submit_rows<2>(queue, matrices, rows, outputs, inputs, a, a_stride, weights, c, c_stride, deps, dot, scratch);
+        case Bits::i4: return submit_rows<4>(queue, matrices, rows, outputs, inputs, a, a_stride, weights, c, c_stride, deps, dot, scratch);
+        case Bits::i8: return submit_rows<8>(queue, matrices, rows, outputs, inputs, a, a_stride, weights, c, c_stride, deps, dot, scratch);
+        case Bits::bf16: return submit_rows<16>(queue, matrices, rows, outputs, inputs, a, a_stride, weights, c, c_stride, deps, Dot::bf16);
+    }
+    throw std::invalid_argument("unsupported XMX weight bit width");
+}
+
+sycl::event gather_int8(sycl::queue& queue, std::size_t rows, std::size_t width, std::size_t row,
+                        const std::uint32_t* weights, float* output, const std::vector<sycl::event>& deps) {
+    packed_word_count(rows, width, Bits::i8);
+    if (row >= rows || !weights || !output) {
+        throw std::invalid_argument("invalid XMX embedding row");
+    }
+    constexpr auto block_words = tile_n * (1 + group_k / 4);
+    const auto tile_base = row / tile_n * blocks(width, group_k) * block_words;
+    const auto column = row % tile_n;
+    return queue.submit([&](sycl::handler& handler) {
+        handler.depends_on(deps);
+        handler.parallel_for(sycl::range<1>(width), [=](sycl::id<1> index) {
+            const auto k = index[0];
+            const auto i = k % group_k;
+            const auto* group = weights + tile_base + k / group_k * block_words;
+            const auto packed = group[tile_n + i / 4 * tile_n + column];
+            const auto code = static_cast<int>((packed >> (i % 4 * 8)) & 255);
+            output[k] = sycl::bit_cast<float>(group[column]) * static_cast<float>((code ^ 128) - 128);
+        });
+    });
+}
+
+sycl::event gather_int8_batch(sycl::queue& queue, std::size_t rows, std::size_t width,
+                              std::size_t count, const std::uint32_t* row_ids,
+                              const std::uint32_t* weights, float* output,
+                              const std::vector<sycl::event>& deps) {
+    packed_word_count(rows, width, Bits::i8);
+    if (!count) {
+        return deps.empty() ? queue.submit([](sycl::handler& h) { h.single_task([]() {}); }) : deps.front();
+    }
+    if (!row_ids || !weights || !output) {
+        throw std::invalid_argument("invalid XMX batched embedding arguments");
+    }
+    constexpr auto block_words = tile_n * (1 + group_k / 4);
+    const auto k_blocks = blocks(width, group_k);
+    return queue.submit([&](sycl::handler& handler) {
+        handler.depends_on(deps);
+        handler.parallel_for(sycl::range<2>(count, width), [=](sycl::id<2> index) {
+            const auto r_idx = index[0];
+            const auto row = static_cast<std::size_t>(row_ids[r_idx]);
+            if (row >= rows) return; // sentinel skips vision image_token_id slots
+            const auto k = index[1];
+            const auto tile_base = (row / tile_n) * k_blocks * block_words;
+            const auto column = row % tile_n;
+            const auto i = k % group_k;
+            const auto* group = weights + tile_base + (k / group_k) * block_words;
+            const auto packed = group[tile_n + (i / 4) * tile_n + column];
+            const auto code = static_cast<int>((packed >> ((i % 4) * 8)) & 255);
+            output[r_idx * width + k] = sycl::bit_cast<float>(group[column]) * static_cast<float>((code ^ 128) - 128);
+        });
+    });
+}
+
+
+template <unsigned B, int M_DPAS, int MR = 1>
+sycl::event submit_hc_up_pre_mix_quant(
+    sycl::queue& queue, std::size_t rows, std::size_t hidden, std::size_t hc_streams, std::size_t inputs,
+    const std::uint32_t* up_weights, const float* hc_normed,
+    float* layer_in, Activation* bf_out,
+    const IntegerScratch& in_scratch, IntegerScratch& out_scratch,
+    const std::vector<sycl::event>& deps) {
+    static_assert(B == 2 || B == 4 || B == 8);
+    static_assert(MR == 1 || (MR == 2 && M_DPAS == 8));
+    using Precision = es::xmx::dpas_argument_type;
+    constexpr auto precision = B == 2 ? Precision::s2 : B == 4 ? Precision::s4 : Precision::s8;
+    constexpr int k_tile = 32, pack = 32 / B;
+    constexpr int a_words = k_tile / 4;                  // 8 u32s
+    constexpr int b_words = k_tile / pack * tile_n;      // 32 / 64 / 128 u32s
+    constexpr auto block_words = tile_n * (1 + group_k / pack);
+    constexpr int m_block = MR * M_DPAS;
+
+    const auto in_groups = blocks(inputs, group_k);
+    const auto out_groups = blocks(hidden, group_k);
+    const auto padded = row_pad(rows);
+    const auto m_tiles = (padded + m_block - 1) / m_block;
+    const auto hc_width = hc_streams * hidden;
+    const float inv_streams = 1.0f / static_cast<float>(hc_streams);
+
+    const std::int8_t* a = in_scratch.values;
+    const float* a_scales = in_scratch.scales;
+    std::int8_t* out_q = out_scratch.values;
+    float* out_s = out_scratch.scales;
+
+    std::vector<sycl::event> wait = deps;
+    if (in_scratch.prepared) wait.push_back(*in_scratch.prepared);
+    if (out_scratch.busy) wait.push_back(*out_scratch.busy);
+
+    const auto grf_props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::intel::experimental::grf_size<(M_DPAS >= 4) ? 256 : 128>};
+    auto ev = queue.submit([&](sycl::handler& handler) {
+        handler.depends_on(wait);
+        handler.parallel_for(
+            sycl::nd_range<2>({out_groups, m_tiles * 4}, {1, 4}), grf_props,
+            [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+                constexpr std::uint32_t meta_slm_bytes = M_DPAS * 16 * sizeof(float);
+                // When M_DPAS == 8 and inputs == 256 (in_groups == 2), cache the entire [m_block, 256]
+                // INT8 input in 4 KiB SLM once before looping over hc_streams.
+                constexpr std::uint32_t a_slm_bytes = (M_DPAS == 8) ? (2u * m_block * group_k) : 0u;
+                es::slm_init<meta_slm_bytes + a_slm_bytes>();
+
+                const auto ig = item.get_group(0);
+                const auto tm = item.get_group(1);
+                const auto tid = item.get_local_id(1); // 0..3
+                const auto row = tm * m_block;
+
+                if (row >= rows) {
+                    es::simd<std::uint32_t, 8> z8(0u);
+                    for (int r = 0; r < m_block; ++r) {
+                        if (row + static_cast<std::size_t>(r) < padded) {
+                            const auto out_g = (row + static_cast<std::size_t>(r)) * out_groups + ig;
+                            auto* dst = reinterpret_cast<std::uint32_t*>(out_q + out_g * group_k + tid * 32);
+                            es::block_store<std::uint32_t, 8>(dst, z8);
+                            if (tid == 0) out_s[out_g] = 0.0f;
+                        }
+                    }
+                    return;
+                }
+
+                const bool has_hi = (MR == 2) && (row + M_DPAS < rows);
+                const std::size_t col0 = ig * group_k + tid * 32;
+                const std::size_t col1 = col0 + tile_n;
+                const bool use_a_slm = (M_DPAS == 8 && in_groups <= 2);
+
+                if constexpr (M_DPAS == 8) {
+                    if (use_a_slm) {
+                        for (std::size_t g = 0; g < in_groups; ++g) {
+                            #pragma unroll
+                            for (int m = 0; m < MR; ++m) {
+                                if (m == 0 || has_hi) {
+                                    const std::size_t a_grp = (row + m * M_DPAS) * in_groups + g;
+                                    #pragma unroll
+                                    for (int lr = 0; lr < 2; ++lr) {
+                                        const int r = static_cast<int>(tid) * 2 + lr;
+                                        const auto* ptr = reinterpret_cast<const std::uint32_t*>(
+                                            a + (a_grp + r * in_groups) * group_k);
+                                        auto av = es::block_load<std::uint32_t, group_k / 4>(ptr);
+                                        const std::uint32_t slm_off = meta_slm_bytes +
+                                            static_cast<std::uint32_t>((g * m_block + m * M_DPAS + r) * group_k);
+                                        es::slm_block_store<std::uint32_t, group_k / 4>(slm_off, av);
+                                    }
+                                }
+                            }
+                        }
+                        es::barrier();
+                    }
+                }
+
+                es::simd<float, MR * M_DPAS * tile_n> mix0(0.0f);
+                es::simd<float, MR * M_DPAS * tile_n> mix1(0.0f);
+
+                for (std::size_t s = 0; s < hc_streams; ++s) {
+                    const std::size_t nt0 = (s * hidden + col0) / tile_n;
+                    const std::size_t nt1 = nt0 + 1;
+                    es::simd<float, MR * M_DPAS * tile_n> u0_tot(0.0f);
+                    es::simd<float, MR * M_DPAS * tile_n> u1_tot(0.0f);
+
+                    for (std::size_t g = 0; g < in_groups; ++g) {
+                        const std::size_t a_grp_lo = row * in_groups + g;
+                        const std::size_t a_grp_hi = a_grp_lo + M_DPAS * in_groups;
+                        es::simd<float, MR * M_DPAS> a_scale(0.0f);
+                        #pragma unroll
+                        for (int m = 0; m < MR; ++m) {
+                            if (m == 0 || has_hi) {
+                                const std::size_t a_grp = (m == 0) ? a_grp_lo : a_grp_hi;
+                                #pragma unroll
+                                for (int r = 0; r < M_DPAS; ++r) {
+                                    a_scale[m * M_DPAS + r] = a_scales[a_grp + r * in_groups];
+                                }
+                            }
+                        }
+
+                        const auto* wb0 = up_weights + (nt0 * in_groups + g) * block_words;
+                        const auto* wb1 = up_weights + (nt1 * in_groups + g) * block_words;
+                        es::simd<float, tile_n> ws0 = es::block_load<float, tile_n>(reinterpret_cast<const float*>(wb0));
+                        es::simd<float, tile_n> ws1 = es::block_load<float, tile_n>(reinterpret_cast<const float*>(wb1));
+
+                        es::simd<std::int32_t, MR * M_DPAS * tile_n> acc0(0), acc1(0);
+                        #pragma unroll
+                        for (int k = 0; k < static_cast<int>(group_k); k += k_tile) {
+                            es::simd<std::uint32_t, M_DPAS * a_words> ax_lo;
+                            es::simd<std::uint32_t, M_DPAS * a_words> ax_hi;
+                            if constexpr (M_DPAS == 8) {
+                                if (use_a_slm) {
+                                    #pragma unroll
+                                    for (int r = 0; r < M_DPAS; ++r) {
+                                        const std::uint32_t slm_off = meta_slm_bytes +
+                                            static_cast<std::uint32_t>((g * m_block + r) * group_k + k);
+                                        ax_lo.template select<a_words, 1>(r * a_words) =
+                                            es::slm_block_load<std::uint32_t, a_words>(slm_off);
+                                    }
+                                    if constexpr (MR == 2) {
+                                        if (has_hi) {
+                                            #pragma unroll
+                                            for (int r = 0; r < M_DPAS; ++r) {
+                                                const std::uint32_t slm_off = meta_slm_bytes +
+                                                    static_cast<std::uint32_t>((g * m_block + M_DPAS + r) * group_k + k);
+                                                ax_hi.template select<a_words, 1>(r * a_words) =
+                                                    es::slm_block_load<std::uint32_t, a_words>(slm_off);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    #pragma unroll
+                                    for (int r = 0; r < M_DPAS; ++r) {
+                                        const auto* ptr = reinterpret_cast<const std::uint32_t*>(
+                                            a + (a_grp_lo + r * in_groups) * group_k + k);
+                                        ax_lo.template select<a_words, 1>(r * a_words) = es::block_load<std::uint32_t, a_words>(ptr);
+                                    }
+                                    if constexpr (MR == 2) {
+                                        if (has_hi) {
+                                            #pragma unroll
+                                            for (int r = 0; r < M_DPAS; ++r) {
+                                                const auto* ptr = reinterpret_cast<const std::uint32_t*>(
+                                                    a + (a_grp_hi + r * in_groups) * group_k + k);
+                                                ax_hi.template select<a_words, 1>(r * a_words) = es::block_load<std::uint32_t, a_words>(ptr);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                #pragma unroll
+                                for (int r = 0; r < M_DPAS; ++r) {
+                                    const auto* ptr = reinterpret_cast<const std::uint32_t*>(
+                                        a + (a_grp_lo + r * in_groups) * group_k + k);
+                                    ax_lo.template select<a_words, 1>(r * a_words) = es::block_load<std::uint32_t, a_words>(ptr);
+                                }
+                            }
+
+                            const auto off = tile_n + k / pack * tile_n;
+                            auto bw0 = load_b_tile<b_words>(wb0 + off);
+                            auto bw1 = load_b_tile<b_words>(wb1 + off);
+                            acc0.template select<M_DPAS * tile_n, 1>(0) = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                std::uint32_t, std::uint32_t, precision, Precision::s8>(
+                                acc0.template select<M_DPAS * tile_n, 1>(0).read(), bw0, ax_lo);
+                            acc1.template select<M_DPAS * tile_n, 1>(0) = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                std::uint32_t, std::uint32_t, precision, Precision::s8>(
+                                acc1.template select<M_DPAS * tile_n, 1>(0).read(), bw1, ax_lo);
+                            if constexpr (MR == 2) {
+                                if (has_hi) {
+                                    acc0.template select<M_DPAS * tile_n, 1>(M_DPAS * tile_n) = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                        std::uint32_t, std::uint32_t, precision, Precision::s8>(
+                                        acc0.template select<M_DPAS * tile_n, 1>(M_DPAS * tile_n).read(), bw0, ax_hi);
+                                    acc1.template select<M_DPAS * tile_n, 1>(M_DPAS * tile_n) = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                        std::uint32_t, std::uint32_t, precision, Precision::s8>(
+                                        acc1.template select<M_DPAS * tile_n, 1>(M_DPAS * tile_n).read(), bw1, ax_hi);
+                                }
+                            }
+                        }
+
+                        #pragma unroll
+                        for (int m = 0; m < MR; ++m) {
+                            if (m == 0 || has_hi) {
+                                #pragma unroll
+                                for (int r = 0; r < M_DPAS; ++r) {
+                                    const float as = a_scale[m * M_DPAS + r];
+                                    const int idx = (m * M_DPAS + r) * tile_n;
+                                    es::simd<float, tile_n> v0 = acc0.template select<tile_n, 1>(idx).read();
+                                    es::simd<float, tile_n> v1 = acc1.template select<tile_n, 1>(idx).read();
+                                    u0_tot.template select<tile_n, 1>(idx) = scaled_accumulate(
+                                        v0, ws0 * as, u0_tot.template select<tile_n, 1>(idx).read());
+                                    u1_tot.template select<tile_n, 1>(idx) = scaled_accumulate(
+                                        v1, ws1 * as, u1_tot.template select<tile_n, 1>(idx).read());
+                                }
+                            }
+                        }
+                    }
+
+                    // Epilogue fusion for stream s: mix += sigmoid(u_s) * hc_normed[row, s, col]
+                    #pragma unroll
+                    for (int m = 0; m < MR; ++m) {
+                        const std::size_t row_base = row + m * M_DPAS;
+                        #pragma unroll
+                        for (int r = 0; r < M_DPAS; ++r) {
+                            const std::size_t gr = row_base + static_cast<std::size_t>(r);
+                            if (gr < rows) {
+                                const int idx = (m * M_DPAS + r) * tile_n;
+                                const float* h_ptr = hc_normed + gr * hc_width + s * hidden;
+                                es::simd<float, tile_n> hn0 = es::block_load<float, tile_n>(h_ptr + col0);
+                                es::simd<float, tile_n> hn1 = es::block_load<float, tile_n>(h_ptr + col1);
+                                es::simd<float, tile_n> s0 = eval_sigmoid(u0_tot.template select<tile_n, 1>(idx).read());
+                                es::simd<float, tile_n> s1 = eval_sigmoid(u1_tot.template select<tile_n, 1>(idx).read());
+                                mix0.template select<tile_n, 1>(idx) += s0 * hn0;
+                                mix1.template select<tile_n, 1>(idx) += s1 * hn1;
+                            }
+                        }
+                    }
+                }
+
+                // Store layer_in (FP32), optional bf_out (BF16), and group-128 INT8 quantize into out_scratch.
+                #pragma unroll
+                for (int m = 0; m < MR; ++m) {
+                    const std::size_t row_base = row + m * M_DPAS;
+                    es::simd<float, 2 * M_DPAS * tile_n> q_vals_f;
+                    for (int r = 0; r < M_DPAS; ++r) {
+                        const std::size_t gr = row_base + static_cast<std::size_t>(r);
+                        if (gr < rows) {
+                            const int idx = (m * M_DPAS + r) * tile_n;
+                            es::simd<float, tile_n> v0 = mix0.template select<tile_n, 1>(idx).read() * inv_streams;
+                            es::simd<float, tile_n> v1 = mix1.template select<tile_n, 1>(idx).read() * inv_streams;
+                            if (layer_in) {
+                                es::block_store<float, tile_n>(layer_in + gr * hidden + col0, v0);
+                                es::block_store<float, tile_n>(layer_in + gr * hidden + col1, v1);
+                            }
+                            es::simd<Activation, tile_n> bf0 = v0;
+                            es::simd<Activation, tile_n> bf1 = v1;
+                            if (bf_out) {
+                                es::block_store<Activation, tile_n>(bf_out + gr * hidden + col0, bf0);
+                                es::block_store<Activation, tile_n>(bf_out + gr * hidden + col1, bf1);
+                            }
+                            es::simd<float, tile_n> r0 = bf0;
+                            es::simd<float, tile_n> r1 = bf1;
+                            q_vals_f.template select<tile_n, 1>(r * tile_n) = r0;
+                            q_vals_f.template select<tile_n, 1>((M_DPAS + r) * tile_n) = r1;
+                            const float p0 = es::hmax<float>(es::abs(r0));
+                            const float p1 = es::hmax<float>(es::abs(r1));
+                            const float lpeak = p0 > p1 ? p0 : p1;
+                            const bool bad = (r0 != r0).any() || (r1 != r1).any() ||
+                                             (es::abs(r0) == std::numeric_limits<float>::infinity()).any() ||
+                                             (es::abs(r1) == std::numeric_limits<float>::infinity()).any();
+                            es::simd<float, 4> meta(0.0f);
+                            meta[0] = lpeak;
+                            meta[1] = bad ? 1.0f : 0.0f;
+                            es::slm_block_store<float, 4>((r * 16 + tid * 4) * sizeof(float), meta);
+                        }
+                    }
+                    es::barrier();
+
+                    for (int r = 0; r < M_DPAS; ++r) {
+                        const std::size_t gr = row_base + static_cast<std::size_t>(r);
+                        if (gr >= padded) continue;
+                        const auto out_g = gr * out_groups + ig;
+                        auto* dst = reinterpret_cast<std::uint32_t*>(out_q + out_g * group_k + tid * 32);
+                        if (gr < rows) {
+                            auto meta = es::slm_block_load<float, 16>(r * 16 * sizeof(float));
+                            float peak = meta[0];
+                            if (meta[4] > peak) peak = meta[4];
+                            if (meta[8] > peak) peak = meta[8];
+                            if (meta[12] > peak) peak = meta[12];
+                            const bool invalid = (meta[1] + meta[5] + meta[9] + meta[13]) > 0.0f;
+                            const float inv = (peak > 0.0f && !invalid) ? (127.0f / peak) : 0.0f;
+                            auto r0 = q_vals_f.template select<tile_n, 1>(r * tile_n).read();
+                            auto r1 = q_vals_f.template select<tile_n, 1>((M_DPAS + r) * tile_n).read();
+                            es::simd<std::int8_t, 32> q32(0);
+                            if (peak > 0.0f && !invalid) {
+                                q32.template select<tile_n, 1>(0) = es::rnde<float>(
+                                    es::min(es::max(r0 * inv, -127.0f), 127.0f));
+                                q32.template select<tile_n, 1>(tile_n) = es::rnde<float>(
+                                    es::min(es::max(r1 * inv, -127.0f), 127.0f));
+                            }
+                            es::block_store<std::uint32_t, 8>(dst, q32.template bit_cast_view<std::uint32_t>().read());
+                            if (tid == 0) {
+                                out_s[out_g] = invalid ? std::numeric_limits<float>::quiet_NaN() : (peak / 127.0f);
+                            }
+                        } else {
+                            es::simd<std::uint32_t, 8> z8(0u);
+                            es::block_store<std::uint32_t, 8>(dst, z8);
+                            if (tid == 0) out_s[out_g] = 0.0f;
+                        }
+                    }
+                    if constexpr (MR == 2) {
+                        if (m == 0) es::barrier();
+                    }
+                }
+            });
+    });
+    out_scratch.prepared = ev;
+    out_scratch.busy = ev;
+    return ev;
+}
+
+sycl::event hc_up_pre_mix_quant(sycl::queue& queue, Bits bits, std::size_t rows,
+                                std::size_t hidden, std::size_t hc_streams, std::size_t inputs,
+                                const std::uint32_t* up_weights, const float* hc_normed,
+                                float* layer_in, Activation* bf_out,
+                                const IntegerScratch& in_scratch, IntegerScratch& out_scratch,
+                                const std::vector<sycl::event>& deps) {
+    if (queue.get_backend() != sycl::backend::ext_oneapi_level_zero || !queue.get_device().is_gpu()) {
+        throw std::invalid_argument("XMX fused HC requires a Level Zero GPU queue");
+    }
+    if (!rows || !hidden || !hc_streams || !inputs || hidden % group_k != 0 || inputs % group_k != 0 ||
+        !up_weights || !hc_normed || !in_scratch.values || !in_scratch.scales ||
+        !out_scratch.values || !out_scratch.scales || bits == Bits::bf16) {
+        throw std::invalid_argument("invalid XMX fused HC arguments");
+    }
+    packed_word_count(hc_streams * hidden, inputs, bits);
+    const auto padded = row_pad(rows);
+    if (padded * blocks(inputs, group_k) > in_scratch.groups ||
+        padded * blocks(hidden, group_k) > out_scratch.groups) {
+        throw std::invalid_argument("XMX fused HC scratch out of bounds");
+    }
+    auto dispatch = [&]<unsigned B>() {
+        if (rows == 1) return submit_hc_up_pre_mix_quant<B, 1, 1>(queue, rows, hidden, hc_streams, inputs, up_weights, hc_normed, layer_in, bf_out, in_scratch, out_scratch, deps);
+        if (rows == 2) return submit_hc_up_pre_mix_quant<B, 2, 1>(queue, rows, hidden, hc_streams, inputs, up_weights, hc_normed, layer_in, bf_out, in_scratch, out_scratch, deps);
+        if (rows <= 4) return submit_hc_up_pre_mix_quant<B, 4, 1>(queue, rows, hidden, hc_streams, inputs, up_weights, hc_normed, layer_in, bf_out, in_scratch, out_scratch, deps);
+        if (rows <= 8) return submit_hc_up_pre_mix_quant<B, 8, 1>(queue, rows, hidden, hc_streams, inputs, up_weights, hc_normed, layer_in, bf_out, in_scratch, out_scratch, deps);
+        return submit_hc_up_pre_mix_quant<B, 8, 2>(queue, rows, hidden, hc_streams, inputs, up_weights, hc_normed, layer_in, bf_out, in_scratch, out_scratch, deps);
+    };
+    switch (bits) {
+        case Bits::i2: return dispatch.template operator()<2>();
+        case Bits::i4: return dispatch.template operator()<4>();
+        case Bits::i8: return dispatch.template operator()<8>();
+        case Bits::bf16: break;
+    }
+    throw std::invalid_argument("unsupported bits for XMX fused HC");
+}
+
+} // namespace maya::xmx

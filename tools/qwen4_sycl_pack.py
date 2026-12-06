@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""Build Maya's native Qwen4-35B-A3B text pack (int2/int4/int8 XMX tiles) and optional BF16 sidecars."""
+
+import argparse
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor
+import functools
+import json
+import os
+import struct
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from ling_sycl_pack import Checkpoint, Spec, Writer, byte_count, load_factor, pack_matrix, quantized_chunks
+
+LAYERS, HIDDEN, VOCAB = 40, 2048, 248320
+EXPERTS, EXP_INTER, SHARED_INTER = 256, 512, 512
+HC_STREAMS, HC_LOWRANK = 4, 256
+HC_WIDTH = HC_STREAMS * HIDDEN  # 8192
+
+GDN_K_HEADS, GDN_V_HEADS, GDN_DIM, CONV_TAPS = 16, 32, 128, 4
+GDN_K_WIDTH, GDN_V_WIDTH = GDN_K_HEADS * GDN_DIM, GDN_V_HEADS * GDN_DIM
+GDN_QKV_WIDTH = 2 * GDN_K_WIDTH + GDN_V_WIDTH  # 8192
+
+QSA_Q_HEADS, QSA_KV_HEADS, QSA_HEAD_DIM = 16, 2, 256
+QSA_Q_WIDTH = QSA_Q_HEADS * QSA_HEAD_DIM       # 4096
+QSA_Q_GATE_WIDTH = 2 * QSA_Q_WIDTH             # 8192
+QSA_KV_WIDTH = QSA_KV_HEADS * QSA_HEAD_DIM     # 512
+QSA_IDX_Q_HEADS, QSA_IDX_K_HEADS, QSA_IDX_DIM = 4, 1, 128
+QSA_IDX_QK_WIDTH = (QSA_IDX_Q_HEADS + QSA_IDX_K_HEADS) * QSA_IDX_DIM  # 640
+
+PLE_LAYER = 1
+PLE_WIDTH = 8192
+PLE_CONV_TAPS = 4
+
+
+def specs(expert_bits=4, hot_bits=4, hot=frozenset(), proj_bits=8, include_norm=False):
+    yield Spec("emb", ("model.language_model.embed_tokens.weight",), VOCAB, HIDDEN, 8)
+    yield Spec("head", ("lm_head.weight",), VOCAB, HIDDEN, 8)
+    if include_norm:
+        yield Spec("norm", ("model.language_model.norm.weight",), 1, HIDDEN, 0)
+
+    yield Spec("hc.final.norm", ("model.language_model.hyper_connection_mixer.hc_norm.weight",), 1, HC_WIDTH, 0)
+    yield Spec("hc.final.down", ("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight",),
+               HC_LOWRANK, HC_WIDTH, proj_bits)
+    yield Spec("hc.final.up", ("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight",),
+               HC_WIDTH, HC_LOWRANK, proj_bits)
+
+    for layer in range(LAYERS):
+        native, hf = f"l.{layer}.", f"model.language_model.layers.{layer}."
+
+        def weight(name, src, rows, cols, bits=proj_bits, transform=""):
+            sources = src if isinstance(src, tuple) else (hf + src,)
+            return Spec(native + name, sources, rows, cols, bits, 1, transform)
+
+        for tag, hf_hc in (("hc_attn", "attn_hyper_connection"), ("hc_mlp", "mlp_hyper_connection")):
+            yield weight(f"{tag}.norm", f"{hf_hc}.hc_norm.weight", 1, HC_WIDTH, 0)
+            yield weight(f"{tag}.down", f"{hf_hc}.input_mix_weight_down.weight", HC_LOWRANK, HC_WIDTH, proj_bits)
+            yield weight(f"{tag}.up", f"{hf_hc}.input_mix_weight_up.weight", HC_WIDTH, HC_LOWRANK, proj_bits)
+            yield weight(f"{tag}.inject",
+                         (hf + f"{hf_hc}.block_inject_weight.weight", hf + f"{hf_hc}.block_inject_weight"),
+                         HC_STREAMS, HC_WIDTH, 0, transform="first_present")
+
+        if (layer + 1) % 4 == 0:
+            yield weight("attn.q_gate", "self_attn.q_proj.weight", QSA_Q_GATE_WIDTH, HIDDEN, proj_bits)
+            yield weight("attn.k", "self_attn.k_proj.weight", QSA_KV_WIDTH, HIDDEN, proj_bits)
+            yield weight("attn.v", "self_attn.v_proj.weight", QSA_KV_WIDTH, HIDDEN, proj_bits)
+            yield weight("attn.o", "self_attn.o_proj.weight", HIDDEN, QSA_Q_WIDTH, proj_bits)
+            yield weight("attn.q_norm", "self_attn.q_norm.weight", 1, QSA_HEAD_DIM, 0)
+            yield weight("attn.k_norm", "self_attn.k_norm.weight", 1, QSA_HEAD_DIM, 0)
+            yield weight("attn.idx_qk", "self_attn.indexer.index_qk_proj.weight", QSA_IDX_QK_WIDTH, HIDDEN, proj_bits)
+            yield weight("attn.idx_q_norm", "self_attn.indexer.q_layernorm.weight", 1, QSA_IDX_DIM, 0)
+            yield weight("attn.idx_k_norm", "self_attn.indexer.k_layernorm.weight", 1, QSA_IDX_DIM, 0)
+        else:
+            yield weight("attn.qkv", "linear_attn.in_proj_qkv.weight", GDN_QKV_WIDTH, HIDDEN, proj_bits)
+            yield weight("attn.z", "linear_attn.in_proj_z.weight", GDN_V_WIDTH, HIDDEN, proj_bits)
+            yield weight("attn.a", "linear_attn.in_proj_a.weight", GDN_V_HEADS, HIDDEN, proj_bits)
+            yield weight("attn.b", "linear_attn.in_proj_b.weight", GDN_V_HEADS, HIDDEN, proj_bits)
+            yield weight("attn.conv", "linear_attn.conv1d.weight", GDN_QKV_WIDTH, CONV_TAPS, 0, transform="squeeze_conv")
+            yield weight("attn.norm", "linear_attn.norm.weight", 1, GDN_DIM, 0)
+            yield weight("attn.o", "linear_attn.out_proj.weight", HIDDEN, GDN_V_WIDTH, proj_bits)
+            yield weight("attn.a_log", "linear_attn.A_log", 1, GDN_V_HEADS, 0)
+            yield weight("attn.dt_bias", "linear_attn.dt_bias", 1, GDN_V_HEADS, 0)
+
+        if layer == PLE_LAYER:
+            yield weight("ple.conv", "ple.short_conv.conv.weight", PLE_WIDTH, PLE_CONV_TAPS, 0, transform="squeeze_conv")
+            yield weight("ple.key", "ple.key_proj.weight", PLE_WIDTH, HIDDEN, proj_bits)
+            yield weight("ple.value", "ple.value_proj.weight", HIDDEN, HIDDEN, proj_bits)
+            yield weight("ple.norm_conv", "ple.short_conv.norm.weight", 1, PLE_WIDTH, 0)
+            yield weight("ple.norm_key", "ple.key_norm.weight", 1, PLE_WIDTH, 0)
+            yield weight("ple.norm_query", "ple.query_norm.weight", 1, PLE_WIDTH, 0)
+
+        yield weight("router", "mlp.gate.weight", EXPERTS, HIDDEN, 0)
+        yield weight("ff.g", "mlp.shared_expert.gate_proj.weight", SHARED_INTER, HIDDEN, proj_bits)
+        yield weight("ff.u", "mlp.shared_expert.up_proj.weight", SHARED_INTER, HIDDEN, proj_bits)
+        yield weight("ff.d", "mlp.shared_expert.down_proj.weight", HIDDEN, SHARED_INTER, proj_bits)
+        yield weight("ff.gate", "mlp.shared_expert_gate.weight", 1, HIDDEN, 0)
+
+        for expert in range(EXPERTS):
+            bits = hot_bits if (layer, expert) in hot else expert_bits
+            yield weight(f"e.{expert}.g",
+                         (hf + "mlp.experts.gate_up_proj", hf + f"mlp.experts.{expert}.gate_proj.weight"),
+                         EXP_INTER, HIDDEN, bits, transform=f"exp_gate:{expert}")
+            yield weight(f"e.{expert}.u",
+                         (hf + "mlp.experts.gate_up_proj", hf + f"mlp.experts.{expert}.up_proj.weight"),
+                         EXP_INTER, HIDDEN, bits, transform=f"exp_up:{expert}")
+            yield weight(f"e.{expert}.d",
+                         (hf + "mlp.experts.down_proj", hf + f"mlp.experts.{expert}.down_proj.weight"),
+                         HIDDEN, EXP_INTER, bits, transform=f"exp_down:{expert}")
+
+
+def validate_config(path: Path):
+    raw = json.loads((path / "config.json").read_text())
+    cfg = raw.get("text_config", raw)
+    checks = {
+        "hidden_size": HIDDEN,
+        "hc_count": HC_STREAMS,
+        "hc_lowrank": HC_LOWRANK,
+        "head_dim": QSA_HEAD_DIM,
+        "indexer_budget": 2048,
+        "indexer_compress_ratio": 4,
+        "indexer_head_dim": QSA_IDX_DIM,
+        "indexer_kv_heads": QSA_IDX_K_HEADS,
+        "indexer_n_heads": QSA_IDX_Q_HEADS,
+    }
+    for key, expected in checks.items():
+        if key in cfg and cfg[key] != expected:
+            raise ValueError(f"unexpected Qwen4 text_config.{key}: {cfg[key]!r} (expected {expected!r})")
+    if "num_hidden_layers" in cfg and cfg["num_hidden_layers"] != LAYERS:
+        raise ValueError(f"unexpected num_hidden_layers: {cfg['num_hidden_layers']} (expected {LAYERS})")
+
+
+class Qwen4Checkpoint(Checkpoint):
+    """Extends Checkpoint with fused 3D expert tensor slicing and Qwen4 layout transforms."""
+
+    @functools.lru_cache(maxsize=2)
+    def fused_3d(self, name: str):
+        return self.tensor(name)
+
+    def get(self, spec: Spec):
+        if spec.transform == "first_present":
+            for name in spec.source:
+                if name in self.index:
+                    arr = self.tensor(name)
+                    return arr.reshape(spec.matrices, spec.rows, spec.cols)
+            raise KeyError(f"none of {spec.source} found in checkpoint index")
+        if spec.transform == "squeeze_conv":
+            arr = self.tensor(spec.source[0])
+            return arr.reshape(spec.matrices, spec.rows, spec.cols)
+        if spec.transform.startswith(("exp_gate:", "exp_up:", "exp_down:")):
+            kind, idx_s = spec.transform.split(":")
+            idx = int(idx_s)
+            fused_name, split_name = spec.source
+            if fused_name in self.index:
+                arr = self.fused_3d(fused_name)
+                if kind == "exp_gate":
+                    sl = arr[idx, :EXP_INTER, :]
+                elif kind == "exp_up":
+                    sl = arr[idx, EXP_INTER:2 * EXP_INTER, :]
+                else:
+                    sl = arr[idx]
+                return np.ascontiguousarray(sl).reshape(spec.matrices, spec.rows, spec.cols)
+            arr = self.tensor(split_name)
+            return arr.reshape(spec.matrices, spec.rows, spec.cols)
+        return super().get(spec)
+
+    def raw_bf16_bytes(self, name: str):
+        arr = self.tensor(name)
+        # Convert float32 -> BF16 (round-to-nearest-even)
+        u32 = arr.astype("<f4", copy=False).view("<u4")
+        lsb = (u32 >> 16) & 1
+        bf16 = ((u32 + np.uint32(0x7FFF) + lsb) >> 16).astype("<u2")
+        return list(arr.shape), bf16.tobytes()
+
+
+def export_bf16_sidecar(ckpt: Qwen4Checkpoint, output_dir: Path, stem: str, prefix: str):
+    names = sorted(k for k in ckpt.index if k.startswith(prefix))
+    if not names:
+        return 0
+    bin_path = output_dir / f"{stem}.bin"
+    json_path = output_dir / f"{stem}.json"
+    meta = []
+    with bin_path.open("wb") as out:
+        for name in names:
+            pad = -out.tell() % 64
+            if pad:
+                out.write(bytes(pad))
+            offset = out.tell()
+            shape, payload = ckpt.raw_bf16_bytes(name)
+            out.write(payload)
+            meta.append({"name": name, "shape": shape, "offset": offset, "nbytes": len(payload)})
+    json_path.write_text(json.dumps({"format": "QWEN4_BF16_SIDECAR_V1", "tensors": meta}, indent=2) + "\n")
+    return len(meta)
+
+
+def load_hot(path: Path | None, count: int):
+    if path is None:
+        return frozenset()
+    groups: dict[int, dict[int, int]] = {}
+    for line in path.read_text().splitlines():
+        layer, expert, hits = map(int, line.split())
+        if not (0 <= layer < LAYERS and 0 <= expert < EXPERTS and hits >= 0):
+            raise ValueError("invalid Qwen4 hot profile row")
+        groups.setdefault(layer, {})[expert] = hits
+    return frozenset(
+        (layer, expert)
+        for layer, hits in groups.items()
+        for expert in sorted(hits, key=lambda e: (-hits[e], e))[:count]
+        if hits[expert] > 0
+    )
+
+
+def build_synthetic(root: Path, writer: Writer, expert_bits: int, hot_bits: int, proj_bits: int):
+    hot = {(layer, e) for layer in range(LAYERS) for e in (0, 1)}
+    for s in specs(expert_bits=expert_bits, hot_bits=hot_bits, hot=hot, proj_bits=proj_bits, include_norm=True):
+        unit = s.bits == 0 and ("norm" in s.name)
+        entries = ()
+        if s.name == "emb":
+            entries = ((1, 0, 1.0), (2, 0, -1.0))
+        elif s.name == "head":
+            entries = ((3, 0, 1.0),)
+        elif s.name.endswith(".inject"):
+            entries = tuple((stream, stream * HIDDEN, 0.25) for stream in range(HC_STREAMS))
+        elif s.name.endswith(".router"):
+            entries = tuple((e, 0, 1.0) for e in range(8)) + tuple((e, 0, -1.0) for e in range(8, 16))
+        elif ".ff." in s.name and not s.name.endswith(".gate"):
+            entries = ((0, 0, 1.0 / (32 if s.name.endswith(".d") else 64)),)
+        elif ".e." in s.name:
+            entries = ((0, 0, 1.0 / (32 if s.name.endswith(".d") else 64)),)
+        writer.synthetic(s, entries=entries, unit=unit)
+    writer.publish()
+    (root / "hot.txt").write_text("".join(f"{layer} {e} {2 - e}\n" for layer in range(LAYERS) for e in (0, 1)))
+
+
+_worker_ckpt: Qwen4Checkpoint | None = None
+
+
+def _init_worker(path: Path):
+    global _worker_ckpt
+    _worker_ckpt = Qwen4Checkpoint(path)
+
+
+def _expert_payload(s: Spec, factor_path: Path | None, mse_clip: bool):
+    factor = load_factor(factor_path) if factor_path is not None else None
+    return b"".join(quantized_chunks(s, _worker_ckpt.get(s), factor, mse_clip=mse_clip))
+
+
+def convert(args):
+    validate_config(args.checkpoint)
+    hot = load_hot(args.hot_profile, args.hot_per_layer)
+    ckpt = Qwen4Checkpoint(args.checkpoint)
+    include_norm = "model.language_model.norm.weight" in ckpt.index
+    writer = Writer(args.output, checksum=True)
+    pool = None
+    pending = deque()
+    last_layer = ""
+    calibrated = 0
+
+    def flush_one():
+        s, fut = pending.popleft()
+        writer.write_payload(s, fut.result())
+
+    try:
+        if args.jobs > 1:
+            pool = ProcessPoolExecutor(max_workers=args.jobs, initializer=_init_worker, initargs=(args.checkpoint,))
+        for s in specs(args.expert_bits, args.hot_bits, hot, args.proj_bits, include_norm=include_norm):
+            layer = s.name.partition(".")[2].partition(".")[0] if s.name.startswith("l.") else s.name
+            if last_layer != layer:
+                print(f"packing {s.name} ...", flush=True)
+                last_layer = layer
+            factor_path = None
+            is_expert = ".e." in s.name
+            if is_expert and s.bits in (2, 4):
+                if args.hessian_dir:
+                    cand = args.hessian_dir / (s.name + ".npy")
+                    if not cand.is_file():
+                        layer_name, _, proj = s.name.partition(".e.")
+                        cand = args.hessian_dir / f"{layer_name}.{proj.rsplit('.', 1)[-1]}.npy"
+                    if cand.is_file():
+                        factor_path = cand
+                        calibrated += 1
+                if factor_path is None and (args.require_gptq or (s.bits == 2 and not args.allow_uncalibrated_int2)):
+                    raise ValueError(f"missing GPTQ factor for {s.name}")
+            if pool is not None and is_expert:
+                pending.append((s, pool.submit(_expert_payload, s, factor_path, args.mse_clip)))
+                if len(pending) >= 2 * args.jobs:
+                    flush_one()
+            else:
+                while pending:
+                    flush_one()
+                factor = load_factor(factor_path) if factor_path is not None else None
+                writer.write(s, ckpt.get(s), factor, mse_clip=args.mse_clip)
+        while pending:
+            flush_one()
+        writer.publish()
+        if args.pack_sidecars:
+            mtp_n = export_bf16_sidecar(ckpt, args.output, "mtp_bf16", "mtp.")
+            vis_n = export_bf16_sidecar(ckpt, args.output, "vision_bf16", "model.visual.")
+            print(f"exported BF16 sidecars: mtp={mtp_n} tensors, vision={vis_n} tensors", flush=True)
+    finally:
+        if pool is not None:
+            pool.shutdown(cancel_futures=True)
+        ckpt.close()
+        writer.file.close()
+    print(f"wrote {len(writer.lines) - 1} tensors ({calibrated} GPTQ) to {args.output}")
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--checkpoint", type=Path, help="local Qwen/Qwen4-35B-A3B safetensors directory")
+    cli.add_argument("--output", type=Path, required=True)
+    cli.add_argument("--synthetic", action="store_true", help="generate a full-shape 40-layer sparse test pack")
+    cli.add_argument("--expert-bits", type=int, choices=[2, 4, 8], default=4)
+    cli.add_argument("--hot-bits", type=int, choices=[4, 8], default=4)
+    cli.add_argument("--proj-bits", type=int, choices=[2, 4, 8], default=8,
+                     help="bit width for attention/HC/shared projections (use --mixed-projections if != 8)")
+    cli.add_argument("--hot-profile", type=Path)
+    cli.add_argument("--hot-per-layer", type=int, default=EXPERTS)
+    cli.add_argument("--hessian-dir", type=Path, help="precomputed inverse-Hessian upper Cholesky factors (.npy)")
+    cli.add_argument("--require-gptq", action="store_true")
+    cli.add_argument("--mse-clip", action="store_true")
+    cli.add_argument("--allow-uncalibrated-int2", action="store_true")
+    cli.add_argument("--pack-sidecars", action="store_true",
+                     help="also export mtp_bf16.{bin,json} and vision_bf16.{bin,json}")
+    cli.add_argument("--jobs", type=int, default=1)
+    args = cli.parse_args()
+
+    if args.synthetic == (args.checkpoint is not None):
+        cli.error("choose either --synthetic or --checkpoint")
+    if not 0 <= args.hot_per_layer <= EXPERTS:
+        cli.error(f"--hot-per-layer must be in [0, {EXPERTS}]")
+    if not 1 <= args.jobs <= 32:
+        cli.error("--jobs must be in [1, 32]")
+    if not args.synthetic and args.expert_bits == 2 and not (args.hessian_dir or args.allow_uncalibrated_int2):
+        cli.error("int2 requires --hessian-dir or explicit --allow-uncalibrated-int2")
+
+    try:
+        if args.synthetic:
+            build_synthetic(args.output, Writer(args.output), args.expert_bits, args.hot_bits, args.proj_bits)
+            print(f"wrote synthetic Qwen4-35B-A3B pack (expert_bits={args.expert_bits}, proj_bits={args.proj_bits}) to {args.output}")
+        else:
+            convert(args)
+    except (OSError, KeyError, ValueError) as e:
+        sys.exit(f"qwen4_sycl_pack: {e}")
+
+
+if __name__ == "__main__":
+    main()

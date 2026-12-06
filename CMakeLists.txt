@@ -10,6 +10,15 @@
 cmake_minimum_required(VERSION 3.24)
 project(maya VERSION 0.1.27 LANGUAGES CXX)
 
+option(MAYA_ENABLE_SYCL "Build the native Intel Arc Battlemage SYCL/XMX targets (maya-qwen4-sycl, maya-ling-sycl)" OFF)
+if(MAYA_ENABLE_SYCL)
+  if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP OR MAYA_ENABLE_METAL)
+    message(FATAL_ERROR "MAYA_ENABLE_SYCL is a standalone build; disable CUDA, HIP and Metal")
+  endif()
+  include(cmake/sycl_backend.cmake)
+  return()
+endif()
+
 # the older -DSTRATA_X spelling of the build options still works (as MAYA_X, with a deprecation note)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/maya_old_names.cmake)
 add_compile_definitions(MAYA_VERSION="${PROJECT_VERSION}")

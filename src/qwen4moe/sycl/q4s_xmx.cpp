@@ -47,7 +47,9 @@ bool q4s_xmx_ready(sycl::queue & q) {
     namespace ex = sycl::ext::oneapi::experimental;
     try {
         const sycl::device d = q.get_device();
-        if (d.get_info<ex::info::device::architecture>() != ex::architecture::intel_gpu_bmg_g21) {
+        const auto arch = d.get_info<ex::info::device::architecture>();
+        if (arch != ex::architecture::intel_gpu_bmg_g21 &&
+            arch != ex::architecture::intel_gpu_bmg_g31) {
             return false;
         }
         return sycl::is_compatible<q4s_k_xmx_gemm<Q4_GEMM_NT, q4::T_F32>>(d);

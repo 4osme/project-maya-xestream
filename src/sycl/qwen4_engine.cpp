@@ -1,0 +1,2566 @@
+#include "qwen4_engine.hpp"
+#include "qwen4_mtp.hpp"
+#include "qwen4_vision.hpp"
+#include "ling_pack.hpp"
+#include "ling_route_map.hpp"
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <iomanip>
+#include <array>
+#include <bit>
+#include <cerrno>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <future>
+#include <iostream>
+#include <limits>
+#include <map>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <tuple>
+#include <unordered_map>
+
+namespace maya::qwen4 {
+namespace {
+constexpr std::size_t mib = 1 << 20;
+constexpr std::size_t width_align = 64;
+constexpr unsigned f32 = 0, int8 = 8, quantized = 100;
+
+using Pack = maya::ling::Pack;
+using Tensor = maya::ling::Tensor;
+using Ref = const Tensor*;
+using Refs = std::array<Ref, 3>;
+using RoutedTask = maya::ling::PackedRouteMap<max_prefill_batch>;
+constexpr std::size_t expert_row_tile(std::size_t rows) {
+    return rows == 1 ? 0 : rows <= 4 ? 1 : 2;
+}
+struct DeviceRoute {
+    std::uint16_t count{};
+    std::uint32_t pool_row_offset{};
+    std::array<std::uint16_t, max_prefill_batch> entries{};
+};
+static_assert(routes == 8 && max_prefill_batch * routes <= 65536);
+
+std::size_t total_bytes(std::span<const Ref> refs) {
+    std::size_t out = 0;
+    for (auto t : refs) out += t->bytes;
+    return out;
+}
+
+std::array<void*, 3> expert_views(void* base, const Refs& refs) {
+    auto* p = static_cast<std::byte*>(base);
+    return {p, p + refs[0]->bytes, p + refs[0]->bytes + refs[1]->bytes};
+}
+
+using Heat = std::array<std::array<std::uint64_t, expert_count>, layers>;
+Heat load_hot_profile(const std::filesystem::path& file) {
+    Heat heat{};
+    if (file.empty()) return heat;
+    std::ifstream in(file);
+    std::string line;
+    while (std::getline(in, line)) {
+        std::size_t l = 0, e = 0;
+        std::uint64_t count = 0;
+        std::istringstream row(line);
+        if (!(row >> l >> e >> count) || l >= layers || e >= expert_count ||
+            (row >> std::ws).peek() != std::char_traits<char>::eof()) {
+            throw std::runtime_error("invalid Qwen4 hot profile row");
+        }
+        heat[l][e] = count;
+    }
+    if (!in.eof() || !in.is_open()) {
+        throw std::runtime_error("invalid Qwen4 hot profile file");
+    }
+    return heat;
+}
+
+struct HcSchema {
+    Ref norm{}, down{}, up{}, inject{};
+};
+
+struct Schema {
+    std::vector<Ref> fixed;
+    std::vector<Refs> experts;
+    HcSchema hc_attn{}, hc_mlp{};
+    // GDN
+    Ref qkv{}, z{}, a{}, b{}, conv{}, gdn_norm{}, a_log{}, dt_bias{};
+    // QSA
+    Ref q_gate{}, k{}, v{}, q_norm{}, k_norm{}, idx_qk{}, idx_q_norm{}, idx_k_norm{};
+    // Common attention out
+    Ref o{};
+    // PLE (Layer 1 only)
+    Ref ple_conv{}, ple_key{}, ple_value{}, ple_norm_conv{}, ple_norm_key{}, ple_norm_query{};
+    // MoE
+    Ref router{}, shared_gate{};
+    Refs shared{};
+};
+
+Ref need(const Pack& pack, std::string_view name, std::size_t rows, std::size_t cols,
+         unsigned bits, std::size_t batches = 1) {
+    const auto& t = pack.tensor(name, rows, cols, batches);
+    if (bits == quantized ? (t.bits != 2 && t.bits != 4 && t.bits != 8) : t.bits != bits) {
+        throw std::runtime_error("wrong precision in Qwen4 pack: " + std::string(name));
+    }
+    return &t;
+}
+
+Ref optional_tensor(const Pack& pack, std::string_view name, std::size_t rows, std::size_t cols,
+                    unsigned bits) {
+    try {
+        return need(pack, name, rows, cols, bits, 1);
+    } catch (const std::runtime_error&) {
+        return nullptr;
+    }
+}
+
+Schema describe(const Pack& pack, std::size_t layer, bool mixed) {
+    Schema l;
+    const std::string prefix = "l." + std::to_string(layer) + ".";
+    auto add = [&](std::string_view name, std::size_t rows, std::size_t cols, unsigned bits) {
+        auto result = need(pack, prefix + std::string(name), rows, cols, bits, 1);
+        l.fixed.push_back(result);
+        return result;
+    };
+    const auto pbits = mixed ? quantized : int8;
+
+    auto add_hc = [&](std::string_view tag, HcSchema& hc) {
+        hc.norm = add(std::string(tag) + ".norm", 1, hc_width, f32);
+        hc.down = add(std::string(tag) + ".down", hc_lowrank, hc_width, pbits);
+        hc.up = add(std::string(tag) + ".up", hc_width, hc_lowrank, pbits);
+        hc.inject = add(std::string(tag) + ".inject", hc_streams, hc_width, f32);
+    };
+    add_hc("hc_attn", l.hc_attn);
+    add_hc("hc_mlp", l.hc_mlp);
+
+    if (qsa_layer(layer)) {
+        l.q_gate = add("attn.q_gate", qsa_q_gate_width, hidden, pbits);
+        l.k = add("attn.k", qsa_kv_width, hidden, pbits);
+        l.v = add("attn.v", qsa_kv_width, hidden, pbits);
+        l.o = add("attn.o", hidden, qsa_q_width, pbits);
+        l.q_norm = add("attn.q_norm", 1, qsa_head_dim, f32);
+        l.k_norm = add("attn.k_norm", 1, qsa_head_dim, f32);
+        l.idx_qk = add("attn.idx_qk", qsa_idx_qk_width, hidden, pbits);
+        l.idx_q_norm = add("attn.idx_q_norm", 1, qsa_idx_dim, f32);
+        l.idx_k_norm = add("attn.idx_k_norm", 1, qsa_idx_dim, f32);
+    } else {
+        l.qkv = add("attn.qkv", gdn_qkv_width, hidden, pbits);
+        l.z = add("attn.z", gdn_v_width, hidden, pbits);
+        l.a = add("attn.a", gdn_v_heads, hidden, pbits);
+        l.b = add("attn.b", gdn_v_heads, hidden, pbits);
+        l.conv = add("attn.conv", gdn_qkv_width, gdn_conv_taps, f32);
+        l.gdn_norm = add("attn.norm", 1, gdn_head_dim, f32);
+        l.o = add("attn.o", hidden, gdn_v_width, pbits);
+        l.a_log = add("attn.a_log", 1, gdn_v_heads, f32);
+        l.dt_bias = add("attn.dt_bias", 1, gdn_v_heads, f32);
+    }
+
+    if (layer == ple_layer) {
+        l.ple_conv = add("ple.conv", ple_width, ple_conv_taps, f32);
+        l.ple_key = add("ple.key", ple_width, hidden, pbits);
+        l.ple_value = add("ple.value", hidden, hidden, pbits);
+        l.ple_norm_conv = add("ple.norm_conv", 1, ple_width, f32);
+        l.ple_norm_key = add("ple.norm_key", 1, ple_width, f32);
+        l.ple_norm_query = add("ple.norm_query", 1, ple_width, f32);
+    }
+
+    l.router = add("router", expert_count, hidden, f32);
+    l.shared = {add("ff.g", shared_intermediate, hidden, pbits),
+                add("ff.u", shared_intermediate, hidden, pbits),
+                add("ff.d", hidden, shared_intermediate, pbits)};
+    l.shared_gate = add("ff.gate", 1, hidden, f32);
+
+    for (std::size_t e = 0; e < expert_count; ++e) {
+        const std::string base = prefix + "e." + std::to_string(e) + ".";
+        l.experts.push_back({
+            need(pack, base + "g", expert_intermediate, hidden, quantized),
+            need(pack, base + "u", expert_intermediate, hidden, quantized),
+            need(pack, base + "d", hidden, expert_intermediate, quantized),
+        });
+    }
+    return l;
+}
+
+// On-demand SSD streaming reader for ple_ngram.bin + ple_ngram.json (never loads 41GB into RAM)
+class PleSsdReader {
+public:
+    PleSsdReader() = default;
+    ~PleSsdReader() {
+        if (fd_ >= 0) ::close(fd_);
+    }
+    PleSsdReader(const PleSsdReader&) = delete;
+    PleSsdReader& operator=(const PleSsdReader&) = delete;
+
+    bool open_dir(const std::filesystem::path& dir) {
+        const auto json_path = dir / "ple_ngram.json";
+        const auto bin_path = dir / "ple_ngram.bin";
+        if (!std::filesystem::is_regular_file(json_path) || !std::filesystem::is_regular_file(bin_path)) {
+            return false;
+        }
+        std::ifstream ifs(json_path);
+        std::stringstream ss;
+        ss << ifs.rdbuf();
+        const std::string text = ss.str();
+
+        multipliers_ = parse_int_array(text, "\"layer_multipliers\"");
+        head_offsets_ = parse_int_array(text, "\"ngram_heads_offsets\"");
+        head_vocab_ = parse_int_array(text, "\"ngram_heads_vocab_sizes\"");
+        shard_offsets_ = parse_shard_field(text, "\"offset\"");
+        shard_rows_ = parse_shard_rows(text);
+        if (multipliers_.size() < ple_ngram || head_offsets_.size() < ple_heads ||
+            head_vocab_.size() < ple_heads || shard_offsets_.empty() ||
+            shard_offsets_.size() != shard_rows_.size()) {
+            throw std::runtime_error("invalid ple_ngram.json metadata");
+        }
+        shard_row_prefix_.clear();
+        shard_row_prefix_.reserve(shard_rows_.size() + 1);
+        std::uint64_t total_rows = 0;
+        shard_row_prefix_.push_back(0);
+        for (const auto sr : shard_rows_) {
+            total_rows += sr;
+            shard_row_prefix_.push_back(total_rows);
+        }
+        if (total_rows == 0) {
+            throw std::runtime_error("invalid ple_ngram.json: zero total shard rows");
+        }
+        fd_ = ::open(bin_path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd_ < 0) {
+            throw std::runtime_error("failed to open ple_ngram.bin: " + std::string(std::strerror(errno)));
+        }
+        return true;
+    }
+
+    bool active() const { return fd_ >= 0; }
+
+    // One 256-byte pread per (token, head) - a cold chunk would otherwise wait 16 x rows times the
+    // device latency on the calling thread. The token chain is sequential, the reads are not, so the
+    // offsets are computed serially and the reads are spread over a few threads.
+    std::size_t lookup_batch(std::span<const std::uint32_t> tokens, std::array<std::uint32_t, 2>& prev_tokens,
+                             float* dst_fp32, std::size_t& read_ops) const {
+        static_assert(ple_heads * ple_head_dim == hidden);
+        const std::size_t rows = tokens.size();
+        const std::size_t items = rows * ple_heads;
+        if (!items) return 0;
+
+        std::vector<off_t> offsets(items);
+        const std::size_t num_shards = shard_offsets_.size();
+        const std::uint64_t total_rows = shard_row_prefix_.back();
+        const std::size_t heads_per_ngram = ple_heads / (ple_ngram - 1); // 16 / 2 = 8
+        for (std::size_t r = 0; r < rows; ++r) {
+            // Qwen4ExpTextNGramEmbedding: shifted_tokens[0]=curr, [1]=prev1, [2]=prev2
+            const std::int64_t t_prev2 = static_cast<std::int64_t>(prev_tokens[0]);
+            const std::int64_t t_prev1 = static_cast<std::int64_t>(prev_tokens[1]);
+            const std::int64_t t_curr = static_cast<std::int64_t>(tokens[r]);
+            prev_tokens[0] = prev_tokens[1];
+            prev_tokens[1] = tokens[r];
+
+            const std::int64_t mixed_2 = (t_curr * multipliers_[0]) ^ (t_prev1 * multipliers_[1]);
+            const std::int64_t mixed_3 = mixed_2 ^ (t_prev2 * multipliers_[2]);
+
+            for (std::size_t head = 0; head < ple_heads; ++head) {
+                const std::int64_t v_size = std::max<std::int64_t>(1, head_vocab_[head]);
+                const std::int64_t mixed = (head < heads_per_ngram) ? mixed_2 : mixed_3;
+                const std::int64_t rem = ((mixed % v_size) + v_size) % v_size; // torch.remainder
+                const std::uint64_t global_id =
+                    static_cast<std::uint64_t>(head_offsets_[head] + rem) % total_rows;
+                // Contiguous Shard(0) row sharding across 128 shards
+                const auto it = std::upper_bound(shard_row_prefix_.begin(), shard_row_prefix_.end(), global_id);
+                const std::size_t shard = std::min<std::size_t>(
+                    num_shards - 1, static_cast<std::size_t>(it - shard_row_prefix_.begin() - 1));
+                const std::uint64_t local_row = global_id - shard_row_prefix_[shard];
+                offsets[r * ple_heads + head] = static_cast<off_t>(
+                    shard_offsets_[shard] + local_row * ple_head_dim * sizeof(std::uint16_t));
+            }
+        }
+
+        const std::size_t threads = read_threads(items);
+        std::atomic<bool> failed{false};
+        auto worker = [&](std::size_t first, std::size_t last) {
+            std::array<std::uint16_t, ple_head_dim> bf_row{};
+            for (std::size_t i = first; i < last; ++i) {
+                const ssize_t got = ::pread(fd_, bf_row.data(), bf_row.size() * sizeof(std::uint16_t), offsets[i]);
+                if (got != static_cast<ssize_t>(bf_row.size() * sizeof(std::uint16_t))) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                float* out_row = dst_fp32 + i * ple_head_dim;
+                for (std::size_t d = 0; d < ple_head_dim; ++d) {
+                    const std::uint32_t bits = static_cast<std::uint32_t>(bf_row[d]) << 16;
+                    out_row[d] = std::bit_cast<float>(bits);
+                }
+            }
+        };
+        if (threads <= 1) {
+            worker(0, items);
+        } else {
+            const std::size_t span = (items + threads - 1) / threads;
+            std::vector<std::thread> pool;
+            pool.reserve(threads - 1);
+            for (std::size_t t = 1; t < threads; ++t) {
+                const std::size_t first = std::min(items, t * span);
+                const std::size_t last = std::min(items, first + span);
+                if (first >= last) break;
+                pool.emplace_back(worker, first, last);
+            }
+            worker(0, std::min(items, span));
+            for (auto& thread : pool) thread.join();
+        }
+        if (failed.load(std::memory_order_relaxed)) throw std::runtime_error("pread failed on ple_ngram.bin");
+
+        read_ops += items;
+        return items * ple_head_dim * sizeof(std::uint16_t);
+    }
+
+private:
+    // MAYA_PLE_THREADS overrides the reader width (0 = one thread per hardware thread, capped at 32).
+    // The reads are 256-byte blocking preads, so the useful width is the device's queue depth, not
+    // the core count: 4x the cores (8..32) measured best both cold and warm on the B70 host.
+    static std::size_t read_threads(std::size_t items) {
+        static const std::size_t wanted = [] {
+            const char* env = std::getenv("MAYA_PLE_THREADS");
+            std::size_t n = env ? static_cast<std::size_t>(std::max(0, std::atoi(env))) : 0;
+            if (!n) {
+                const auto hw = std::max(1u, std::thread::hardware_concurrency());
+                n = std::clamp<std::size_t>(4 * static_cast<std::size_t>(hw), 8, 32);
+            }
+            return std::clamp<std::size_t>(n, 1, 32);
+        }();
+        return items >= 256 ? wanted : 1;
+    }
+
+    static std::vector<std::int64_t> parse_int_array(const std::string& text, const std::string& key) {
+        std::vector<std::int64_t> out;
+        const auto pos = text.find(key);
+        if (pos == std::string::npos) return out;
+        const auto lb = text.find('[', pos);
+        const auto rb = text.find(']', lb);
+        if (lb == std::string::npos || rb == std::string::npos) return out;
+        std::string body = text.substr(lb + 1, rb - lb - 1);
+        std::replace(body.begin(), body.end(), ',', ' ');
+        std::istringstream iss(body);
+        std::int64_t v = 0;
+        while (iss >> v) out.push_back(v);
+        return out;
+    }
+
+    static std::vector<std::uint64_t> parse_shard_field(const std::string& text, const std::string& key) {
+        std::vector<std::uint64_t> out;
+        const auto s_pos = text.find("\"shards\"");
+        if (s_pos == std::string::npos) return out;
+        std::size_t pos = s_pos;
+        while ((pos = text.find(key, pos)) != std::string::npos) {
+            const auto colon = text.find(':', pos);
+            if (colon == std::string::npos) break;
+            std::istringstream iss(text.substr(colon + 1));
+            std::uint64_t v = 0;
+            if (iss >> v) out.push_back(v);
+            pos = colon + 1;
+        }
+        return out;
+    }
+
+    static std::vector<std::uint64_t> parse_shard_rows(const std::string& text) {
+        std::vector<std::uint64_t> out;
+        const auto s_pos = text.find("\"shards\"");
+        if (s_pos == std::string::npos) return out;
+        std::size_t pos = s_pos;
+        while ((pos = text.find("\"shape\"", pos)) != std::string::npos) {
+            const auto lb = text.find('[', pos);
+            if (lb == std::string::npos) break;
+            std::istringstream iss(text.substr(lb + 1));
+            std::uint64_t rows = 0;
+            if (iss >> rows) out.push_back(rows);
+            pos = lb + 1;
+        }
+        return out;
+    }
+
+    int fd_ = -1;
+    std::vector<std::int64_t> multipliers_, head_offsets_, head_vocab_;
+    std::vector<std::uint64_t> shard_offsets_, shard_rows_, shard_row_prefix_;
+};
+
+class Arena {
+public:
+    Arena(sycl::queue& queue, bool host, std::size_t budget = std::numeric_limits<std::size_t>::max())
+        : q_(queue), host_(host), budget_(budget) {}
+    ~Arena() {
+        q_.wait();
+        for (auto* p : owning_) sycl::free(p, q_);
+    }
+    void* allocate(std::size_t count) {
+        if (count > budget_ - used_) {
+            throw std::runtime_error("Qwen4 USM pool exceeds VRAM budget (" +
+                                     std::to_string((used_ + count) / mib) + " MiB > " +
+                                     std::to_string(budget_ / mib) + " MiB)");
+        }
+        void* ptr = host_ ? sycl::aligned_alloc_host(width_align, count, q_)
+                          : sycl::aligned_alloc_device(width_align, count, q_);
+        if (!ptr) throw std::bad_alloc();
+        owning_.push_back(ptr);
+        used_ += count;
+        return ptr;
+    }
+    template <typename T>
+    T* alloc(std::size_t count) { return static_cast<T*>(allocate(count * sizeof(T))); }
+    void stage_upload(void* ptr, std::size_t bytes) {
+        upload_ = static_cast<std::byte*>(ptr);
+        upload_size_ = bytes;
+    }
+    std::size_t allocated() const { return used_; }
+    void* weight(const Pack& pack, Ref t) {
+        auto& res = resident_[&pack];
+        const auto key = std::pair{t->offset, t->bytes};
+        if (auto it = res.find(key); it != res.end()) return it->second;
+        auto* p = suballocate(t->bytes);
+        if (host_) {
+            std::memcpy(p, pack.data(*t), t->bytes);
+        } else {
+            const auto* src = static_cast<const std::byte*>(pack.data(*t));
+            for (std::size_t i = 0; i < t->bytes; i += upload_size_) {
+                const auto size = std::min(upload_size_, t->bytes - i);
+                std::memcpy(upload_, src + i, size);
+                q_.memcpy(p + i, upload_, size).wait_and_throw();
+            }
+        }
+        res.emplace(key, p);
+        return p;
+    }
+    std::array<void*, 3> cold_expert(const Pack& pack, const Refs& refs) {
+        if (!host_) throw std::logic_error("coalesced cold tensors must be host-resident");
+        ExpertKey key{};
+        for (std::size_t i = 0; i < refs.size(); ++i) {
+            if (refs[i]->bytes % width_align) throw std::logic_error("unaligned Qwen4 cold tensor size");
+            key[i] = {refs[i]->offset, refs[i]->bytes};
+        }
+        auto& blobs = cold_blobs_[&pack];
+        if (const auto found = blobs.find(key); found != blobs.end()) return expert_views(found->second, refs);
+        auto* blob = suballocate(total_bytes(refs));
+        auto views = expert_views(blob, refs);
+        for (std::size_t i = 0; i < refs.size(); ++i) std::memcpy(views[i], pack.data(*refs[i]), refs[i]->bytes);
+        blobs.emplace(key, blob);
+        return views;
+    }
+private:
+    std::byte* suballocate(std::size_t bytes) {
+        const auto req = (bytes + width_align - 1) & ~(width_align - 1);
+        if (remaining_ < req) {
+            const auto chunk = std::min(std::max<std::size_t>(req, 64 * mib), budget_ - used_);
+            if (chunk < req) {
+                throw std::runtime_error("Qwen4 VRAM weight pool exhausted (RAM offload disabled)");
+            }
+            next_ = static_cast<std::byte*>(allocate(chunk));
+            remaining_ = chunk;
+        }
+        auto* p = next_;
+        next_ += req;
+        remaining_ -= req;
+        return p;
+    }
+    sycl::queue& q_;
+    bool host_;
+    std::size_t budget_, used_ = 0;
+    std::vector<void*> owning_;
+    using ExpertKey = std::array<std::pair<std::size_t, std::size_t>, 3>;
+    std::map<const Pack*, std::map<std::pair<std::size_t, std::size_t>, void*>> resident_;
+    std::map<const Pack*, std::map<ExpertKey, void*>> cold_blobs_;
+    std::byte* next_ = nullptr;
+    std::size_t remaining_ = 0;
+    std::byte* upload_ = nullptr;
+    std::size_t upload_size_ = 0;
+};
+
+struct GpuExpertEntry {
+    const std::uint32_t* gate;
+    const std::uint32_t* up;
+    const std::uint32_t* down;
+    std::uint8_t bits;
+};
+
+struct Layer {
+    std::unordered_map<Ref, void*> fixed;
+    std::vector<std::array<void*, 3>> experts;
+    std::vector<bool> hot;
+    bool all_hot = false;
+    std::uint8_t expert_bits_mask = 0; // bit 0: i2, bit 1: i4, bit 2: i8
+    GpuExpertEntry* gpu_experts_dev = nullptr;
+    struct Sequence {
+        float *history{}, *state{};
+        float* ple_history{};
+        QsaCache qsa{};
+    };
+    std::array<Sequence, max_sequences> sequence{};
+    float *ckpt_history{}, *ckpt_state{}; // GDN rollback checkpoint for MTP 1-step speculation
+    float* ckpt_ple_history{};            // PLE conv rollback checkpoint for MTP 1-step speculation
+};
+
+struct Lane {
+    Lane(const sycl::context& cards, const sycl::device& device, std::size_t context,
+         bool has_qsa, bool has_ple, bool allow_offload, std::size_t budget, std::size_t host_budget,
+         std::size_t rows, xmx::Dot math, bool enable_profiling = false)
+        : compute(cards, device,
+                  enable_profiling ? sycl::property_list{sycl::property::queue::enable_profiling{}}
+                                   : sycl::property_list{}),
+          copy(cards, device,
+               enable_profiling
+                   ? sycl::property_list{sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}}
+                   : sycl::property_list{sycl::property::queue::in_order{}}),
+          vram(compute, false, budget), pinned(compute, true, host_budget), dot(math) {
+        if (dot != xmx::Dot::bf16) {
+            constexpr auto pitch = (hc_width + xmx::group_k - 1) / xmx::group_k; // 64 groups
+            const auto padded = (rows + 7) / 8 * 8;
+            const auto groups = xmx::max_jobs * padded * pitch;
+            integer.values = vram.alloc<std::int8_t>(groups * xmx::group_k);
+            integer.scales = vram.alloc<float>(groups);
+            integer.groups = groups;
+            integer.split_k_floats = std::max<std::size_t>(
+                8 * std::min<std::size_t>(4, rows) * hc_width,
+                8 * rows * hc_lowrank);
+            integer.split_k = vram.alloc<float>(integer.split_k_floats);
+
+            const auto down_cap = (rows > 2 && dot == xmx::Dot::subbyte) ? prefill_wave_cap : xmx::max_jobs;
+            const auto down_groups = std::max<std::size_t>(down_cap * 4, pitch) * padded;
+            down_integer.values = vram.alloc<std::int8_t>(down_groups * xmx::group_k);
+            down_integer.scales = vram.alloc<float>(down_groups);
+            down_integer.groups = down_groups;
+            const auto hc_mid_groups = xmx::row_pad(rows) * (hc_lowrank / xmx::group_k);
+            hc_mid_int.values = vram.alloc<std::int8_t>(hc_mid_groups * xmx::group_k);
+            hc_mid_int.scales = vram.alloc<float>(hc_mid_groups);
+            hc_mid_int.groups = hc_mid_groups;
+
+            if (rows > 2) {
+                prefill_q_values = vram.alloc<std::int8_t>(padded * hidden);
+                prefill_q_scales = vram.alloc<float>(padded * (hidden / xmx::group_k));
+            }
+            if (dot == xmx::Dot::subbyte) {
+                fused_jobs_dev = vram.alloc<xmx::FusedSwigluJob>(job_slots * prefill_wave_cap);
+                fused_jobs_host = pinned.alloc<xmx::FusedSwigluJob>(job_slots * prefill_wave_cap);
+                down_jobs_dev = vram.alloc<xmx::PreparedJob>(job_slots * prefill_wave_cap);
+                down_jobs_host = pinned.alloc<xmx::PreparedJob>(job_slots * prefill_wave_cap);
+            }
+        }
+        vram.stage_upload(pinned.allocate(16 * mib), 16 * mib);
+        streams = vram.alloc<float>(rows * hc_width);
+        hc_fp = vram.alloc<float>(rows * hc_width);
+        hc_bf = vram.alloc<xmx::Activation>(rows * hc_width);
+        hc_mid = vram.alloc<float>(rows * hc_lowrank);
+        hc_mid_bf = vram.alloc<xmx::Activation>(rows * hc_lowrank);
+        hc_delta = vram.alloc<float>(rows * hc_width);
+        branch_scale = vram.alloc<float>(rows * hc_streams);
+        hc_branch_partial = vram.alloc<float>(rows * hc_streams * hc_streams);
+
+        x = vram.alloc<float>(rows * hidden);
+        fp_norm = vram.alloc<float>(rows * hidden);
+        norm = vram.alloc<xmx::Activation>(rows * hidden);
+        branch_out = vram.alloc<float>(rows * hidden);
+
+        qkv = vram.alloc<float>(rows * gdn_qkv_width);
+        z = vram.alloc<float>(rows * gdn_v_width);
+        a = vram.alloc<float>(rows * gdn_v_heads);
+        b = vram.alloc<float>(rows * gdn_v_heads);
+        k_qsa = vram.alloc<float>(rows * qsa_kv_width);
+        v_qsa = vram.alloc<float>(rows * qsa_kv_width);
+        idx_qk = vram.alloc<float>(rows * qsa_idx_qk_width);
+        att_out = vram.alloc<float>(rows * gdn_v_width);
+        att_bf = vram.alloc<xmx::Activation>(rows * gdn_v_width);
+
+        if (rows >= gdn_wy_chunk) {
+            const std::size_t wy_chunks = GdnChunkScratch::chunks_for(rows);
+            gdn_wy_scratch = GdnChunkScratch::from_buffers(
+                vram.alloc<xmx::Activation>(wy_chunks * GdnChunkScratch::bf_elems_per_chunk()),
+                vram.alloc<float>(wy_chunks * gdn_v_heads),
+                wy_chunks);
+        }
+        if (has_qsa) {
+            block_scores = vram.alloc<float>(4 * (context / qsa_block_tokens + 1));
+            selected_blocks = vram.alloc<std::uint32_t>(4 * qsa_max_blocks);
+            qsa_topk_scratch = QsaTopkScratch::from_buffer(vram.alloc<std::uint32_t>(QsaTopkScratch::total_u32()));
+            qsa_split_out = vram.alloc<float>(4 * qsa_q_heads * qsa_decode_splits * qsa_head_dim);
+            qsa_split_ms = vram.alloc<float>(4 * qsa_q_heads * qsa_decode_splits * 2);
+        }
+        if (has_ple) {
+            ple_host = pinned.alloc<float>(rows * hidden);
+            ple_in = vram.alloc<float>(rows * hidden);
+            ple_in_bf = vram.alloc<xmx::Activation>(rows * hidden);
+            ple_key_out = vram.alloc<float>(rows * ple_width);
+            ple_val_out = vram.alloc<float>(rows * hidden);
+        }
+
+        // Reserve at least 2*vocab for MTP 2-token speculative verification
+        logits = vram.alloc<float>(std::max<std::size_t>(std::max<std::size_t>(2, max_sequences) * vocab, rows * expert_count));
+        argmax_ids = vram.alloc<std::uint32_t>(std::max<std::size_t>(2, max_sequences));
+        argmax_host = pinned.alloc<std::uint32_t>(std::max<std::size_t>(2, max_sequences));
+        token_ids_dev = vram.alloc<std::uint32_t>(rows);
+        token_ids_host = pinned.alloc<std::uint32_t>(rows);
+        selection = vram.alloc<Selection>(rows);
+        host_pick = pinned.alloc<Selection>(rows);
+        expert_out = vram.alloc<float>(rows * (routes + 1) * hidden);
+        shared_gate = vram.alloc<float>(rows);
+
+        if (rows > 1) {
+            const auto map_stride = (rows > 2 && dot == xmx::Dot::subbyte) ? prefill_wave_cap : wave_cap;
+            route_maps = vram.alloc<DeviceRoute>(route_slots * map_stride);
+            route_staging = pinned.alloc<DeviceRoute>(route_slots * map_stride);
+            if (rows > 2 && dot == xmx::Dot::subbyte) {
+                const auto pool_rows = std::max<std::size_t>(rows * routes, wave_cap * 2);
+                expert_partial_pool = vram.alloc<float>(pool_rows * hidden);
+                scatter_dst_stride = rows * routes;
+                scatter_dst_dev = vram.alloc<std::uint16_t>(route_slots * scatter_dst_stride);
+                scatter_dst_host = pinned.alloc<std::uint16_t>(route_slots * scatter_dst_stride);
+            }
+        }
+        constexpr std::size_t max_expert_words =
+            (expert_intermediate * hidden + expert_intermediate * hidden / xmx::group_k * 4) / 4;
+        for (std::size_t i = 0; i <= wave_cap; ++i) {
+            if (i == wave_cap || dot != xmx::Dot::subbyte) {
+                scratch[i] = {vram.alloc<float>(rows * expert_intermediate),
+                              vram.alloc<float>(rows * expert_intermediate),
+                              vram.alloc<xmx::Activation>(rows * expert_intermediate)};
+            }
+            if (i < wave_cap) {
+                if (rows > 1) {
+                    expert_in[i] = vram.alloc<xmx::Activation>(rows * hidden);
+                    if (expert_partial_pool) {
+                        // Reuse pool for MTP rows==2 live==2 temporary outputs (at most 2 rows/expert).
+                        expert_partial[i] = expert_partial_pool + i * 2 * hidden;
+                    } else {
+                        expert_partial[i] = vram.alloc<float>(rows * hidden);
+                    }
+                }
+                if (allow_offload) {
+                    auto* blob = vram.alloc<std::uint32_t>(3 * max_expert_words);
+                    for (std::size_t j = 0; j < 3; ++j) staging[i][j] = blob + j * max_expert_words;
+                }
+            }
+        }
+    }
+    ~Lane() { copy.wait(); compute.wait(); }
+
+    sycl::queue compute, copy;
+    Arena vram, pinned;
+    xmx::Dot dot;
+    xmx::IntegerScratch integer, down_integer, hc_mid_int;
+    std::int8_t* prefill_q_values{};
+    float* prefill_q_scales{};
+    static constexpr std::size_t wave_cap = 16;
+    static constexpr std::size_t prefill_wave_cap = 64;
+    static constexpr std::size_t route_slots = 32;
+    static constexpr std::size_t job_slots = 128;
+    DeviceRoute* route_maps{};
+    DeviceRoute* route_staging{};
+    std::array<sycl::event, route_slots> route_ready{};
+    std::size_t route_next{};
+    xmx::FusedSwigluJob *fused_jobs_dev{}, *fused_jobs_host{};
+    xmx::PreparedJob *down_jobs_dev{}, *down_jobs_host{};
+    std::array<sycl::event, job_slots> job_ready{};
+    std::size_t job_next{};
+    float* expert_partial_pool{};
+    std::uint16_t *scatter_dst_dev{}, *scatter_dst_host{};
+    std::size_t scatter_dst_stride{};
+    std::array<sycl::event, route_slots> combine_map_ready{};
+    std::size_t combine_map_next{};
+    std::array<RoutedTask, expert_count> route_groups{};
+    std::vector<std::uint32_t> active_experts;
+    std::vector<const RoutedTask*> route_ring;
+
+    float *streams{}, *hc_fp{}, *hc_mid{}, *hc_delta{}, *branch_scale{}, *hc_branch_partial{};
+    xmx::Activation *hc_bf{}, *hc_mid_bf{};
+    float *x{}, *fp_norm{}, *branch_out{};
+    xmx::Activation* norm{};
+    float *qkv{}, *z{}, *a{}, *b{}, *k_qsa{}, *v_qsa{}, *idx_qk{}, *att_out{};
+    xmx::Activation* att_bf{};
+    float *block_scores{}, *qsa_split_out{}, *qsa_split_ms{};
+    std::uint32_t *selected_blocks{}, *argmax_ids{}, *argmax_host{}, *token_ids_dev{}, *token_ids_host{};
+    QsaTopkScratch qsa_topk_scratch{};
+    GdnChunkScratch gdn_wy_scratch{};
+    float *ple_host{}, *ple_in{}, *ple_key_out{}, *ple_val_out{};
+    xmx::Activation* ple_in_bf{};
+    float *logits{}, *expert_out{}, *shared_gate{};
+    Selection *selection{}, *host_pick{};
+    std::array<ExpertScratch, wave_cap + 1> scratch{};
+    std::array<xmx::Activation*, wave_cap> expert_in{};
+    std::array<float*, wave_cap> expert_partial{};
+    std::array<std::array<void*, 3>, wave_cap> staging{};
+};
+
+const float* fp(const Layer& l, Ref t) { return static_cast<const float*>(l.fixed.at(t)); }
+Projection proj(Ref t, const void* data) {
+    return {static_cast<xmx::Bits>(t->bits), static_cast<const std::uint32_t*>(data)};
+}
+Expert make_expert(const Refs& refs, const std::array<void*, 3>& ptr) {
+    return {proj(refs[0], ptr[0]), proj(refs[1], ptr[1]), proj(refs[2], ptr[2])};
+}
+
+std::vector<std::pair<std::size_t, std::size_t>> compute_layer_ranges(
+    const std::vector<sycl::device>& devices, const std::vector<std::size_t>& explicit_counts,
+    const std::vector<std::size_t>& budgets) {
+    std::vector<std::pair<std::size_t, std::size_t>> ranges;
+    if (!explicit_counts.empty()) {
+        if (explicit_counts.size() != devices.size()) {
+            throw std::invalid_argument("--layers-per-gpu count must match GPU count");
+        }
+        std::size_t start = 0;
+        for (const auto c : explicit_counts) {
+            if (!c || c > layers - start) throw std::invalid_argument("invalid --layers-per-gpu split");
+            ranges.emplace_back(start, start + c);
+            start += c;
+        }
+        if (start != layers) throw std::invalid_argument("--layers-per-gpu must sum to 40");
+        return ranges;
+    }
+    double total_vram = 0.0;
+    for (auto b : budgets) total_vram += static_cast<double>(b);
+    std::size_t assigned = 0;
+    for (std::size_t d = 0; d < devices.size(); ++d) {
+        const std::size_t remain_gpus = devices.size() - d - 1;
+        std::size_t count = (d + 1 == devices.size())
+            ? (layers - assigned)
+            : std::max<std::size_t>(1, static_cast<std::size_t>(
+                  std::llround(static_cast<double>(layers) * static_cast<double>(budgets[d]) / total_vram)));
+        if (count > layers - assigned - remain_gpus) count = layers - assigned - remain_gpus;
+        ranges.emplace_back(assigned, assigned + count);
+        assigned += count;
+    }
+    return ranges;
+}
+} // namespace
+
+struct Engine::Impl {
+    Impl(const std::filesystem::path& root, std::vector<sycl::device> devices, const Settings& s)
+        : pack(root), settings(s) {
+        if (devices.empty() || devices.size() > layers || !s.context || s.context > context_limit ||
+            !s.prefill_batch || s.prefill_batch > max_prefill_batch || !s.sequences || s.sequences > max_sequences) {
+            throw std::invalid_argument("invalid Qwen4 device, context or batch settings");
+        }
+        if (!s.vram_bytes.empty() && s.vram_bytes.size() != devices.size()) {
+            throw std::invalid_argument("--vram-mib count must match GPU count");
+        }
+
+        embed = need(pack, "emb", vocab, hidden, int8);
+        head = need(pack, "head", vocab, hidden, int8);
+        final_norm = optional_tensor(pack, "norm", 1, hidden, f32);
+        hc_final_norm = need(pack, "hc.final.norm", 1, hc_width, f32);
+        hc_final_down = need(pack, "hc.final.down", hc_lowrank, hc_width, int8);
+        hc_final_up = need(pack, "hc.final.up", hc_width, hc_lowrank, int8);
+
+        for (std::size_t l = 0; l < layers; ++l) {
+            meta[l] = describe(pack, l, s.mixed_projections);
+        }
+
+        const auto ple_dir = s.ple_path.empty() ? root : s.ple_path;
+        if (ple_reader.open_dir(ple_dir)) {
+            std::cerr << "Qwen4 PLE SSD streaming enabled from " << ple_dir << '\n';
+        } else {
+            std::cerr << "Qwen4 ple_ngram.json not found in " << ple_dir << "; skipping PLE N-gram SSD lookup\n";
+        }
+
+        std::vector<std::size_t> budgets;
+        for (std::size_t d = 0; d < devices.size(); ++d) {
+            const auto global = devices[d].get_info<sycl::info::device::global_mem_size>();
+            const auto budget = s.vram_bytes.empty()
+                ? global - std::min<std::size_t>(global, 512 * mib)
+                : s.vram_bytes[d];
+            if (budget > global) throw std::invalid_argument("VRAM budget exceeds device capacity");
+            budgets.push_back(budget);
+        }
+        ranges = compute_layer_ranges(devices, s.layers_per_gpu, budgets);
+
+        std::optional<sycl::context> shared_ctx;
+        bool use_peer = s.peer_access && devices.size() > 1;
+        for (std::size_t d = 0; use_peer && d + 1 < devices.size(); ++d) {
+            try {
+                use_peer = devices[d + 1].ext_oneapi_can_access_peer(devices[d]);
+            } catch (const sycl::exception&) {
+                use_peer = false;
+            }
+        }
+        if (use_peer) {
+            try {
+                shared_ctx.emplace(devices);
+                for (std::size_t d = 0; d + 1 < devices.size(); ++d) {
+                    devices[d + 1].ext_oneapi_enable_peer_access(devices[d]);
+                }
+            } catch (const sycl::exception&) {
+                shared_ctx.reset();
+                use_peer = false;
+            }
+        }
+
+        struct GpuLedger {
+            std::string name;
+            std::size_t begin = 0, end = 0, qsa_layers = 0;
+            std::size_t dev_total = 0, budget = 0;
+            std::size_t target_weights = 0, target_kv = 0, target_gdn = 0, target_scratch = 0;
+            std::size_t vision_weights = 0, mtp_weights = 0, mtp_kv = 0, mtp_scratch = 0;
+        };
+        std::vector<GpuLedger> ledger(devices.size());
+
+        for (std::size_t d = 0; d < devices.size(); ++d) {
+            const auto [begin, end] = ranges[d];
+            ledger[d].name = devices[d].get_info<sycl::info::device::name>();
+            ledger[d].begin = begin;
+            ledger[d].end = end;
+            ledger[d].dev_total = devices[d].get_info<sycl::info::device::global_mem_size>();
+            ledger[d].budget = budgets[d];
+            bool has_qsa = false, has_ple = false;
+            for (std::size_t l = begin; l < end; ++l) {
+                if (qsa_layer(l)) ++ledger[d].qsa_layers;
+            }
+            for (std::size_t l = begin; l < end; ++l) {
+                has_qsa = has_qsa || qsa_layer(l);
+                has_ple = has_ple || (l == ple_layer);
+            }
+            auto ctx = shared_ctx ? *shared_ctx : sycl::context(devices[d]);
+            lanes.push_back(std::make_unique<Lane>(ctx, devices[d], s.context, has_qsa, has_ple,
+                                                   s.allow_ram_offload, budgets[d], s.host_bytes,
+                                                   s.prefill_batch, s.dot, s.profile));
+            auto& lane = *lanes.back();
+            ledger[d].target_scratch += lane.vram.allocated();
+            for (std::size_t l = begin; l < end; ++l) {
+                const auto w0 = lane.vram.allocated();
+                for (const auto t : meta[l].fixed) {
+                    layer[l].fixed.emplace(t, lane.vram.weight(pack, t));
+                }
+                ledger[d].target_weights += lane.vram.allocated() - w0;
+                for (std::size_t i = 0; i < s.sequences; ++i) {
+                    auto& seq = layer[l].sequence[i];
+                    if (qsa_layer(l)) {
+                        const auto k0 = lane.vram.allocated();
+                        const std::size_t blocks = s.context / qsa_block_tokens + 1;
+                        seq.qsa.k_i8 = lane.vram.alloc<std::int8_t>(s.context * qsa_kv_width);
+                        seq.qsa.k_scale = lane.vram.alloc<float>(s.context * qsa_kv_heads);
+                        seq.qsa.v_i8 = lane.vram.alloc<std::int8_t>(s.context * qsa_kv_width);
+                        seq.qsa.v_scale = lane.vram.alloc<float>(s.context * qsa_kv_heads);
+                        seq.qsa.idx_k_i8 = lane.vram.alloc<std::int8_t>(blocks * qsa_idx_dim);
+                        seq.qsa.idx_k_scale = lane.vram.alloc<float>(blocks);
+                        seq.qsa.idx_k_accum = lane.vram.alloc<float>(qsa_block_tokens * qsa_idx_dim);
+                        ledger[d].target_kv += lane.vram.allocated() - k0;
+                    } else {
+                        const auto g0 = lane.vram.allocated();
+                        const std::size_t h_sz = gdn_qkv_width * (gdn_conv_taps - 1);
+                        const std::size_t s_sz = gdn_v_heads * gdn_head_dim * gdn_head_dim;
+                        seq.history = lane.vram.alloc<float>(h_sz);
+                        seq.state = lane.vram.alloc<float>(s_sz);
+                        lane.compute.fill(seq.history, 0.0f, h_sz);
+                        lane.compute.fill(seq.state, 0.0f, s_sz);
+                        ledger[d].target_gdn += lane.vram.allocated() - g0;
+                    }
+                    if (l == ple_layer) {
+                        const auto g0 = lane.vram.allocated();
+                        const std::size_t ph = ple_width * ple_conv_state_len;
+                        seq.ple_history = lane.vram.alloc<float>(ph);
+                        lane.compute.fill(seq.ple_history, 0.0f, ph);
+                        ledger[d].target_gdn += lane.vram.allocated() - g0;
+                    }
+                }
+                const std::size_t mtp_ckpt_slots = std::clamp<std::size_t>(s.mtp_steps, 1, 3);
+                if (s.enable_mtp && !qsa_layer(l)) {
+                    const auto g0 = lane.vram.allocated();
+                    layer[l].ckpt_history = lane.vram.alloc<float>(mtp_ckpt_slots * gdn_qkv_width * (gdn_conv_taps - 1));
+                    layer[l].ckpt_state = lane.vram.alloc<float>(mtp_ckpt_slots * gdn_v_heads * gdn_head_dim * gdn_head_dim);
+                    ledger[d].target_gdn += lane.vram.allocated() - g0;
+                }
+                if (s.enable_mtp && l == ple_layer) {
+                    const auto g0 = lane.vram.allocated();
+                    layer[l].ckpt_ple_history = lane.vram.alloc<float>(mtp_ckpt_slots * ple_width * ple_conv_state_len);
+                    ledger[d].target_gdn += lane.vram.allocated() - g0;
+                }
+                layer[l].hot.resize(expert_count, !s.allow_ram_offload);
+            }
+            if (s.allow_ram_offload) {
+                const auto heat = load_hot_profile(s.hot_profile);
+                // Reserve space for embedding/head/sidecar headroom before admitting hot experts.
+                const std::size_t reserve = (d == 0 ? embed->bytes : 0) +
+                    (d + 1 == devices.size() ? head->bytes + 128 * mib : 0) + 128 * mib;
+                std::size_t left = budgets[d] > lane.vram.allocated() + reserve
+                    ? budgets[d] - lane.vram.allocated() - reserve : 0;
+                std::vector<std::tuple<std::uint64_t, std::size_t, std::size_t>> ranked;
+                for (std::size_t l = begin; l < end; ++l) {
+                    for (std::size_t e = 0; e < expert_count; ++e) {
+                        ranked.emplace_back(heat[l][e], l, e);
+                    }
+                }
+                std::stable_sort(ranked.begin(), ranked.end(),
+                    [](const auto& a, const auto& b) { return std::get<0>(a) > std::get<0>(b); });
+                std::array<std::size_t, layers> admitted{};
+                for (const auto& [hits, l, e] : ranked) {
+                    const auto cost = total_bytes(meta[l].experts[e]);
+                    if (admitted[l] < s.hot_per_layer && cost <= left) {
+                        layer[l].hot[e] = true;
+                        left -= cost;
+                        ++admitted[l];
+                    }
+                }
+            }
+            const auto exp_w0 = lane.vram.allocated();
+            for (std::size_t l = begin; l < end; ++l) {
+                layer[l].experts.reserve(expert_count);
+                bool all_hot = true;
+                bool uniform_per_expert = true;
+                std::uint8_t bits_mask = 0;
+                for (std::size_t e = 0; e < expert_count; ++e) {
+                    if (!layer[l].hot[e]) all_hot = false;
+                    if (!layer[l].hot[e] && s.coalesce_cold_dma) {
+                        layer[l].experts.push_back(lane.pinned.cold_expert(pack, meta[l].experts[e]));
+                        continue;
+                    }
+                    auto& store = layer[l].hot[e] ? lane.vram : lane.pinned;
+                    std::array<void*, 3> res{};
+                    for (std::size_t j = 0; j < 3; ++j) {
+                        res[j] = store.weight(pack, meta[l].experts[e][j]);
+                    }
+                    layer[l].experts.push_back(res);
+                    const auto b0 = meta[l].experts[e][0]->bits;
+                    if (meta[l].experts[e][1]->bits != b0 || meta[l].experts[e][2]->bits != b0 ||
+                        (b0 != 2 && b0 != 4 && b0 != 8)) {
+                        uniform_per_expert = false;
+                    } else {
+                        bits_mask |= static_cast<std::uint8_t>(b0 == 2 ? 1 : (b0 == 4 ? 2 : 4));
+                    }
+                }
+                layer[l].all_hot = all_hot;
+                if (all_hot && uniform_per_expert && bits_mask) {
+                    layer[l].expert_bits_mask = bits_mask;
+                    layer[l].gpu_experts_dev = lane.vram.alloc<GpuExpertEntry>(expert_count);
+                    std::array<GpuExpertEntry, expert_count> host_tbl{};
+                    for (std::size_t e = 0; e < expert_count; ++e) {
+                        host_tbl[e] = {
+                            static_cast<const std::uint32_t*>(layer[l].experts[e][0]),
+                            static_cast<const std::uint32_t*>(layer[l].experts[e][1]),
+                            static_cast<const std::uint32_t*>(layer[l].experts[e][2]),
+                            static_cast<std::uint8_t>(meta[l].experts[e][0]->bits),
+                        };
+                    }
+                    lane.copy.memcpy(layer[l].gpu_experts_dev, host_tbl.data(),
+                                     host_tbl.size() * sizeof(GpuExpertEntry)).wait_and_throw();
+                }
+            }
+            ledger[d].target_weights += lane.vram.allocated() - exp_w0;
+            lane.compute.wait_and_throw();
+        }
+
+        {
+            const auto e0 = lanes.front()->vram.allocated();
+            embedding = proj(embed, lanes.front()->vram.weight(pack, embed));
+            ledger.front().target_weights += lanes.front()->vram.allocated() - e0;
+        }
+        {
+            const auto h0 = lanes.back()->vram.allocated();
+            lm_head = proj(head, lanes.back()->vram.weight(pack, head));
+            rms = final_norm ? static_cast<const float*>(lanes.back()->vram.weight(pack, final_norm)) : nullptr;
+            hc_final_norm_w = static_cast<const float*>(lanes.back()->vram.weight(pack, hc_final_norm));
+            hc_final_down_p = proj(hc_final_down, lanes.back()->vram.weight(pack, hc_final_down));
+            hc_final_up_p = proj(hc_final_up, lanes.back()->vram.weight(pack, hc_final_up));
+            ledger.back().target_weights += lanes.back()->vram.allocated() - h0;
+        }
+        pack.release_payload();
+
+        for (std::size_t i = 0; i + 1 < lanes.size(); ++i) {
+            if (use_peer) {
+                boundary.emplace_back(nullptr, nullptr);
+            } else {
+                boundary.emplace_back(lanes[i]->pinned.alloc<float>(s.prefill_batch * hc_width),
+                                      lanes[i + 1]->pinned.alloc<float>(s.prefill_batch * hc_width));
+            }
+        }
+
+        // Load optional BF16 sidecars: Vision Encoder on GPU 0 (B70), MTP on final GPU (with lm_head)
+        if (s.enable_vision) {
+            vision = std::make_unique<VisionEncoder>(lanes.front()->compute, lanes.front()->copy, root);
+            if (vision->active()) ledger.front().vision_weights = vision->vram_bytes();
+        }
+        if (s.enable_mtp) {
+            auto& last = *lanes.back();
+            mtp = std::make_unique<MtpModule>(last.compute, last.copy, root, s.context, s.sequences, s.prefill_batch);
+            if (mtp->active()) {
+                const auto ms0 = last.vram.allocated();
+                mtp_emb_dev = last.vram.alloc<float>(s.prefill_batch * hidden);
+                mtp_emb_host = lanes.front()->pinned.alloc<float>(s.prefill_batch * hidden);
+                mtp_prefill_streams = last.vram.alloc<float>(s.prefill_batch * hc_width);
+                mtp_prime_streams = last.vram.alloc<float>(s.prefill_batch * hc_width);
+                mtp_last_streams = last.vram.alloc<float>(hc_width);
+                mtp_out_hidden = last.vram.alloc<float>(hidden);
+                const auto ms = mtp->memory_stats();
+                ledger.back().mtp_weights = ms.weights;
+                ledger.back().mtp_kv = ms.kv;
+                ledger.back().mtp_scratch = ms.scratch + (last.vram.allocated() - ms0);
+            }
+        }
+        for (std::size_t d = 0; d < ledger.size(); ++d) {
+            const auto& g = ledger[d];
+            const std::size_t accounted = g.target_weights + g.target_kv + g.target_gdn + g.target_scratch +
+                                          g.vision_weights + g.mtp_weights + g.mtp_kv + g.mtp_scratch;
+            const double to_mib = 1.0 / static_cast<double>(mib);
+            std::cerr << std::fixed << std::setprecision(1)
+                      << "[vram gpu" << d << "] " << g.name
+                      << " layers=[" << g.begin << "," << g.end << ") qsa=" << g.qsa_layers
+                      << " ctx=" << s.context
+                      << " | target_w=" << g.target_weights * to_mib
+                      << " target_kv=" << g.target_kv * to_mib
+                      << " gdn_ple=" << g.target_gdn * to_mib
+                      << " scratch=" << g.target_scratch * to_mib
+                      << " vision=" << g.vision_weights * to_mib
+                      << " mtp_w=" << g.mtp_weights * to_mib
+                      << " mtp_kv=" << g.mtp_kv * to_mib
+                      << " mtp_scr=" << g.mtp_scratch * to_mib
+                      << " | accounted=" << accounted * to_mib << " MiB / device="
+                      << g.dev_total * to_mib << " MiB (remaining_incl_runtime="
+                      << (g.dev_total > accounted ? (g.dev_total - accounted) * to_mib : 0.0) << " MiB)\n";
+        }
+    }
+
+    ~Impl() {
+        // Destroy sidecar modules before lanes so their SYCL queue references remain valid during teardown.
+        mtp.reset();
+        vision.reset();
+    }
+
+    sycl::event run_hc_lowrank(Lane& lane, std::size_t rows, const float* norm_w,
+                               Projection down_p, Projection up_p, const Events& deps,
+                               bool fuse_post = false) {
+        const bool use_quant = lane.dot != xmx::Dot::bf16;
+        auto n = rmsnorm_and_quantize(lane.compute, hc_width, lane.streams, norm_w,
+                                      lane.hc_fp, lane.hc_bf, use_quant ? &lane.integer : nullptr,
+                                      rows, deps, true, hidden,
+                                      fuse_post ? lane.streams : nullptr,
+                                      fuse_post ? lane.branch_out : nullptr,
+                                      fuse_post ? lane.branch_scale : nullptr);
+        auto down = use_quant
+            ? xmx::multiply_prepared(lane.compute, down_p.bits, 1, rows, hc_lowrank, hc_width,
+                                     down_p.packed, lane.hc_mid, rows * hc_lowrank, {n},
+                                     lane.dot, lane.integer)
+            : xmx::multiply(lane.compute, down_p.bits, rows, hc_lowrank, hc_width,
+                            lane.hc_bf, down_p.packed, lane.hc_mid, {n}, xmx::Dot::bf16, nullptr);
+        if (use_quant) lane.integer.busy = down;
+        auto act = hc_silu_div_bf16(lane.compute, lane.hc_mid, lane.hc_mid_bf, rows * hc_lowrank, {down});
+        return xmx::multiply(lane.compute, up_p.bits, rows, hc_width, hc_lowrank,
+                             lane.hc_mid_bf, up_p.packed, lane.hc_delta, {act},
+                             lane.dot, use_quant ? &lane.integer : nullptr);
+    }
+
+    // Fused HC path for quantized modes: 4 kernels instead of 6, zero hc_delta traffic,
+    // zero second read of hc_fp for branch_scale, and skip dead BF16/FP32 output writes.
+    sycl::event run_hc_fused(Lane& lane, std::size_t rows, const float* norm_w,
+                             Projection down_p, Projection up_p, const float* inject_w,
+                             const Events& deps, bool fuse_post = false,
+                             bool need_layer_in = true, bool need_bf_out = false,
+                             xmx::IntegerScratch* out_override = nullptr) {
+        auto n = rmsnorm_and_quantize(lane.compute, hc_width, lane.streams, norm_w,
+                                      lane.hc_fp, nullptr, &lane.integer,
+                                      rows, deps, true, hidden,
+                                      fuse_post ? lane.streams : nullptr,
+                                      fuse_post ? lane.branch_out : nullptr,
+                                      fuse_post ? lane.branch_scale : nullptr,
+                                      inject_w, lane.hc_branch_partial);
+        auto down = xmx::multiply_prepared(lane.compute, down_p.bits, 1, rows, hc_lowrank, hc_width,
+                                           down_p.packed, lane.hc_mid, rows * hc_lowrank, {n},
+                                           lane.dot, lane.integer);
+        lane.integer.busy = down;
+        auto act = hc_silu_div_quant(lane.compute, rows, lane.hc_mid, nullptr, lane.hc_mid_int,
+                                     {down}, lane.hc_branch_partial, lane.branch_scale);
+        auto& out_q = out_override ? *out_override : lane.integer;
+        auto mix = xmx::hc_up_pre_mix_quant(lane.compute, up_p.bits, rows, hidden, hc_streams, hc_lowrank,
+                                            up_p.packed, lane.hc_fp,
+                                            need_layer_in ? lane.x : nullptr,
+                                            need_bf_out ? lane.norm : nullptr,
+                                            lane.hc_mid_int, out_q, {act});
+        lane.hc_mid_int.busy = mix;
+        return mix;
+    }
+
+    struct MoeWaveCapture {
+        Events map;
+        Events gather;
+        MoeProfileEvents ffn;
+        Events scatter;
+        Events combine;
+        std::size_t waves = 0;
+        std::size_t buckets = 0;
+    };
+
+    sycl::event route_wave(std::span<const RoutedTask* const> wave, bool hot, std::size_t l, Lane& lane,
+                           std::size_t rows, const sycl::event& input_ready, const Events& reused,
+                           const Events& q_saved = {}, MoeWaveCapture* cap = nullptr,
+                           std::uint32_t* layer_pool_cursor = nullptr,
+                           std::uint16_t* route_to_pool_host = nullptr) {
+        if (cap) ++cap->waves;
+        const auto& schema = meta[l];
+        const auto& weights = layer[l];
+        const auto count = wave.size();
+        const bool use_quant = lane.dot != xmx::Dot::bf16;
+        constexpr std::size_t route_slots = Lane::route_slots;
+        std::size_t slot = 0;
+        DeviceRoute* maps = nullptr;
+        Events map_ready;
+        std::size_t max_wave_rows = 0;
+        const bool mtp_fast = (rows == 2);
+        bool has_live2 = false;
+        if (mtp_fast) {
+            for (std::size_t i = 0; i < count; ++i) {
+                if (wave[i]->count == 2) {
+                    has_live2 = true;
+                    break;
+                }
+            }
+        }
+        const bool usm_prefill = (rows > 2) && hot && (lane.dot == xmx::Dot::subbyte) &&
+            lane.prefill_q_values && lane.prefill_q_scales && !q_saved.empty() &&
+            lane.fused_jobs_dev && lane.expert_partial_pool;
+        const bool zero_scatter = usm_prefill && layer_pool_cursor && route_to_pool_host;
+        const std::size_t map_stride = (rows > 2 && lane.dot == xmx::Dot::subbyte) ? Lane::prefill_wave_cap : Lane::wave_cap;
+        const bool need_maps = (rows > 2) || (mtp_fast && has_live2);
+        std::array<std::uint32_t, Lane::prefill_wave_cap> pool_offsets{};
+        std::uint32_t total_pool_rows = 0;
+        std::uint16_t* flat_dst_dev = nullptr;
+        if (need_maps) {
+            slot = lane.route_next++ % route_slots;
+            maps = lane.route_maps + slot * map_stride;
+            if (lane.route_next > route_slots) lane.route_ready[slot].wait_and_throw();
+            std::uint16_t* flat_host = (usm_prefill && !zero_scatter && lane.scatter_dst_host)
+                ? (lane.scatter_dst_host + slot * lane.scatter_dst_stride) : nullptr;
+            if (flat_host) flat_dst_dev = lane.scatter_dst_dev + slot * lane.scatter_dst_stride;
+            std::uint32_t pool_cursor = zero_scatter ? *layer_pool_cursor : 0u;
+            for (std::size_t i = 0; i < count; ++i) {
+                auto& task = lane.route_staging[slot * map_stride + i];
+                if (mtp_fast && wave[i]->count != 2) {
+                    // live==1 experts write directly to routed; skip them in scatter.
+                    task.count = 0;
+                    task.pool_row_offset = 0;
+                    continue;
+                }
+                task.count = wave[i]->count;
+                task.pool_row_offset = pool_cursor;
+                pool_offsets[i] = pool_cursor;
+                max_wave_rows = std::max<std::size_t>(max_wave_rows, task.count);
+                wave[i]->visit(rows, [&](std::size_t at, std::size_t token, std::size_t route_slot) {
+                    const auto dst_entry = static_cast<std::uint16_t>(token * routes + route_slot);
+                    task.entries[at] = dst_entry;
+                    if (zero_scatter) {
+                        route_to_pool_host[dst_entry] = static_cast<std::uint16_t>(pool_cursor + at);
+                    } else if (flat_host) {
+                        flat_host[pool_cursor + at] = dst_entry;
+                    }
+                });
+                pool_cursor += task.count;
+            }
+            if (zero_scatter) *layer_pool_cursor = pool_cursor;
+            total_pool_rows = pool_cursor;
+            auto mev = lane.compute.memcpy(maps, lane.route_staging + slot * map_stride, count * sizeof(DeviceRoute));
+            map_ready.push_back(mev);
+            if (cap) cap->map.push_back(mev);
+            if (flat_dst_dev && total_pool_rows > 0) {
+                auto fev = lane.compute.memcpy(flat_dst_dev, flat_host, total_pool_rows * sizeof(std::uint16_t));
+                map_ready.push_back(fev);
+                if (cap) cap->map.push_back(fev);
+            }
+        }
+
+        const auto input = lane.norm;
+        const auto in_pack = lane.expert_in;
+        const auto temporary = lane.expert_partial;
+        const auto routed = lane.expert_out;
+        auto staged = lane.staging;
+        Events dma;
+        if (!hot) {
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto e = wave[i]->expert;
+                const auto& refs = schema.experts[e];
+                if (settings.coalesce_cold_dma) {
+                    staged[i] = expert_views(staged[i][0], refs);
+                    const auto sz = total_bytes(refs);
+                    dma.push_back(lane.copy.memcpy(staged[i][0], weights.experts[e][0], sz, reused));
+                    stats.cold_bytes += sz;
+                } else {
+                    for (std::size_t j = 0; j < 3; ++j) {
+                        dma.push_back(lane.copy.memcpy(staged[i][j], weights.experts[e][j], refs[j]->bytes, reused));
+                        stats.cold_bytes += refs[j]->bytes;
+                    }
+                }
+            }
+        }
+
+        // For prefill subbyte mode, gather pre-quantized int8+scale rows directly into lane.integer per bucket,
+        // eliminating BF16 gather + redundant prepare_integer_slots re-quantization across all MoE waves.
+        const bool fast_int8_gather = (rows > 2) && (lane.dot == xmx::Dot::subbyte) &&
+            lane.prefill_q_values && lane.prefill_q_scales && !q_saved.empty();
+
+        auto sources = reused;
+        sources.push_back(input_ready);
+        sources.insert(sources.end(), map_ready.begin(), map_ready.end());
+        if (fast_int8_gather) {
+            sources.insert(sources.end(), q_saved.begin(), q_saved.end());
+        } else if (rows > 2) {
+            constexpr std::size_t vec_h = 8; // 8 BF16 = 16 bytes
+            auto gathered = lane.compute.submit([&](sycl::handler& handler) {
+                handler.depends_on(sources);
+                handler.parallel_for(
+                    sycl::nd_range<3>({count, max_wave_rows, hidden / vec_h}, {1, 1, 64}),
+                    [=](sycl::nd_item<3> idx) {
+                        const auto j = idx.get_global_id(0);
+                        const auto i = idx.get_global_id(1);
+                        const auto vec = idx.get_global_id(2);
+                        const auto& task = maps[j];
+                        if (i >= task.count) return;
+                        const auto ch = vec * vec_h;
+                        const auto tok = task.entries[i] / routes;
+                        *reinterpret_cast<sycl::vec<std::uint32_t, 4>*>(in_pack[j] + i * hidden + ch) =
+                            *reinterpret_cast<const sycl::vec<std::uint32_t, 4>*>(input + tok * hidden + ch);
+                    });
+            });
+            if (cap) cap->gather.push_back(gathered);
+            sources = {gathered};
+        }
+        sources.insert(sources.end(), dma.begin(), dma.end());
+
+        struct Bucket {
+            std::size_t key{}, rows{};
+            std::vector<ExpertJob> jobs;
+            std::array<std::uint8_t, Lane::prefill_wave_cap> wave_slots{};
+        };
+        std::array<Bucket, Lane::prefill_wave_cap> batches;
+        std::size_t num_batches = 0;
+        const bool ragged = settings.ragged_experts && rows > 1;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& t = *wave[i];
+            auto ex = make_expert(schema.experts[t.expert], hot ? weights.experts[t.expert] : staged[i]);
+            const std::size_t live = t.count;
+            const auto group = ragged ? expert_row_tile(live) : live - 1;
+            const auto end = batches.begin() + num_batches;
+            auto bucket = std::find_if(batches.begin(), end, [&](const Bucket& b) { return b.key == group; });
+            if (bucket == end) {
+                bucket->key = group;
+                ++num_batches;
+            }
+            bucket->rows = std::max(bucket->rows, live);
+            bucket->wave_slots[bucket->jobs.size()] = static_cast<std::uint8_t>(i);
+            if (rows == 1) {
+                bucket->jobs.push_back({ex, input, lane.scratch[i], routed + t.slot_at(0) * hidden, live});
+            } else if (mtp_fast) {
+                if (live == 2) {
+                    bucket->jobs.push_back({ex, input, lane.scratch[i], temporary[i], 2});
+                } else {
+                    const std::size_t tok = (t.present[0] & 1u) ? 0 : 1;
+                    const std::size_t rslot = t.slot_at(tok);
+                    bucket->jobs.push_back({ex, input + tok * hidden, lane.scratch[i],
+                                            routed + (tok * routes + rslot) * hidden, 1});
+                }
+            } else if (usm_prefill) {
+                bucket->jobs.push_back({ex, nullptr, {}, lane.expert_partial_pool + static_cast<std::size_t>(pool_offsets[i]) * hidden, live});
+            } else {
+                bucket->jobs.push_back({ex, in_pack[i], lane.scratch[i], temporary[i], live});
+            }
+        }
+        Events done;
+        auto submitted = std::span(batches).first(num_batches);
+        // For rows==2 (MTP), run live==2 first so it reuses lane.integer slot 0 (already quantized by hc_pre_mix)
+        // before live==1 overwrites lane.integer with at most 2 deduplicated single-row slots.
+        if (mtp_fast) {
+            std::sort(submitted.begin(), submitted.end(), [](const Bucket& a, const Bucket& b) { return a.rows > b.rows; });
+        } else {
+            std::sort(submitted.begin(), submitted.end(), [](const Bucket& a, const Bucket& b) { return a.key < b.key; });
+        }
+        auto xmx_row_pad = [](std::size_t r) -> std::size_t {
+            return r == 1 ? 1 : r <= 4 ? 4 : ((r + 7) / 8) * 8;
+        };
+        for (const auto& bucket : submitted) {
+            if (fast_int8_gather) {
+                const std::size_t b_count = bucket.jobs.size();
+                const std::size_t b_padded = xmx_row_pad(bucket.rows);
+                constexpr std::size_t q_groups = hidden / xmx::group_k; // 16
+                constexpr std::size_t vec_q = 16;                       // 16 int8 = 16 bytes
+                Events g_deps = sources;
+                if (lane.integer.busy) g_deps.push_back(*lane.integer.busy);
+                const auto* src_q = lane.prefill_q_values;
+                const auto* src_s = lane.prefill_q_scales;
+                auto* dst_q = lane.integer.values;
+                auto* dst_s = lane.integer.scales;
+                const auto wslots = bucket.wave_slots;
+                auto gather_q = lane.compute.submit([&](sycl::handler& handler) {
+                    handler.depends_on(g_deps);
+                    handler.parallel_for(
+                        sycl::nd_range<3>({b_count, b_padded, hidden / vec_q}, {1, 1, 64}),
+                        [=](sycl::nd_item<3> idx) {
+                            const auto j = idx.get_global_id(0);
+                            const auto r = idx.get_global_id(1);
+                            const auto vec = idx.get_global_id(2);
+                            const auto& task = maps[wslots[j]];
+                            const auto dst_row = j * b_padded + r;
+                            auto* dq = reinterpret_cast<sycl::vec<std::uint32_t, 4>*>(dst_q + dst_row * hidden + vec * vec_q);
+                            if (r < task.count) {
+                                const auto tok = task.entries[r] / routes;
+                                *dq = *reinterpret_cast<const sycl::vec<std::uint32_t, 4>*>(
+                                    src_q + tok * hidden + vec * vec_q);
+                                if ((vec & 7u) == 0) {
+                                    const auto g = vec >> 3;
+                                    dst_s[dst_row * q_groups + g] = src_s[tok * q_groups + g];
+                                }
+                            } else if (r < ((task.count + 15u) & ~15u)) {
+                                *dq = sycl::vec<std::uint32_t, 4>(0u);
+                                if ((vec & 7u) == 0) {
+                                    dst_s[dst_row * q_groups + (vec >> 3)] = 0.0f;
+                                }
+                            }
+                        });
+                });
+                lane.integer.prepared = gather_q;
+                lane.integer.busy = gather_q;
+                if (cap) {
+                    ++cap->buckets;
+                    cap->gather.push_back(gather_q);
+                }
+                if (usm_prefill) {
+                    const std::size_t jslot = lane.job_next++ % Lane::job_slots;
+                    if (lane.job_next > Lane::job_slots) lane.job_ready[jslot].wait_and_throw();
+                    const MoeUsmJobs uj{
+                        lane.fused_jobs_dev + jslot * Lane::prefill_wave_cap,
+                        lane.fused_jobs_host + jslot * Lane::prefill_wave_cap,
+                        lane.down_jobs_dev + jslot * Lane::prefill_wave_cap,
+                        lane.down_jobs_host + jslot * Lane::prefill_wave_cap,
+                        Lane::prefill_wave_cap,
+                    };
+                    auto ffn_ev = expert_ffn_batch(lane.compute, bucket.jobs, bucket.rows, hidden, expert_intermediate,
+                        {gather_q}, lane.dot, &lane.integer, &stats.routed_ffn_kernels,
+                        &lane.down_integer, false, true, cap ? &cap->ffn : nullptr, &uj);
+                    lane.job_ready[jslot] = ffn_ev;
+                    done.push_back(ffn_ev);
+                } else {
+                    done.push_back(expert_ffn_batch(lane.compute, bucket.jobs, bucket.rows, hidden, expert_intermediate,
+                        {gather_q}, lane.dot, &lane.integer, &stats.routed_ffn_kernels,
+                        &lane.down_integer, false, true, cap ? &cap->ffn : nullptr));
+                }
+            } else {
+                if (cap) ++cap->buckets;
+                const bool fast_prepare = use_quant && ((rows == 1) || (mtp_fast && bucket.rows == 2 && reused.empty()));
+                done.push_back(expert_ffn_batch(lane.compute, bucket.jobs, bucket.rows, hidden, expert_intermediate,
+                    sources, lane.dot, use_quant ? &lane.integer : nullptr, &stats.routed_ffn_kernels,
+                    use_quant ? &lane.down_integer : nullptr, fast_prepare, false, cap ? &cap->ffn : nullptr));
+            }
+        }
+        if (rows == 1) return done.front();
+        if (mtp_fast && !has_live2) {
+            return done.size() == 1 ? done.front() : lane.compute.ext_oneapi_submit_barrier(done);
+        }
+        if (zero_scatter) {
+            auto fin = done.size() == 1 ? done.front() : lane.compute.ext_oneapi_submit_barrier(done);
+            lane.route_ready[slot] = fin;
+            return fin;
+        }
+        constexpr std::size_t vec_f = 4; // 4 fp32 = 16 bytes
+        sycl::event scattered;
+        if (usm_prefill && flat_dst_dev && total_pool_rows > 0) {
+            const float* pool_ptr = lane.expert_partial_pool;
+            Events s_deps = done;
+            s_deps.insert(s_deps.end(), map_ready.begin(), map_ready.end());
+            scattered = lane.compute.submit([&](sycl::handler& handler) {
+                handler.depends_on(s_deps);
+                handler.parallel_for(
+                    sycl::nd_range<2>({total_pool_rows, hidden / vec_f}, {1, 64}),
+                    [=](sycl::nd_item<2> idx) {
+                        const auto r = idx.get_global_id(0);
+                        const auto ch = idx.get_global_id(1) * vec_f;
+                        const auto dst_entry = flat_dst_dev[r];
+                        *reinterpret_cast<sycl::float4*>(routed + static_cast<std::size_t>(dst_entry) * hidden + ch) =
+                            *reinterpret_cast<const sycl::float4*>(pool_ptr + r * hidden + ch);
+                    });
+            });
+        } else {
+            scattered = lane.compute.submit([&](sycl::handler& handler) {
+                handler.depends_on(done);
+                handler.parallel_for(
+                    sycl::nd_range<3>({count, max_wave_rows, hidden / vec_f}, {1, 1, 64}),
+                    [=](sycl::nd_item<3> idx) {
+                        const auto j = idx.get_global_id(0);
+                        const auto i = idx.get_global_id(1);
+                        const auto vec = idx.get_global_id(2);
+                        const auto& task = maps[j];
+                        if (i >= task.count) return;
+                        const auto ch = vec * vec_f;
+                        *reinterpret_cast<sycl::float4*>(routed + task.entries[i] * hidden + ch) =
+                            *reinterpret_cast<const sycl::float4*>(temporary[j] + i * hidden + ch);
+                    });
+            });
+        }
+        if (cap) cap->scatter.push_back(scattered);
+        lane.route_ready[slot] = scattered;
+        return scattered;
+    }
+
+    void restore_gdn_checkpoint(std::size_t sequence, std::size_t slot) {
+        // Restore GDN history/state and Layer-1 PLE conv history to snapshot `slot` (0..k_steps-1).
+        constexpr std::size_t h_stride = gdn_qkv_width * (gdn_conv_taps - 1);
+        constexpr std::size_t s_stride = gdn_v_heads * gdn_head_dim * gdn_head_dim;
+        constexpr std::size_t p_stride = ple_width * ple_conv_state_len;
+        Events copies;
+        for (std::size_t d = 0; d < lanes.size(); ++d) {
+            const auto [begin, end] = ranges[d];
+            for (std::size_t l = begin; l < end; ++l) {
+                auto& seq = layer[l].sequence[sequence];
+                if (!qsa_layer(l) && layer[l].ckpt_history && layer[l].ckpt_state) {
+                    copies.push_back(lanes[d]->copy.memcpy(seq.history,
+                                                           layer[l].ckpt_history + slot * h_stride,
+                                                           h_stride * sizeof(float)));
+                    copies.push_back(lanes[d]->copy.memcpy(seq.state,
+                                                           layer[l].ckpt_state + slot * s_stride,
+                                                           s_stride * sizeof(float)));
+                }
+                if (l == ple_layer && layer[l].ckpt_ple_history && seq.ple_history) {
+                    copies.push_back(lanes[d]->copy.memcpy(seq.ple_history,
+                                                           layer[l].ckpt_ple_history + slot * p_stride,
+                                                           p_stride * sizeof(float)));
+                }
+            }
+        }
+        ple_prev_tokens[sequence] = ckpt_ple_prev_tokens[slot];
+        sycl::event::wait_and_throw(copies);
+    }
+
+    struct MoeBreakdown {
+        double cpu_route_ms = 0, cpu_submit_ms = 0;
+        double gpu_map_ms = 0, gpu_gather_ms = 0, gpu_prep_ms = 0;
+        double gpu_swiglu_ms = 0, gpu_down_ms = 0, gpu_scatter_ms = 0, gpu_combine_ms = 0;
+        double gpu_span_ms = 0;
+        std::size_t waves = 0, buckets = 0, swiglu_k = 0, down_k = 0;
+    };
+
+    struct PhaseBuckets {
+        std::size_t calls = 0, tokens = 0;
+        double embed_ms = 0, ple_ms = 0, hc_attn_ms = 0, att_proj_ms = 0, gdn_ms = 0, qsa_ms = 0;
+        double o_proj_ms = 0, hc_mlp_ms = 0, router_ms = 0, moe_ms = 0, boundary_ms = 0, lm_head_ms = 0;
+        double mtp_prime_ms = 0, mtp_draft_ms = 0;
+        double qsa_score_ms = 0, qsa_topk_ms = 0, qsa_attn_ms = 0;
+        double gdn_conv_ms = 0, gdn_prep_ms = 0, gdn_wy_prep_ms = 0, gdn_rec_ms = 0, gdn_norm_ms = 0;
+        MoeBreakdown moe{};
+    };
+
+    using Clock = std::chrono::steady_clock;
+    double elapsed_ms(Clock::time_point t0) const {
+        return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    }
+
+    std::vector<float> forward_impl(std::size_t sequence, std::span<const std::uint32_t> tokens,
+                                    std::span<const float> vision_embeds, std::size_t logits_rows,
+                                    bool save_gdn_after_row0 = false,
+                                    std::vector<std::uint32_t>* out_argmax = nullptr) {
+        const auto rows = tokens.size();
+        if (sequence >= settings.sequences || !rows || rows > settings.prefill_batch ||
+            positions[sequence] + rows > settings.context || logits_rows > rows) {
+            throw std::invalid_argument("invalid Qwen4 sequence, batch size, or context overflow");
+        }
+        const bool prof = settings.profile;
+        PhaseBuckets& pb = (rows > 4) ? prof_prefill : prof_decode;
+        if (prof) {
+            ++pb.calls;
+            pb.tokens += rows;
+        }
+        auto mark = [&](const Events& evs, double& dst, Clock::time_point& t0) {
+            if (!prof) return;
+            sycl::event::wait_and_throw(evs);
+            const auto now = Clock::now();
+            dst += std::chrono::duration<double, std::milli>(now - t0).count();
+            t0 = now;
+        };
+        auto t0 = prof ? Clock::now() : Clock::time_point{};
+        auto& first = *lanes.front();
+        Events deps;
+        std::size_t vis_cursor = 0;
+        bool has_text = false;
+        for (std::size_t i = 0; i < rows; ++i) {
+            if (tokens[i] == image_token_id && !vision_embeds.empty()) {
+                if ((vis_cursor + 1) * hidden > vision_embeds.size()) {
+                    throw std::invalid_argument("not enough vision embeddings for image_token_id slots");
+                }
+                first.token_ids_host[i] = 0xFFFFFFFFu;
+                deps.push_back(first.copy.memcpy(first.x + i * hidden,
+                                                 vision_embeds.data() + vis_cursor * hidden,
+                                                 hidden * sizeof(float)));
+                ++vis_cursor;
+            } else {
+                if (tokens[i] >= vocab) throw std::invalid_argument("invalid XMX embedding row");
+                first.token_ids_host[i] = tokens[i];
+                has_text = true;
+            }
+        }
+        if (has_text) {
+            if (rows == 1) {
+                deps.push_back(xmx::gather_int8(first.compute, vocab, hidden, tokens[0],
+                                                embedding.packed, first.x));
+            } else {
+                auto ids_up = first.copy.memcpy(first.token_ids_dev, first.token_ids_host,
+                                                rows * sizeof(std::uint32_t));
+                deps.push_back(xmx::gather_int8_batch(first.compute, vocab, hidden, rows,
+                                                      first.token_ids_dev, embedding.packed,
+                                                      first.x, {ids_up}));
+            }
+        }
+        // Broadcast token embeddings [rows, 2048] into 4 Hyper-Connection streams [rows, 8192]
+        deps = {first.compute.submit([&](sycl::handler& h) {
+            h.depends_on(deps);
+            const float* src = first.x;
+            float* dst = first.streams;
+            h.parallel_for(sycl::range<1>(rows * hc_width), [=](sycl::id<1> idx) {
+                const auto i = idx[0];
+                const auto row = i / hc_width;
+                const auto col = i % hidden;
+                dst[i] = src[row * hidden + col];
+            });
+        })};
+        mark(deps, pb.embed_ms, t0);
+
+        // Overlap PLE SSD reads with embedding + Layer 0 during prefill (rows >= 16).
+        std::future<std::pair<std::size_t, std::size_t>> ple_future;
+        if (ple_reader.active() && rows >= 16 && !save_gdn_after_row0) {
+            for (std::size_t d = 0; d < lanes.size(); ++d) {
+                if (ple_layer >= ranges[d].first && ple_layer < ranges[d].second) {
+                    auto* prev_ref = &ple_prev_tokens[sequence];
+                    float* host_dst = lanes[d]->ple_host;
+                    ple_future = std::async(std::launch::async, [this, tokens, prev_ref, host_dst]() {
+                        std::size_t reads = 0;
+                        std::size_t bytes = ple_reader.lookup_batch(tokens, *prev_ref, host_dst, reads);
+                        return std::make_pair(bytes, reads);
+                    });
+                    break;
+                }
+            }
+        }
+
+        for (std::size_t d = 0; d < lanes.size(); ++d) {
+            auto& lane = *lanes[d];
+            const auto [begin, end] = ranges[d];
+            bool pending_post = false;
+            for (std::size_t l = begin; l < end; ++l) {
+                const auto& m = meta[l];
+                auto& w = layer[l];
+
+                if (l == ple_layer && ple_reader.active()) {
+                    if (ple_future.valid()) {
+                        const auto [bytes, reads] = ple_future.get();
+                        stats.ple_bytes += bytes;
+                        stats.ple_reads += reads;
+                    } else if (save_gdn_after_row0 && rows >= 2 && rows <= 4) {
+                        for (std::size_t r = 0; r < rows; ++r) {
+                            stats.ple_bytes += ple_reader.lookup_batch(tokens.subspan(r, 1), ple_prev_tokens[sequence],
+                                                                       lane.ple_host + r * hidden, stats.ple_reads);
+                            if (r + 1 < rows) ckpt_ple_prev_tokens[r] = ple_prev_tokens[sequence];
+                        }
+                    } else {
+                        stats.ple_bytes += ple_reader.lookup_batch(tokens, ple_prev_tokens[sequence],
+                                                                   lane.ple_host, stats.ple_reads);
+                    }
+                    auto up = lane.copy.memcpy(lane.ple_in, lane.ple_host, rows * hidden * sizeof(float));
+                    auto bf = cast_fp32_to_bf16(lane.compute, lane.ple_in, lane.ple_in_bf, rows * hidden, {up});
+                    const auto pk = proj(m.ple_key, w.fixed.at(m.ple_key));
+                    const auto pv = proj(m.ple_value, w.fixed.at(m.ple_value));
+                    const bool use_quant = lane.dot != xmx::Dot::bf16;
+                    sycl::event kp, vp;
+                    if (use_quant) {
+                        auto pq = xmx::prepare_integer(lane.compute, rows, hidden, lane.ple_in_bf, lane.integer, {bf});
+                        kp = xmx::multiply_prepared(lane.compute, pk.bits, 1, rows, ple_width, hidden,
+                                                    pk.packed, lane.ple_key_out, rows * ple_width, {pq},
+                                                    lane.dot, lane.integer);
+                        vp = xmx::multiply_prepared(lane.compute, pv.bits, 1, rows, hidden, hidden,
+                                                    pv.packed, lane.ple_val_out, rows * hidden, {pq},
+                                                    lane.dot, lane.integer);
+                        lane.integer.busy = vp;
+                    } else {
+                        kp = xmx::multiply(lane.compute, pk.bits, rows, ple_width, hidden,
+                                           lane.ple_in_bf, pk.packed, lane.ple_key_out, {bf},
+                                           xmx::Dot::bf16, nullptr);
+                        vp = xmx::multiply(lane.compute, pv.bits, rows, hidden, hidden,
+                                           lane.ple_in_bf, pv.packed, lane.ple_val_out, {bf},
+                                           xmx::Dot::bf16, nullptr);
+                    }
+                    Events ple_deps = deps;
+                    ple_deps.push_back(kp);
+                    ple_deps.push_back(vp);
+                    if (save_gdn_after_row0 && rows >= 2 && rows <= 4 && w.ckpt_ple_history) {
+                        constexpr std::size_t p_stride = ple_width * ple_conv_state_len;
+                        Events cur_deps = ple_deps;
+                        for (std::size_t r = 0; r < rows; ++r) {
+                            auto pr = ple_fuse(lane.compute, 1, lane.streams + r * ple_width,
+                                               lane.ple_key_out + r * ple_width, lane.ple_val_out + r * hidden,
+                                               fp(w, m.ple_conv), fp(w, m.ple_norm_conv),
+                                               fp(w, m.ple_norm_key), fp(w, m.ple_norm_query),
+                                               w.sequence[sequence].ple_history, lane.hc_fp + r * ple_width, cur_deps);
+                            if (r + 1 < rows) {
+                                auto cp = lane.copy.memcpy(w.ckpt_ple_history + r * p_stride,
+                                                           w.sequence[sequence].ple_history,
+                                                           p_stride * sizeof(float), pr);
+                                cur_deps = {cp};
+                            } else {
+                                deps = {pr};
+                            }
+                        }
+                    } else {
+                        deps = {ple_fuse(lane.compute, rows, lane.streams, lane.ple_key_out, lane.ple_val_out,
+                                         fp(w, m.ple_conv), fp(w, m.ple_norm_conv),
+                                         fp(w, m.ple_norm_key), fp(w, m.ple_norm_query),
+                                         w.sequence[sequence].ple_history, lane.hc_fp, ple_deps)};
+                    }
+                    mark(deps, pb.ple_ms, t0);
+                }
+
+                const bool use_quant = lane.dot != xmx::Dot::bf16;
+                sycl::event prep_a;
+                if (use_quant && settings.fused_hc) {
+                    prep_a = run_hc_fused(lane, rows, fp(w, m.hc_attn.norm),
+                                          proj(m.hc_attn.down, w.fixed.at(m.hc_attn.down)),
+                                          proj(m.hc_attn.up, w.fixed.at(m.hc_attn.up)),
+                                          fp(w, m.hc_attn.inject), deps, pending_post,
+                                          /*need_layer_in=*/false, /*need_bf_out=*/false);
+                } else {
+                    auto hc_a_delta = run_hc_lowrank(lane, rows, fp(w, m.hc_attn.norm),
+                                                     proj(m.hc_attn.down, w.fixed.at(m.hc_attn.down)),
+                                                     proj(m.hc_attn.up, w.fixed.at(m.hc_attn.up)), deps, pending_post);
+                    prep_a = hc_pre_mix(lane.compute, rows, lane.hc_fp, lane.hc_delta,
+                                        fp(w, m.hc_attn.inject), lane.x, lane.branch_scale, {hc_a_delta},
+                                        lane.norm, use_quant ? &lane.integer : nullptr);
+                }
+                pending_post = false;
+                mark({prep_a}, pb.hc_attn_ms, t0);
+
+                auto proj_att = [&](Ref t, float* out, std::optional<sycl::event> extra_dep = std::nullopt) {
+                    const auto p = proj(t, w.fixed.at(t));
+                    Events pdeps{prep_a};
+                    if (extra_dep) pdeps.push_back(*extra_dep);
+                    if (use_quant) {
+                        return xmx::multiply_prepared(lane.compute, p.bits, 1, rows, t->outputs, t->inputs,
+                                                      p.packed, out, rows * t->outputs, pdeps, lane.dot, lane.integer);
+                    }
+                    return xmx::multiply(lane.compute, p.bits, rows, t->outputs, t->inputs,
+                                         lane.norm, p.packed, out, pdeps, xmx::Dot::bf16, nullptr);
+                };
+
+                Events att_done;
+                if (qsa_layer(l)) {
+                    auto qg = proj_att(m.q_gate, lane.qkv);
+                    auto k = proj_att(m.k, lane.k_qsa);
+                    auto v = proj_att(m.v, lane.v_qsa);
+                    auto idx = proj_att(m.idx_qk, lane.idx_qk);
+                    if (use_quant) lane.integer.busy = lane.compute.ext_oneapi_submit_barrier({qg, k, v, idx});
+                    mark({qg, k, v, idx}, pb.att_proj_ms, t0);
+                    auto& seq = w.sequence[sequence];
+                    auto app = qsa_append_q8(lane.compute, positions[sequence], rows,
+                                             lane.qkv, lane.k_qsa, lane.v_qsa, lane.idx_qk,
+                                             fp(w, m.q_norm), fp(w, m.k_norm),
+                                             fp(w, m.idx_q_norm), fp(w, m.idx_k_norm),
+                                             seq.qsa, {qg, k, v, idx});
+                    std::size_t sel_cnt = 0;
+                    QsaSelectProfile qprof;
+                    auto sel = qsa_select_blocks_q8(lane.compute, positions[sequence] + rows, rows,
+                                                    lane.idx_qk, seq.qsa, lane.block_scores,
+                                                    lane.selected_blocks, &sel_cnt, {app},
+                                                    lane.qsa_topk_scratch, prof ? &qprof : nullptr);
+                    const std::size_t sel_stride = (rows <= 4) ? qsa_max_blocks : 0;
+                    auto ctx = qsa_context_q8(lane.compute, positions[sequence] + rows, rows,
+                                              lane.qkv, seq.qsa, lane.selected_blocks, sel_cnt,
+                                              nullptr, lane.att_bf, {sel},
+                                              lane.qsa_split_out, lane.qsa_split_ms, settings.qsa_xmx_prefill,
+                                              sel_stride);
+                    att_done = {ctx};
+                    mark(att_done, pb.qsa_ms, t0);
+                    if (prof) {
+                        auto ev_ms = [](const Events& evs) -> double {
+                            double ms = 0.0;
+                            for (const auto& ev : evs) {
+                                const auto s = ev.get_profiling_info<sycl::info::event_profiling::command_start>();
+                                const auto e = ev.get_profiling_info<sycl::info::event_profiling::command_end>();
+                                if (e >= s) ms += static_cast<double>(e - s) * 1e-6;
+                            }
+                            return ms;
+                        };
+                        pb.qsa_score_ms += ev_ms(qprof.score);
+                        pb.qsa_topk_ms += ev_ms(qprof.topk);
+                        pb.qsa_attn_ms += ev_ms({ctx});
+                        t0 = Clock::now();
+                    }
+                } else {
+                    auto qkv = proj_att(m.qkv, lane.qkv);
+                    auto z = proj_att(m.z, lane.z);
+                    // Both GDN a and b (outputs=32, n_tiles=2 < 32) use lane.integer.split_k when rows <= 4;
+                    // serialize b after a in quantized modes to avoid concurrent writes to split_k scratch.
+                    auto a = proj_att(m.a, lane.a);
+                    auto b = proj_att(m.b, lane.b, (use_quant && rows < 64) ? std::optional<sycl::event>{a} : std::nullopt);
+                    if (use_quant) lane.integer.busy = lane.compute.ext_oneapi_submit_barrier({qkv, z, a, b});
+                    mark({qkv, z, a, b}, pb.att_proj_ms, t0);
+                    auto& seq = w.sequence[sequence];
+                    GdnProfile gprof;
+                    const bool collect_gdn = prof && (rows > 1);
+                    if (save_gdn_after_row0 && rows >= 2 && rows <= 4 && w.ckpt_history) {
+                        GdnArgs gargs{lane.qkv, lane.z, lane.a, lane.b,
+                                      fp(w, m.a_log), fp(w, m.dt_bias), fp(w, m.conv), fp(w, m.gdn_norm),
+                                      seq.history, seq.state, lane.att_out,
+                                      use_quant ? nullptr : lane.att_bf,
+                                      use_quant ? &lane.integer : nullptr};
+                        att_done = {gdn_chunk(lane.compute, gargs, rows, {qkv, z, a, b},
+                                              w.ckpt_history, w.ckpt_state, {}, true,
+                                              collect_gdn ? &gprof : nullptr)};
+                    } else {
+                        GdnArgs gargs{lane.qkv, lane.z, lane.a, lane.b,
+                                      fp(w, m.a_log), fp(w, m.dt_bias), fp(w, m.conv), fp(w, m.gdn_norm),
+                                      seq.history, seq.state, lane.att_out,
+                                      use_quant ? nullptr : lane.att_bf,
+                                      use_quant ? &lane.integer : nullptr};
+                        att_done = {rows > 1 ? gdn_chunk(lane.compute, gargs, rows, {qkv, z, a, b},
+                                                         nullptr, nullptr, lane.gdn_wy_scratch,
+                                                         settings.gdn_xmx_prefill,
+                                                         collect_gdn ? &gprof : nullptr)
+                                             : gdn_step(lane.compute, gargs, {qkv, z, a, b})};
+                    }
+                    mark(att_done, pb.gdn_ms, t0);
+                    if (collect_gdn) {
+                        auto ev_ms = [](const Events& evs) -> double {
+                            double ms = 0.0;
+                            for (const auto& ev : evs) {
+                                const auto st = ev.get_profiling_info<sycl::info::event_profiling::command_start>();
+                                const auto en = ev.get_profiling_info<sycl::info::event_profiling::command_end>();
+                                if (en >= st) ms += static_cast<double>(en - st) * 1e-6;
+                            }
+                            return ms;
+                        };
+                        pb.gdn_conv_ms += ev_ms(gprof.conv);
+                        pb.gdn_prep_ms += ev_ms(gprof.prep);
+                        pb.gdn_wy_prep_ms += ev_ms(gprof.wy_prep);
+                        pb.gdn_rec_ms += ev_ms(gprof.rec);
+                        pb.gdn_norm_ms += ev_ms(gprof.norm);
+                        t0 = Clock::now();
+                    }
+                }
+
+                const auto po = proj(m.o, w.fixed.at(m.o));
+                sycl::event o_done;
+                if (!qsa_layer(l) && use_quant) {
+                    o_done = xmx::multiply_prepared(lane.compute, po.bits, 1, rows, hidden, m.o->inputs,
+                                                    po.packed, lane.branch_out, rows * hidden, att_done,
+                                                    lane.dot, lane.integer);
+                    lane.integer.busy = o_done;
+                } else {
+                    o_done = xmx::multiply(lane.compute, po.bits, rows, hidden, m.o->inputs,
+                                           lane.att_bf, po.packed, lane.branch_out, att_done,
+                                           lane.dot, use_quant ? &lane.integer : nullptr);
+                }
+                mark({o_done}, pb.o_proj_ms, t0);
+
+                const bool gpu_decode_moe = (rows <= 8) && w.all_hot && w.gpu_experts_dev &&
+                    w.expert_bits_mask != 0 && (lane.dot == xmx::Dot::subbyte) &&
+                    lane.fused_jobs_dev && lane.down_jobs_dev &&
+                    (rows * routes <= Lane::prefill_wave_cap) &&
+                    (rows * routes * (expert_intermediate / xmx::group_k) <= lane.down_integer.groups) &&
+                    !(settings.trace_mtp && rows <= 2 && !trace_dumped_first_decode);
+
+                const bool direct_prefill_q = !gpu_decode_moe && (rows > 2) && use_quant && settings.fused_hc &&
+                    (lane.dot == xmx::Dot::subbyte) && lane.prefill_q_values && lane.prefill_q_scales;
+                xmx::IntegerScratch prefill_q_scratch{};
+                if (direct_prefill_q) {
+                    prefill_q_scratch.values = lane.prefill_q_values;
+                    prefill_q_scratch.scales = lane.prefill_q_scales;
+                    prefill_q_scratch.groups = xmx::row_pad(rows) * (hidden / xmx::group_k);
+                }
+
+                sycl::event prep_m;
+                if (use_quant && settings.fused_hc) {
+                    const bool need_norm_bf = !(gpu_decode_moe || rows == 1 || direct_prefill_q);
+                    prep_m = run_hc_fused(lane, rows, fp(w, m.hc_mlp.norm),
+                                          proj(m.hc_mlp.down, w.fixed.at(m.hc_mlp.down)),
+                                          proj(m.hc_mlp.up, w.fixed.at(m.hc_mlp.up)),
+                                          fp(w, m.hc_mlp.inject), {o_done}, true,
+                                          /*need_layer_in=*/true, /*need_bf_out=*/need_norm_bf,
+                                          direct_prefill_q ? &prefill_q_scratch : nullptr);
+                } else {
+                    auto hc_m_delta = run_hc_lowrank(lane, rows, fp(w, m.hc_mlp.norm),
+                                                     proj(m.hc_mlp.down, w.fixed.at(m.hc_mlp.down)),
+                                                     proj(m.hc_mlp.up, w.fixed.at(m.hc_mlp.up)), {o_done}, true);
+                    prep_m = hc_pre_mix(lane.compute, rows, lane.hc_fp, lane.hc_delta,
+                                        fp(w, m.hc_mlp.inject), lane.x, lane.branch_scale, {hc_m_delta},
+                                        lane.norm, use_quant ? &lane.integer : nullptr);
+                }
+                mark({prep_m}, pb.hc_mlp_ms, t0);
+
+                auto gate = router_logits(lane.compute, rows, hidden, lane.x, fp(w, m.router), lane.logits, {prep_m});
+                auto sel = select_experts(lane.compute, rows, lane.logits, lane.selection, {gate});
+                auto sg_dot = shared_gate_dot(lane.compute, rows, hidden, lane.x, fp(w, m.shared_gate),
+                                              lane.shared_gate, {prep_m});
+
+                std::optional<sycl::event> pick_ev;
+                Events q_saved;
+                if (!gpu_decode_moe) {
+                    pick_ev = (rows == 1 ? lane.compute : lane.copy)
+                        .memcpy(lane.host_pick, lane.selection, rows * sizeof(Selection), sel);
+                    if (direct_prefill_q) {
+                        q_saved.push_back(prep_m);
+                    } else if (rows > 2 && lane.dot == xmx::Dot::subbyte && lane.prefill_q_values && lane.prefill_q_scales) {
+                        q_saved.push_back(lane.copy.memcpy(lane.prefill_q_values, lane.integer.values,
+                                                           rows * hidden * sizeof(std::int8_t), {prep_m}));
+                        q_saved.push_back(lane.copy.memcpy(lane.prefill_q_scales, lane.integer.scales,
+                                                           rows * (hidden / xmx::group_k) * sizeof(float), {prep_m}));
+                    }
+                }
+
+                auto* shared_out = lane.expert_out + rows * routes * hidden;
+                const auto sh = make_expert(m.shared, {w.fixed.at(m.shared[0]), w.fixed.at(m.shared[1]), w.fixed.at(m.shared[2])});
+                Events ffn_done{expert_ffn(lane.compute, sh, rows, hidden, shared_intermediate, lane.norm,
+                                           lane.scratch[Lane::wave_cap], shared_out, {prep_m},
+                                           lane.dot, use_quant ? (direct_prefill_q ? &prefill_q_scratch : &lane.integer) : nullptr,
+                                           use_quant ? &lane.down_integer : nullptr, use_quant)};
+
+                MoeWaveCapture moe_cap;
+                MoeWaveCapture* cap_ptr = prof ? &moe_cap : nullptr;
+                bool zero_scatter = false;
+                std::size_t cmap_slot = 0;
+                std::uint16_t* r2p_dev = nullptr;
+
+                if (gpu_decode_moe) {
+                    if (prof) {
+                        sel.wait_and_throw();
+                        const auto now = Clock::now();
+                        pb.router_ms += std::chrono::duration<double, std::milli>(now - t0).count();
+                        t0 = now;
+                    }
+                    const auto t_sub0 = prof ? Clock::now() : Clock::time_point{};
+                    const std::size_t total_jobs = rows * routes;
+                    stats.routed_experts += total_jobs;
+                    stats.hot_hits += total_jobs;
+
+                    std::array<xmx::Bits, 3> bit_list{};
+                    std::array<std::uint8_t, 3> bit_codes{};
+                    std::size_t n_bits = 0;
+                    if (w.expert_bits_mask & 1) { bit_list[n_bits] = xmx::Bits::i2; bit_codes[n_bits++] = 2; }
+                    if (w.expert_bits_mask & 2) { bit_list[n_bits] = xmx::Bits::i4; bit_codes[n_bits++] = 4; }
+                    if (w.expert_bits_mask & 4) { bit_list[n_bits] = xmx::Bits::i8; bit_codes[n_bits++] = 8; }
+
+                    std::array<xmx::FusedSwigluJob*, 3> fjobs{};
+                    std::array<xmx::PreparedJob*, 3> djobs{};
+                    for (std::size_t bi = 0; bi < n_bits; ++bi) {
+                        const std::size_t jslot = (l * 3 + bi) % Lane::job_slots;
+                        fjobs[bi] = lane.fused_jobs_dev + jslot * Lane::prefill_wave_cap;
+                        djobs[bi] = lane.down_jobs_dev + jslot * Lane::prefill_wave_cap;
+                    }
+
+                    const Selection* sel_ptr = lane.selection;
+                    const GpuExpertEntry* tbl = w.gpu_experts_dev;
+                    float* exp_out = lane.expert_out;
+                    auto build_ev = lane.compute.submit([&](sycl::handler& h) {
+                        h.depends_on(sel);
+                        h.parallel_for(sycl::range<1>(total_jobs), [=](sycl::id<1> idx_id) {
+                            const std::size_t idx = idx_id[0];
+                            const std::size_t r = idx / routes;
+                            const std::size_t s = idx % routes;
+                            const std::uint32_t e = sel_ptr[r].id[s];
+                            const auto& ent = tbl[e];
+                            for (std::size_t bi = 0; bi < n_bits; ++bi) {
+                                if (ent.bits == bit_codes[bi]) {
+                                    fjobs[bi][idx] = {ent.gate, ent.up, r, idx, 0.0f, 1};
+                                    djobs[bi][idx] = {ent.down, exp_out + idx * hidden, idx, 1};
+                                } else {
+                                    fjobs[bi][idx] = {nullptr, nullptr, 0, 0, 0.0f, 0};
+                                    djobs[bi][idx] = {nullptr, nullptr, 0, 0};
+                                }
+                            }
+                        });
+                    });
+                    if (cap_ptr) {
+                        ++cap_ptr->waves;
+                        cap_ptr->buckets += n_bits;
+                        cap_ptr->map.push_back(build_ev);
+                    }
+                    const auto shared_down_busy = lane.down_integer.busy;
+                    for (std::size_t bi = 0; bi < n_bits; ++bi) {
+                        lane.down_integer.busy = shared_down_busy;
+                        auto fe = xmx::fused_swiglu_quant_indirect_dev(
+                            lane.compute, bit_list[bi], 1, expert_intermediate, hidden,
+                            fjobs[bi], total_jobs, lane.integer, lane.down_integer, true, {build_ev});
+                        auto de = xmx::multiply_indirect_prepared_dev(
+                            lane.compute, bit_list[bi], 1, hidden, expert_intermediate,
+                            djobs[bi], total_jobs, lane.down_integer, {fe}, lane.dot);
+                        ffn_done.push_back(de);
+                        if (cap_ptr) {
+                            cap_ptr->ffn.swiglu.push_back(fe);
+                            cap_ptr->ffn.down.push_back(de);
+                        }
+                    }
+                    if (prof) pb.moe.cpu_submit_ms += elapsed_ms(t_sub0);
+                } else {
+                pick_ev->wait_and_throw();
+                if (prof) {
+                    const auto now = Clock::now();
+                    pb.router_ms += std::chrono::duration<double, std::milli>(now - t0).count();
+                    t0 = now;
+                }
+
+                const auto t_route0 = prof ? Clock::now() : Clock::time_point{};
+                auto& groups = lane.route_groups;
+                auto& active = lane.active_experts;
+                active.clear();
+                for (std::size_t t = 0; t < rows; ++t) {
+                    for (std::size_t slot = 0; slot < routes; ++slot) {
+                        const auto e = lane.host_pick[t].id[slot];
+                        if (e >= expert_count || !std::isfinite(lane.host_pick[t].weight[slot])) {
+                            throw std::runtime_error("Qwen4 router produced invalid expert selection");
+                        }
+                        auto& task = groups[e];
+                        if (!task.count) active.push_back(e);
+                        if (!task.add(t, slot)) throw std::runtime_error("duplicate Qwen4 expert route");
+                        task.expert = e;
+                        ++stats.routed_experts;
+                        if (w.hot[e]) ++stats.hot_hits;
+                    }
+                }
+                if (prof) pb.moe.cpu_route_ms += elapsed_ms(t_route0);
+
+                // Group active experts across the prefill batch (hot first, then cold) into XMX DPAS waves.
+                const auto t_sub0 = prof ? Clock::now() : Clock::time_point{};
+                const bool all_hot = std::all_of(active.begin(), active.end(), [&](auto e) { return w.hot[e]; });
+                zero_scatter = (rows > 2) && all_hot && (lane.dot == xmx::Dot::subbyte) &&
+                    lane.fused_jobs_dev && lane.expert_partial_pool && lane.scatter_dst_dev && lane.scatter_dst_host;
+                std::uint16_t* r2p_host = nullptr;
+                std::uint32_t layer_pool_cursor = 0;
+                if (zero_scatter) {
+                    cmap_slot = lane.combine_map_next++ % Lane::route_slots;
+                    if (lane.combine_map_next > Lane::route_slots) {
+                        lane.combine_map_ready[cmap_slot].wait_and_throw();
+                    }
+                    r2p_host = lane.scatter_dst_host + cmap_slot * lane.scatter_dst_stride;
+                    r2p_dev = lane.scatter_dst_dev + cmap_slot * lane.scatter_dst_stride;
+                }
+                Events reused;
+                auto& ring = lane.route_ring;
+                for (const bool hot : {true, false}) {
+                    ring.clear();
+                    for (auto e : active) {
+                        if (w.hot[e] == hot) ring.push_back(&groups[e]);
+                    }
+                    if (settings.ragged_experts && rows > 1) {
+                        std::stable_sort(ring.begin(), ring.end(), [&](const auto* a_t, const auto* b_t) {
+                            const auto ba = m.experts[a_t->expert][0]->bits;
+                            const auto bb = m.experts[b_t->expert][0]->bits;
+                            if (ba != bb) return ba < bb;
+                            const auto da = m.experts[a_t->expert][2]->bits;
+                            const auto db = m.experts[b_t->expert][2]->bits;
+                            if (da != db) return da < db;
+                            return expert_row_tile(a_t->count) < expert_row_tile(b_t->count);
+                        });
+                    }
+                    const std::size_t wcap = (rows > 2 && hot && lane.dot == xmx::Dot::subbyte &&
+                                              lane.fused_jobs_dev && lane.expert_partial_pool)
+                        ? Lane::prefill_wave_cap : Lane::wave_cap;
+                    for (std::size_t i = 0; i < ring.size(); i += wcap) {
+                        auto wave = std::span(ring).subspan(i, std::min(wcap, ring.size() - i));
+                        reused = {route_wave(wave, hot, l, lane, rows, prep_m, reused, q_saved, cap_ptr,
+                                             zero_scatter ? &layer_pool_cursor : nullptr, r2p_host)};
+                    }
+                }
+                for (auto e : active) {
+                    groups[e].count = 0;
+                    groups[e].present.fill(0);
+                    groups[e].slots.fill(0);
+                }
+                ffn_done.insert(ffn_done.end(), reused.begin(), reused.end());
+                if (zero_scatter) {
+                    auto r2p_ev = lane.compute.memcpy(r2p_dev, r2p_host, rows * routes * sizeof(std::uint16_t));
+                    if (cap_ptr) cap_ptr->map.push_back(r2p_ev);
+                    ffn_done.push_back(r2p_ev);
+                }
+                if (prof) pb.moe.cpu_submit_ms += elapsed_ms(t_sub0);
+                }
+
+                ffn_done.push_back(sg_dot);
+                auto comb = combine_experts(lane.compute, rows, hidden, lane.selection,
+                                            zero_scatter ? lane.expert_partial_pool : lane.expert_out,
+                                            shared_out, lane.shared_gate, lane.branch_out, ffn_done, r2p_dev);
+                if (gpu_decode_moe) lane.down_integer.busy = comb;
+                if (zero_scatter) lane.combine_map_ready[cmap_slot] = comb;
+                if (cap_ptr) cap_ptr->combine.push_back(comb);
+                const bool defer_post = (l + 1 < end) && (l + 1 != ple_layer) &&
+                                        !(settings.trace_mtp && rows <= 2 && !trace_dumped_first_decode);
+                if (defer_post) {
+                    deps = {comb};
+                    pending_post = true;
+                } else {
+                    auto pm = hc_post_mix(lane.compute, rows, lane.streams, lane.branch_out,
+                                          lane.branch_scale, {comb});
+                    if (cap_ptr) cap_ptr->combine.push_back(pm);
+                    deps = {pm};
+                    pending_post = false;
+                }
+                mark(deps, pb.moe_ms, t0);
+                if (prof) {
+                    std::uint64_t min_start = std::numeric_limits<std::uint64_t>::max();
+                    std::uint64_t max_end = 0;
+                    auto sum_ev = [&](const Events& evs) -> double {
+                        double ms = 0.0;
+                        for (const auto& ev : evs) {
+                            const auto s = ev.get_profiling_info<sycl::info::event_profiling::command_start>();
+                            const auto e = ev.get_profiling_info<sycl::info::event_profiling::command_end>();
+                            if (s < min_start) min_start = s;
+                            if (e > max_end) max_end = e;
+                            if (e >= s) ms += static_cast<double>(e - s) * 1e-6;
+                        }
+                        return ms;
+                    };
+                    pb.moe.gpu_map_ms += sum_ev(moe_cap.map);
+                    pb.moe.gpu_gather_ms += sum_ev(moe_cap.gather);
+                    pb.moe.gpu_prep_ms += sum_ev(moe_cap.ffn.prep);
+                    pb.moe.gpu_swiglu_ms += sum_ev(moe_cap.ffn.swiglu);
+                    pb.moe.gpu_down_ms += sum_ev(moe_cap.ffn.down);
+                    pb.moe.gpu_scatter_ms += sum_ev(moe_cap.scatter);
+                    pb.moe.gpu_combine_ms += sum_ev(moe_cap.combine);
+                    if (max_end >= min_start) {
+                        pb.moe.gpu_span_ms += static_cast<double>(max_end - min_start) * 1e-6;
+                    }
+                    pb.moe.waves += moe_cap.waves;
+                    pb.moe.buckets += moe_cap.buckets;
+                    pb.moe.swiglu_k += moe_cap.ffn.swiglu.size();
+                    pb.moe.down_k += moe_cap.ffn.down.size();
+                    t0 = Clock::now();
+                }
+                if (settings.trace_mtp && rows <= 2 && !trace_dumped_first_decode) {
+                    std::vector<float> row0(hc_width);
+                    lane.copy.memcpy(row0.data(), lane.streams, hc_width * sizeof(float), deps).wait_and_throw();
+                    double l2 = 0.0, s = 0.0;
+                    for (float v : row0) { l2 += double(v) * double(v); s += double(v); }
+                    std::cerr << "[layer] rows=" << rows << " l=" << l
+                              << " l2=" << std::sqrt(l2) << " sum=" << s << " v0=" << row0[0]
+                              << " exp0=";
+                    for (std::size_t r = 0; r < routes; ++r) {
+                        std::cerr << (r ? "," : "") << lane.host_pick[0].id[r];
+                    }
+                    std::cerr << "\n";
+                }
+            }
+
+            if (d + 1 < lanes.size()) {
+                auto& next = *lanes[d + 1];
+                const auto act_bytes = rows * hc_width * sizeof(float);
+                const auto [out_h, in_h] = boundary[d];
+                if (!out_h) {
+                    deps.front().wait_and_throw();
+                    deps = {next.copy.memcpy(next.streams, lane.streams, act_bytes)};
+                    stats.boundary_bytes += act_bytes;
+                } else {
+                    lane.copy.memcpy(out_h, lane.streams, act_bytes, deps).wait_and_throw();
+                    std::memcpy(in_h, out_h, act_bytes);
+                    deps = {next.copy.memcpy(next.streams, in_h, act_bytes)};
+                    stats.boundary_bytes += 2 * act_bytes;
+                }
+                mark(deps, pb.boundary_ms, t0);
+            }
+        }
+
+        // Preserve final target streams for MTP draft prediction / prefill priming
+        auto& last = *lanes.back();
+        if (mtp && mtp->active()) {
+            Events cp_deps = deps;
+            if (mtp_step_ready) cp_deps.push_back(*mtp_step_ready);
+            auto cp = last.copy.memcpy(mtp_prefill_streams, last.streams,
+                                       rows * hc_width * sizeof(float), cp_deps);
+            deps = {cp};
+        }
+
+        if (settings.trace_mtp && rows <= 2 && !trace_dumped_first_decode) {
+            trace_dumped_first_decode = true;
+        }
+        positions[sequence] += rows;
+        if (!logits_rows) {
+            deps.front().wait_and_throw();
+            return {};
+        }
+
+        auto hc_f_delta = run_hc_lowrank(last, rows, hc_final_norm_w, hc_final_down_p, hc_final_up_p, deps);
+        auto collapsed = hc_final_collapse(last.compute, rows, last.hc_fp, last.hc_delta, last.x, {hc_f_delta});
+        const float* tail_x = last.x + (rows - logits_rows) * hidden;
+        const bool head_quant = last.dot != xmx::Dot::bf16;
+        sycl::event head_in_ready;
+        if (rms) {
+            head_in_ready = rmsnorm_and_quantize(last.compute, hidden, tail_x, rms, last.fp_norm, last.norm,
+                                                 head_quant ? &last.integer : nullptr, logits_rows, {collapsed});
+        } else {
+            auto bf = cast_fp32_to_bf16(last.compute, tail_x, last.norm, logits_rows * hidden, {collapsed});
+            head_in_ready = head_quant
+                ? xmx::prepare_integer(last.compute, logits_rows, hidden, last.norm, last.integer, {bf})
+                : bf;
+        }
+        auto h = head_quant
+            ? xmx::multiply_prepared(last.compute, lm_head.bits, 1, logits_rows, vocab, hidden,
+                                     lm_head.packed, last.logits, logits_rows * vocab, {head_in_ready},
+                                     last.dot, last.integer)
+            : xmx::multiply(last.compute, lm_head.bits, logits_rows, vocab, hidden,
+                            last.norm, lm_head.packed, last.logits, {head_in_ready}, xmx::Dot::bf16, nullptr);
+        if (head_quant) last.integer.busy = h;
+        if (out_argmax) {
+            auto am = argmax_rows(last.compute, logits_rows, vocab, last.logits, last.argmax_ids, {h});
+            last.copy.memcpy(last.argmax_host, last.argmax_ids, logits_rows * sizeof(std::uint32_t), am).wait_and_throw();
+            out_argmax->assign(last.argmax_host, last.argmax_host + logits_rows);
+            if (prof) pb.lm_head_ms += elapsed_ms(t0);
+            return {};
+        }
+        std::vector<float> result(logits_rows * vocab);
+        last.copy.memcpy(result.data(), last.logits, result.size() * sizeof(float), h).wait_and_throw();
+        if (prof) pb.lm_head_ms += elapsed_ms(t0);
+        return result;
+    }
+
+    void prime_mtp_from_chunk(std::size_t sequence, std::span<const std::uint32_t> tokens) {
+        if (!mtp || !mtp->active() || tokens.empty()) return;
+        const auto t0 = settings.profile ? Clock::now() : Clock::time_point{};
+        auto& first = *lanes.front();
+        auto& last = *lanes.back();
+
+        const bool had_prev = mtp_has_prev[sequence];
+        mtp_has_prev[sequence] = true;
+        const std::size_t start_idx = had_prev ? 0 : 1;
+        const std::size_t count = tokens.size() > start_idx ? (tokens.size() - start_idx) : 0;
+
+        if (count > 0) {
+            Events prime_deps;
+            for (std::size_t i = 0; i < count; ++i) {
+                if (tokens[start_idx + i] >= vocab) throw std::invalid_argument("invalid XMX embedding row");
+                first.token_ids_host[i] = tokens[start_idx + i];
+            }
+            if (&first == &last) {
+                if (count == 1) {
+                    prime_deps.push_back(xmx::gather_int8(last.compute, vocab, hidden,
+                                                          tokens[start_idx], embedding.packed, mtp_emb_dev));
+                } else {
+                    auto ids_up = last.copy.memcpy(last.token_ids_dev, first.token_ids_host,
+                                                   count * sizeof(std::uint32_t));
+                    prime_deps.push_back(xmx::gather_int8_batch(last.compute, vocab, hidden, count,
+                                                                last.token_ids_dev, embedding.packed,
+                                                                mtp_emb_dev, {ids_up}));
+                }
+            } else {
+                auto ids_up = first.copy.memcpy(first.token_ids_dev, first.token_ids_host,
+                                                count * sizeof(std::uint32_t));
+                auto g_ev = xmx::gather_int8_batch(first.compute, vocab, hidden, count,
+                                                   first.token_ids_dev, embedding.packed,
+                                                   first.x, {ids_up});
+                first.copy.memcpy(mtp_emb_host, first.x, count * hidden * sizeof(float), g_ev).wait_and_throw();
+                prime_deps.push_back(last.copy.memcpy(mtp_emb_dev, mtp_emb_host, count * hidden * sizeof(float)));
+            }
+
+            const float* streams_in = mtp_prefill_streams;
+            if (had_prev) {
+                Events prev_deps;
+                if (mtp_streams_ready) prev_deps.push_back(*mtp_streams_ready);
+                prime_deps.push_back(last.copy.memcpy(mtp_prime_streams, mtp_last_streams,
+                                                      hc_width * sizeof(float), prev_deps));
+                if (count > 1) {
+                    prime_deps.push_back(last.copy.memcpy(mtp_prime_streams + hc_width, mtp_prefill_streams,
+                                                          (count - 1) * hc_width * sizeof(float)));
+                }
+                streams_in = mtp_prime_streams;
+            }
+
+            const std::size_t mpos = mtp_positions[sequence];
+            mtp_positions[sequence] += count;
+            mtp->prime_chunk(sequence, mpos, count, mtp_emb_dev, streams_in, prime_deps).wait_and_throw();
+        }
+        mtp_streams_ready = last.copy.memcpy(mtp_last_streams,
+                                             mtp_prefill_streams + (tokens.size() - 1) * hc_width,
+                                             hc_width * sizeof(float));
+        if (settings.profile) {
+            mtp_streams_ready->wait_and_throw();
+            prof_prefill.mtp_prime_ms += elapsed_ms(t0);
+        }
+    }
+
+    std::uint32_t predict_mtp_draft(std::size_t sequence, std::uint32_t committed_token, bool want_token,
+                                    const float* streams_override = nullptr) {
+        auto& first = *lanes.front();
+        auto& last = *lanes.back();
+        Events emb_deps;
+        if (mtp_step_ready) emb_deps.push_back(*mtp_step_ready);
+        sycl::event emb_ready;
+        if (&first == &last) {
+            emb_ready = xmx::gather_int8(last.compute, vocab, hidden, committed_token, embedding.packed,
+                                         mtp_emb_dev, emb_deps);
+        } else {
+            auto g = xmx::gather_int8(first.compute, vocab, hidden, committed_token, embedding.packed, first.x);
+            first.copy.memcpy(mtp_emb_host, first.x, hidden * sizeof(float), g).wait_and_throw();
+            emb_ready = last.copy.memcpy(mtp_emb_dev, mtp_emb_host, hidden * sizeof(float), emb_deps);
+        }
+        const std::size_t mpos = mtp_positions[sequence]++;
+        Events step_deps{emb_ready};
+        if (!streams_override && mtp_streams_ready) step_deps.push_back(*mtp_streams_ready);
+        if (mtp_step_ready) step_deps.push_back(*mtp_step_ready);
+        auto step_ev = mtp->step(sequence, mpos, mtp_emb_dev,
+                                 streams_override ? streams_override : mtp_last_streams,
+                                 want_token ? mtp_out_hidden : nullptr, step_deps);
+        if (!want_token) {
+            mtp_step_ready = step_ev;
+            if (settings.profile) step_ev.wait_and_throw();
+            return 0;
+        }
+        mtp_step_ready.reset();
+        const bool head_quant = last.dot != xmx::Dot::bf16;
+        sycl::event head_in_ready;
+        if (rms) {
+            head_in_ready = rmsnorm_and_quantize(last.compute, hidden, mtp_out_hidden, rms, last.fp_norm,
+                                                 head_quant ? nullptr : last.norm,
+                                                 head_quant ? &last.integer : nullptr, 1, {step_ev});
+        } else {
+            auto bf = cast_fp32_to_bf16(last.compute, mtp_out_hidden, last.norm, hidden, {step_ev});
+            head_in_ready = head_quant
+                ? xmx::prepare_integer(last.compute, 1, hidden, last.norm, last.integer, {bf})
+                : bf;
+        }
+        auto h = head_quant
+            ? xmx::multiply_prepared(last.compute, lm_head.bits, 1, 1, vocab, hidden,
+                                     lm_head.packed, last.logits, vocab, {head_in_ready},
+                                     last.dot, last.integer)
+            : xmx::multiply(last.compute, lm_head.bits, 1, vocab, hidden,
+                            last.norm, lm_head.packed, last.logits, {head_in_ready}, xmx::Dot::bf16, nullptr);
+        if (head_quant) last.integer.busy = h;
+        auto am = argmax_rows(last.compute, 1, vocab, last.logits, last.argmax_ids, {h});
+        last.copy.memcpy(last.argmax_host, last.argmax_ids, sizeof(std::uint32_t), am).wait_and_throw();
+        return last.argmax_host[0];
+    }
+
+    void prime_mtp_accepted(std::size_t sequence, std::size_t mpos,
+                            std::span<const std::uint32_t> accepted_drafts) {
+        const std::size_t count = accepted_drafts.size();
+        if (!count) return;
+        auto& first = *lanes.front();
+        auto& last = *lanes.back();
+        Events emb_deps;
+        if (mtp_step_ready) emb_deps.push_back(*mtp_step_ready);
+        sycl::event emb_ready;
+        if (count == 1) {
+            if (&first == &last) {
+                emb_ready = xmx::gather_int8(last.compute, vocab, hidden, accepted_drafts[0],
+                                             embedding.packed, mtp_emb_dev, emb_deps);
+            } else {
+                auto g = xmx::gather_int8(first.compute, vocab, hidden, accepted_drafts[0],
+                                          embedding.packed, first.x);
+                first.copy.memcpy(mtp_emb_host, first.x, hidden * sizeof(float), g).wait_and_throw();
+                emb_ready = last.copy.memcpy(mtp_emb_dev, mtp_emb_host, hidden * sizeof(float), emb_deps);
+            }
+        } else {
+            for (std::size_t i = 0; i < count; ++i) first.token_ids_host[i] = accepted_drafts[i];
+            auto ids_up = first.copy.memcpy(first.token_ids_dev, first.token_ids_host, count * sizeof(std::uint32_t));
+            if (&first == &last) {
+                emb_deps.push_back(ids_up);
+                emb_ready = xmx::gather_int8_batch(last.compute, vocab, hidden, count,
+                                                   first.token_ids_dev, embedding.packed, mtp_emb_dev, emb_deps);
+            } else {
+                auto g = xmx::gather_int8_batch(first.compute, vocab, hidden, count,
+                                                first.token_ids_dev, embedding.packed, first.x, {ids_up});
+                first.copy.memcpy(mtp_emb_host, first.x, count * hidden * sizeof(float), g).wait_and_throw();
+                emb_ready = last.copy.memcpy(mtp_emb_dev, mtp_emb_host, count * hidden * sizeof(float), emb_deps);
+            }
+        }
+        Events prime_deps{emb_ready};
+        if (mtp_step_ready) prime_deps.push_back(*mtp_step_ready);
+        auto ev = mtp->prime_chunk(sequence, mpos, count, mtp_emb_dev, mtp_prefill_streams, prime_deps);
+        mtp_step_ready = ev;
+        if (settings.profile) ev.wait_and_throw();
+    }
+
+    SpeculativeStep decode_speculative(std::size_t sequence, std::uint32_t expected_token) {
+        if (!mtp || !mtp->active() || positions[sequence] + 2 > settings.context) {
+            auto logits = forward_impl(sequence, {&expected_token, 1}, {}, 1, false);
+            return {{expected_token}, std::move(logits)};
+        }
+        const std::size_t k_steps = std::min<std::size_t>(
+            std::clamp<std::size_t>(settings.mtp_steps, 1, 3),
+            settings.context - positions[sequence] - 1);
+        const std::size_t start_pos = positions[sequence];
+        const std::size_t mpos0 = mtp_positions[sequence];
+        const auto td0 = settings.profile ? Clock::now() : Clock::time_point{};
+        std::array<std::uint32_t, 4> batch{};
+        batch[0] = expected_token;
+        for (std::size_t s = 0; s < k_steps; ++s) {
+            batch[s + 1] = predict_mtp_draft(sequence, batch[s], true,
+                                             s == 0 ? nullptr : mtp->streams_dev());
+        }
+        if (settings.profile) prof_decode.mtp_draft_ms += elapsed_ms(td0);
+        stats.mtp_drafts += k_steps;
+
+        auto verify_logits = forward_impl(sequence, std::span<const std::uint32_t>(batch.data(), k_steps + 1),
+                                          {}, k_steps + 1, true);
+        auto& last = *lanes.back();
+        std::size_t accepted = 0;
+        for (std::size_t s = 0; s < k_steps; ++s) {
+            const auto row_s = std::span<const float>(verify_logits).subspan(s * vocab, vocab);
+            const auto tok_s = greedy_token(row_s);
+            if (tok_s == batch[s + 1]) {
+                ++accepted;
+            } else {
+                break;
+            }
+        }
+        stats.mtp_accepted += accepted;
+        if (accepted < k_steps) {
+            restore_gdn_checkpoint(sequence, accepted);
+            positions[sequence] = start_pos + accepted + 1;
+        }
+        const auto td1 = settings.profile ? Clock::now() : Clock::time_point{};
+        mtp_positions[sequence] = mpos0 + 1;
+        if (accepted > 0) {
+            prime_mtp_accepted(sequence, mpos0 + 1, std::span<const std::uint32_t>(batch.data() + 1, accepted));
+            mtp_positions[sequence] = mpos0 + 1 + accepted;
+        }
+        mtp_streams_ready = last.copy.memcpy(mtp_last_streams,
+                                             mtp_prefill_streams + accepted * hc_width,
+                                             hc_width * sizeof(float));
+        if (settings.profile) {
+            mtp_streams_ready->wait_and_throw();
+            prof_decode.mtp_draft_ms += elapsed_ms(td1);
+        }
+        std::vector<std::uint32_t> committed(batch.begin(), batch.begin() + accepted + 1);
+        std::vector<float> next_logits(verify_logits.begin() + accepted * vocab,
+                                       verify_logits.begin() + (accepted + 1) * vocab);
+        return {std::move(committed), std::move(next_logits)};
+    }
+
+    std::uint32_t decode_greedy(std::size_t sequence, std::uint32_t token) {
+        std::vector<std::uint32_t> ids;
+        forward_impl(sequence, {&token, 1}, {}, 1, false, &ids);
+        return ids[0];
+    }
+
+    SpeculativeGreedyStep decode_speculative_greedy(std::size_t sequence, std::uint32_t expected_token) {
+        if (!mtp || !mtp->active() || positions[sequence] + 2 > settings.context) {
+            return {{expected_token}, decode_greedy(sequence, expected_token)};
+        }
+        const std::size_t k_steps = std::min<std::size_t>(
+            std::clamp<std::size_t>(settings.mtp_steps, 1, 3),
+            settings.context - positions[sequence] - 1);
+        const std::size_t start_pos = positions[sequence];
+        const std::size_t mpos0 = mtp_positions[sequence];
+        const auto td0 = settings.profile ? Clock::now() : Clock::time_point{};
+        std::array<std::uint32_t, 4> batch{};
+        batch[0] = expected_token;
+        for (std::size_t s = 0; s < k_steps; ++s) {
+            batch[s + 1] = predict_mtp_draft(sequence, batch[s], true,
+                                             s == 0 ? nullptr : mtp->streams_dev());
+        }
+        if (settings.profile) prof_decode.mtp_draft_ms += elapsed_ms(td0);
+        stats.mtp_drafts += k_steps;
+
+        std::vector<std::uint32_t> ids;
+        forward_impl(sequence, std::span<const std::uint32_t>(batch.data(), k_steps + 1),
+                     {}, k_steps + 1, true, &ids);
+        auto& last = *lanes.back();
+        std::size_t accepted = 0;
+        while (accepted < k_steps && ids[accepted] == batch[accepted + 1]) {
+            ++accepted;
+        }
+        stats.mtp_accepted += accepted;
+        if (accepted < k_steps) {
+            restore_gdn_checkpoint(sequence, accepted);
+            positions[sequence] = start_pos + accepted + 1;
+        }
+        const auto td1 = settings.profile ? Clock::now() : Clock::time_point{};
+        mtp_positions[sequence] = mpos0 + 1;
+        if (accepted > 0) {
+            prime_mtp_accepted(sequence, mpos0 + 1, std::span<const std::uint32_t>(batch.data() + 1, accepted));
+            mtp_positions[sequence] = mpos0 + 1 + accepted;
+        }
+        mtp_streams_ready = last.copy.memcpy(mtp_last_streams,
+                                             mtp_prefill_streams + accepted * hc_width,
+                                             hc_width * sizeof(float));
+        if (settings.profile) {
+            mtp_streams_ready->wait_and_throw();
+            prof_decode.mtp_draft_ms += elapsed_ms(td1);
+        }
+        std::vector<std::uint32_t> committed(batch.begin(), batch.begin() + accepted + 1);
+        return {std::move(committed), ids[accepted]};
+    }
+
+    void reset_sequence(std::size_t sequence) {
+        if (sequence >= settings.sequences) throw std::invalid_argument("invalid Qwen4 sequence");
+        Events resets;
+        for (std::size_t d = 0; d < lanes.size(); ++d) {
+            const auto [begin, end] = ranges[d];
+            for (std::size_t l = begin; l < end; ++l) {
+                auto& seq = layer[l].sequence[sequence];
+                if (!qsa_layer(l)) {
+                    resets.push_back(lanes[d]->compute.fill(seq.history, 0.0f, gdn_qkv_width * (gdn_conv_taps - 1)));
+                    resets.push_back(lanes[d]->compute.fill(seq.state, 0.0f, gdn_v_heads * gdn_head_dim * gdn_head_dim));
+                }
+                if (l == ple_layer && seq.ple_history) {
+                    resets.push_back(lanes[d]->compute.fill(seq.ple_history, 0.0f, ple_width * ple_conv_state_len));
+                }
+            }
+        }
+        sycl::event::wait_and_throw(resets);
+        positions[sequence] = 0;
+        mtp_positions[sequence] = 0;
+        mtp_has_prev[sequence] = false;
+        ple_prev_tokens[sequence] = {0, 0};
+        if (mtp_step_ready) {
+            mtp_step_ready->wait_and_throw();
+            mtp_step_ready.reset();
+        }
+        if (mtp) mtp->reset_sequence(sequence);
+    }
+
+    Pack pack;
+    Settings settings;
+    PleSsdReader ple_reader;
+    std::unique_ptr<VisionEncoder> vision;
+    std::unique_ptr<MtpModule> mtp;
+    std::array<Schema, layers> meta;
+    std::array<Layer, layers> layer;
+    std::vector<std::unique_ptr<Lane>> lanes;
+    std::vector<std::pair<std::size_t, std::size_t>> ranges;
+    std::vector<std::pair<float*, float*>> boundary;
+    Ref embed{}, head{}, final_norm{}, hc_final_norm{}, hc_final_down{}, hc_final_up{};
+    Projection embedding{}, lm_head{}, hc_final_down_p{}, hc_final_up_p{};
+    const float *rms{}, *hc_final_norm_w{};
+    float *mtp_emb_dev{}, *mtp_emb_host{}, *mtp_prefill_streams{}, *mtp_prime_streams{}, *mtp_last_streams{}, *mtp_out_hidden{};
+    std::optional<sycl::event> mtp_streams_ready, mtp_step_ready;
+    std::array<bool, max_sequences> mtp_has_prev{};
+    std::array<std::size_t, max_sequences> positions{};
+    std::array<std::size_t, max_sequences> mtp_positions{};
+    std::array<std::array<std::uint32_t, 2>, max_sequences> ple_prev_tokens{};
+    std::array<std::array<std::uint32_t, 2>, 3> ckpt_ple_prev_tokens{};
+    void print_profile() const {
+        auto dump = [](const char* label, const PhaseBuckets& b) {
+            if (!b.calls) return;
+            const double tot = b.embed_ms + b.ple_ms + b.hc_attn_ms + b.att_proj_ms + b.gdn_ms + b.qsa_ms +
+                               b.o_proj_ms + b.hc_mlp_ms + b.router_ms + b.moe_ms + b.boundary_ms +
+                               b.lm_head_ms + b.mtp_prime_ms + b.mtp_draft_ms;
+            const double inv = 1.0 / static_cast<double>(b.calls);
+            std::cerr << std::fixed << std::setprecision(2)
+                      << "[profile " << label << "] calls=" << b.calls << " rows=" << b.tokens
+                      << " total=" << tot << " ms (" << tot * inv << " ms/call):"
+                      << " embed=" << b.embed_ms * inv
+                      << " ple=" << b.ple_ms * inv
+                      << " hc_a=" << b.hc_attn_ms * inv
+                      << " att_proj=" << b.att_proj_ms * inv
+                      << " gdn=" << b.gdn_ms * inv
+                      << " qsa=" << b.qsa_ms * inv
+                      << " o_proj=" << b.o_proj_ms * inv
+                      << " hc_m=" << b.hc_mlp_ms * inv
+                      << " router=" << b.router_ms * inv
+                      << " moe=" << b.moe_ms * inv
+                      << " bnd=" << b.boundary_ms * inv
+                      << " head=" << b.lm_head_ms * inv
+                      << " mtp_prime=" << b.mtp_prime_ms * inv
+                      << " mtp_draft=" << b.mtp_draft_ms * inv
+                      << " ms/call\n";
+            if (b.qsa_ms > 0.0) {
+                std::cerr << "  [profile " << label << " qsa] wall=" << b.qsa_ms * inv
+                          << " score=" << b.qsa_score_ms * inv
+                          << " topk=" << b.qsa_topk_ms * inv
+                          << " attn=" << b.qsa_attn_ms * inv << " ms/call\n";
+            }
+            if (b.gdn_rec_ms > 0.0) {
+                std::cerr << "  [profile " << label << " gdn] wall=" << b.gdn_ms * inv
+                          << " conv=" << b.gdn_conv_ms * inv
+                          << " prep=" << b.gdn_prep_ms * inv
+                          << " wy_prep=" << b.gdn_wy_prep_ms * inv
+                          << " rec=" << b.gdn_rec_ms * inv
+                          << " norm=" << b.gdn_norm_ms * inv << " ms/call\n";
+            }
+            if (b.moe.waves) {
+                const double m_wall = b.moe_ms * inv;
+                const double m_span = b.moe.gpu_span_ms * inv;
+                const double m_k_sum = (b.moe.gpu_map_ms + b.moe.gpu_gather_ms + b.moe.gpu_prep_ms +
+                                        b.moe.gpu_swiglu_ms + b.moe.gpu_down_ms + b.moe.gpu_scatter_ms +
+                                        b.moe.gpu_combine_ms) * inv;
+                std::cerr << "  [profile " << label << " moe] wall=" << m_wall
+                          << " gpu_span=" << m_span
+                          << " gpu_k_sum=" << m_k_sum
+                          << " gap=" << (m_wall - m_span)
+                          << " cpu_route=" << b.moe.cpu_route_ms * inv
+                          << " cpu_submit=" << b.moe.cpu_submit_ms * inv
+                          << " | map=" << b.moe.gpu_map_ms * inv
+                          << " gather=" << b.moe.gpu_gather_ms * inv
+                          << " prep=" << b.moe.gpu_prep_ms * inv
+                          << " swiglu=" << b.moe.gpu_swiglu_ms * inv
+                          << " down=" << b.moe.gpu_down_ms * inv
+                          << " scatter=" << b.moe.gpu_scatter_ms * inv
+                          << " comb=" << b.moe.gpu_combine_ms * inv
+                          << " ms/call (waves=" << static_cast<double>(b.moe.waves) * inv
+                          << " buckets=" << static_cast<double>(b.moe.buckets) * inv
+                          << " swiglu_k=" << static_cast<double>(b.moe.swiglu_k) * inv
+                          << " down_k=" << static_cast<double>(b.moe.down_k) * inv << ")\n";
+            }
+        };
+        dump("prefill", prof_prefill);
+        dump("decode", prof_decode);
+    }
+
+    bool trace_dumped_first_decode = false;
+    PhaseBuckets prof_prefill{}, prof_decode{};
+    Counters stats;
+};
+
+Engine::Engine(const std::filesystem::path& pack, std::vector<sycl::device> devices, const Settings& settings)
+    : impl_(std::make_unique<Impl>(pack, std::move(devices), settings)) {}
+Engine::~Engine() = default;
+
+std::vector<float> Engine::prefill(std::size_t sequence, std::span<const std::uint32_t> tokens, bool logits) {
+    auto out = impl_->forward_impl(sequence, tokens, {}, logits ? 1 : 0, false);
+    impl_->prime_mtp_from_chunk(sequence, tokens);
+    return out;
+}
+
+std::vector<float> Engine::prefill_multimodal(std::size_t sequence, std::span<const std::uint32_t> tokens,
+                                              std::span<const float> vision_embeds, bool logits) {
+    auto out = impl_->forward_impl(sequence, tokens, vision_embeds, logits ? 1 : 0, false);
+    impl_->prime_mtp_from_chunk(sequence, tokens);
+    return out;
+}
+
+std::vector<float> Engine::decode(std::span<const DecodeItem> items) {
+    if (items.size() != 1) throw std::invalid_argument("Qwen4 decode currently supports 1 sequence per step");
+    return impl_->forward_impl(items[0].sequence, {&items[0].token, 1}, {}, 1, false);
+}
+
+std::uint32_t Engine::decode_greedy(std::size_t sequence, std::uint32_t token) {
+    return impl_->decode_greedy(sequence, token);
+}
+
+SpeculativeStep Engine::decode_speculative(std::size_t sequence, std::uint32_t expected_token) {
+    return impl_->decode_speculative(sequence, expected_token);
+}
+
+SpeculativeGreedyStep Engine::decode_speculative_greedy(std::size_t sequence, std::uint32_t expected_token) {
+    return impl_->decode_speculative_greedy(sequence, expected_token);
+}
+
+std::vector<float> Engine::encode_vision(std::span<const float> patches,
+                                         std::size_t grid_t, std::size_t grid_h, std::size_t grid_w) {
+    if (!impl_->vision || !impl_->vision->active()) {
+        throw std::runtime_error("Vision Encoder sidecar is not loaded");
+    }
+    return impl_->vision->encode(patches, grid_t, grid_h, grid_w);
+}
+
+bool Engine::mtp_enabled() const { return impl_->mtp && impl_->mtp->active(); }
+bool Engine::vision_enabled() const { return impl_->vision && impl_->vision->active(); }
+void Engine::reset_sequence(std::size_t sequence) { impl_->reset_sequence(sequence); }
+std::size_t Engine::position(std::size_t sequence) const { return impl_->positions.at(sequence); }
+Counters Engine::counters() const { return impl_->stats; }
+void Engine::print_profile() const { impl_->print_profile(); }
+
+std::uint32_t greedy_token(std::span<const float> logits) {
+    return static_cast<std::uint32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+}
+
+std::vector<sycl::device> arc_devices() {
+    std::vector<sycl::device> result;
+    for (const auto& p : sycl::platform::get_platforms()) {
+        if (p.get_backend() != sycl::backend::ext_oneapi_level_zero) continue;
+        for (const auto& gpu : p.get_devices(sycl::info::device_type::gpu)) {
+            if (gpu.get_info<sycl::info::device::vendor_id>() == 0x8086 &&
+                gpu.get_info<sycl::info::device::name>().find("Arc") != std::string::npos) {
+                result.push_back(gpu);
+            }
+        }
+    }
+    return result;
+}
+
+} // namespace maya::qwen4

@@ -1,0 +1,44 @@
+# Native Intel Arc development/smoke image, independent of the CUDA image.
+# Ubuntu 26.04 with curl and a CA bundle, so APT can use HTTPS from the start.
+FROM docker.io/library/buildpack-deps:resolute-curl AS toolchain
+
+ARG ONEAPI_VERSION=2026.2.0-863
+ENV PATH="/opt/intel/oneapi/compiler/2026.2/bin:${PATH}" \
+    LD_LIBRARY_PATH="/opt/intel/oneapi/compiler/2026.2/lib" \
+    ONEAPI_DEVICE_SELECTOR=level_zero:gpu
+
+# Intel's oneAPI APT repository provides icpx. The graphics PPA supplies
+# current Level Zero user-space drivers, including Arc Pro Battlemage support.
+RUN set -eu; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources; \
+    curl -fsSL --retry 3 \
+      https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+      -o /usr/share/keyrings/intel-oneapi.asc; \
+    curl -fsSL --retry 3 \
+      'https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x0C0E6AF955CE463C03FC51574D098D70AFBE5E1F' \
+      -o /usr/share/keyrings/kobuk-intel-graphics.asc; \
+    echo 'deb [signed-by=/usr/share/keyrings/intel-oneapi.asc] https://apt.repos.intel.com/oneapi all main' \
+      > /etc/apt/sources.list.d/oneapi.list; \
+    echo 'deb [signed-by=/usr/share/keyrings/kobuk-intel-graphics.asc] https://ppa.launchpadcontent.net/kobuk-team/intel-graphics/ubuntu resolute main' \
+      > /etc/apt/sources.list.d/intel-graphics.list; \
+    apt-get -o APT::Update::Error-Mode=any update; \
+    apt-get install -y --no-install-recommends \
+      cmake g++ ninja-build "intel-oneapi-compiler-dpcpp-cpp-2026.2=${ONEAPI_VERSION}" \
+      libze1 libze-intel-gpu1 intel-ocloc; \
+    apt-get clean; \
+    icpx --version
+
+FROM toolchain
+# The Level Zero adapter loads UMF, which in turn needs TCM's hwloc.
+ENV LD_LIBRARY_PATH="${LD_LIBRARY_PATH}:/opt/intel/oneapi/umf/latest/lib:/opt/intel/oneapi/tcm/latest/lib:/opt/intel/oneapi/tbb/latest/lib/intel64/gcc4.8"
+LABEL org.opencontainers.image.title="Project Maya Ling SYCL/XMX" \
+      org.opencontainers.image.source="https://github.com/mw00/project-maya" \
+      org.opencontainers.image.licenses="MIT"
+WORKDIR /opt/maya
+COPY CMakeLists.txt ./
+COPY cmake/sycl_backend.cmake cmake/
+COPY src/sycl/ src/sycl/
+RUN cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx -DMAYA_ENABLE_SYCL=ON \
+    && cmake --build build
+CMD ["/opt/maya/build/maya-xmx-smoke"]
