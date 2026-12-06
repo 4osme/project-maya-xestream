@@ -574,6 +574,68 @@ int main(int argc, char** argv) {
                 sycl::free(c_xve, queue);
                 sycl::free(c_xmx, queue);
             }
+            {
+                // 8-expert Grouped MoE M=1 INT4 benchmark (hidden=2048, inter=512)
+                constexpr std::size_t experts = 8;
+                constexpr std::size_t hidden = 2048;
+                constexpr std::size_t inter = 512;
+                auto gu_packed = xmx::pack_weights(
+                    std::vector<float>(inter * hidden, 0.01f), inter, hidden, xmx::Bits::i4);
+                auto dn_packed = xmx::pack_weights(
+                    std::vector<float>(hidden * inter, 0.01f), hidden, inter, xmx::Bits::i4);
+                const std::size_t gu_words = gu_packed.words.size();
+                const std::size_t dn_words = dn_packed.words.size();
+                const std::size_t gu_bytes = gu_words * sizeof(std::uint32_t);
+                const std::size_t dn_bytes = dn_words * sizeof(std::uint32_t);
+                auto* a_dev = sycl::malloc_device<xmx::Activation>(hidden, queue);
+                auto* mid_dev = sycl::malloc_device<xmx::Activation>(experts * inter, queue);
+                auto* out_dev = sycl::malloc_device<float>(experts * hidden, queue);
+                auto* gu_pool = sycl::malloc_device<std::uint32_t>(experts * 2 * gu_words, queue);
+                auto* dn_pool = sycl::malloc_device<std::uint32_t>(experts * dn_words, queue);
+                auto* swiglu_jobs = sycl::malloc_device<xmx::XveSwigluJob>(experts, queue);
+                auto* down_jobs = sycl::malloc_device<xmx::XveDownJob>(experts, queue);
+                queue.memset(a_dev, 0, hidden * sizeof(xmx::Activation)).wait();
+                queue.memset(gu_pool, 0, experts * 2 * gu_bytes).wait();
+                queue.memset(dn_pool, 0, experts * dn_bytes).wait();
+                std::vector<xmx::XveSwigluJob> h_s(experts);
+                std::vector<xmx::XveDownJob> h_d(experts);
+                for (std::size_t e = 0; e < experts; ++e) {
+                    const auto* g_ptr = gu_pool + (2 * e) * gu_words;
+                    const auto* u_ptr = gu_pool + (2 * e + 1) * gu_words;
+                    const auto* d_ptr = dn_pool + e * dn_words;
+                    h_s[e] = {g_ptr, u_ptr, 0, e};
+                    h_d[e] = {d_ptr, out_dev + e * hidden, e};
+                }
+                queue.memcpy(swiglu_jobs, h_s.data(), experts * sizeof(xmx::XveSwigluJob)).wait();
+                queue.memcpy(down_jobs, h_d.data(), experts * sizeof(xmx::XveDownJob)).wait();
+                for (int i = 0; i < 10; ++i) {
+                    auto fe = xmx::fused_swiglu_xve_gemv_dev(
+                        queue, xmx::Bits::i4, 1, inter, hidden, swiglu_jobs, experts, a_dev, mid_dev);
+                    xmx::multiply_indirect_xve_gemv_dev(
+                        queue, xmx::Bits::i4, 1, hidden, inter, down_jobs, experts, mid_dev, {fe}).wait();
+                }
+                const int iters = 100;
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < iters; ++i) {
+                    auto fe = xmx::fused_swiglu_xve_gemv_dev(
+                        queue, xmx::Bits::i4, 1, inter, hidden, swiglu_jobs, experts, a_dev, mid_dev);
+                    xmx::multiply_indirect_xve_gemv_dev(
+                        queue, xmx::Bits::i4, 1, hidden, inter, down_jobs, experts, mid_dev, {fe}).wait();
+                }
+                const auto t1 = std::chrono::steady_clock::now();
+                const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+                const double total_bytes = static_cast<double>(experts) * (2 * gu_bytes + dn_bytes);
+                const double bw = total_bytes / (ms * 1e6);
+                std::cout << "[BENCH] MoE-8x INT4 M=1 (2048<->512): "
+                          << ms << " ms (" << bw << " GB/s)\n";
+                sycl::free(a_dev, queue);
+                sycl::free(mid_dev, queue);
+                sycl::free(out_dev, queue);
+                sycl::free(gu_pool, queue);
+                sycl::free(dn_pool, queue);
+                sycl::free(swiglu_jobs, queue);
+                sycl::free(down_jobs, queue);
+            }
             return 0;
         }
         shared_integer_input(queue, xmx::Dot::integer);
