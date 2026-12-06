@@ -1,0 +1,43 @@
+services:
+  maya-qwen4-xmx:
+    image: localhost/maya-arc-xmx:latest
+    container_name: maya-qwen4-xmx
+    restart: unless-stopped
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render
+    ipc: host
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      # level_zero:gpu = all Arc GPUs (e.g. B70 + B580); level_zero:0 = single B70
+      ONEAPI_DEVICE_SELECTOR: "level_zero:gpu"
+      MAYA_PLE_THREADS: "16"
+    volumes:
+      # Mount your chosen Qwen4 XMX pack (w4a8 / w4w8a8 / w8a8) read-only
+      - /models/qwen4-35b-a3b-xmx-w4w8a8:/pack:ro
+      - ./serve:/opt/maya/serve:ro
+    # AOT-compiled for Battlemage (bmg-g21, bmg-g31) inside Containerfile.sycl
+    command:
+      - /opt/maya/build/maya-qwen4-sycl
+      - --pack
+      - /pack
+      - --gpus
+      - "0,1"
+      - --layers-per-gpu
+      - "34,6"
+      - --context
+      - "1048576"
+      - --prefill-batch
+      - "2048"
+      - --xmx-dot
+      - subbyte
+      - --mtp
+      - --mtp-quant
+      - w4
+      - --mtp-steps
+      - "2"
+      - --ple-ram
+      - --eval-stdin
