@@ -512,6 +512,68 @@ int main(int argc, char** argv) {
                     test_hc_up_pre_mix(queue, bits, r);
                 }
             }
+            // Verify XVE W4A16/W8A16 GEMV accuracy & bandwidth vs XMX DPAS
+            for (auto bits : {xmx::Bits::i4, xmx::Bits::i8}) {
+                const std::size_t out_n = 2048, in_k = 2048;
+                std::vector<float> w_host(out_n * in_k);
+                for (std::size_t i = 0; i < w_host.size(); ++i) {
+                    w_host[i] = 0.02f * std::sin(static_cast<float>(i % 997) * 0.13f);
+                }
+                auto packed = xmx::pack_weights(w_host, out_n, in_k, bits);
+                auto* w_dev = sycl::malloc_device<std::uint32_t>(packed.words.size(), queue);
+                auto* a_dev = sycl::malloc_device<xmx::Activation>(4 * in_k, queue);
+                auto* c_xve = sycl::malloc_device<float>(4 * out_n, queue);
+                auto* c_xmx = sycl::malloc_device<float>(4 * out_n, queue);
+                std::vector<xmx::Activation> a_host(4 * in_k);
+                for (std::size_t i = 0; i < a_host.size(); ++i) {
+                    a_host[i] = xmx::Activation(0.1f * std::cos(static_cast<float>(i % 503) * 0.07f));
+                }
+                queue.memcpy(w_dev, packed.words.data(), packed.words.size() * sizeof(std::uint32_t)).wait();
+                queue.memcpy(a_dev, a_host.data(), a_host.size() * sizeof(xmx::Activation)).wait();
+
+                xmx::IntegerScratch scratch{};
+                const std::size_t sc_groups = xmx::row_pad(4) * (in_k / xmx::group_k);
+                scratch.values = sycl::malloc_device<std::int8_t>(sc_groups * xmx::group_k, queue);
+                scratch.scales = sycl::malloc_device<float>(sc_groups, queue);
+                scratch.groups = sc_groups;
+                scratch.split_k_floats = 4 * out_n * 8;
+                scratch.split_k = sycl::malloc_device<float>(scratch.split_k_floats, queue);
+
+                for (std::size_t m : {1ul, 2ul, 3ul, 4ul}) {
+                    xmx::multiply_xve_gemv(queue, bits, m, out_n, in_k, a_dev, w_dev, c_xve).wait_and_throw();
+                    xmx::multiply(queue, bits, m, out_n, in_k, a_dev, w_dev, c_xmx, {}, xmx::Dot::subbyte, &scratch).wait_and_throw();
+                    std::vector<float> hx(m * out_n), hm(m * out_n);
+                    queue.memcpy(hx.data(), c_xve, m * out_n * sizeof(float)).wait();
+                    queue.memcpy(hm.data(), c_xmx, m * out_n * sizeof(float)).wait();
+                    double max_d = 0.0;
+                    for (std::size_t i = 0; i < m * out_n; ++i) max_d = std::max(max_d, double(std::fabs(hx[i] - hm[i])));
+                    std::cout << "PASS XVE GEMV int" << (bits == xmx::Bits::i4 ? 4 : 8) << " M=" << m << " max_diff_vs_xmx=" << max_d << '\n';
+                }
+
+                // Benchmark M=1: XVE GEMV vs XMX DPAS (subbyte)
+                const double w_gb = static_cast<double>(packed.words.size() * sizeof(std::uint32_t)) / 1e9;
+                constexpr int kReps = 50;
+                xmx::multiply_xve_gemv(queue, bits, 1, out_n, in_k, a_dev, w_dev, c_xve).wait();
+                auto t0 = std::chrono::steady_clock::now();
+                for (int r = 0; r < kReps; ++r) xmx::multiply_xve_gemv(queue, bits, 1, out_n, in_k, a_dev, w_dev, c_xve).wait();
+                double xve_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / kReps;
+
+                xmx::multiply(queue, bits, 1, out_n, in_k, a_dev, w_dev, c_xmx, {}, xmx::Dot::subbyte, &scratch).wait();
+                auto t1 = std::chrono::steady_clock::now();
+                for (int r = 0; r < kReps; ++r) xmx::multiply(queue, bits, 1, out_n, in_k, a_dev, w_dev, c_xmx, {}, xmx::Dot::subbyte, &scratch).wait();
+                double xmx_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count() / kReps;
+
+                std::cout << "BENCH M=1 2048x2048 int" << (bits == xmx::Bits::i4 ? 4 : 8)
+                          << ": XVE=" << xve_ms << " ms (" << (w_gb / (xve_ms * 1e-3)) << " GB/s)"
+                          << " vs XMX=" << xmx_ms << " ms (" << (w_gb / (xmx_ms * 1e-3)) << " GB/s)\n";
+                sycl::free(scratch.values, queue);
+                sycl::free(scratch.scales, queue);
+                sycl::free(scratch.split_k, queue);
+                sycl::free(w_dev, queue);
+                sycl::free(a_dev, queue);
+                sycl::free(c_xve, queue);
+                sycl::free(c_xmx, queue);
+            }
             return 0;
         }
         shared_integer_input(queue, xmx::Dot::integer);

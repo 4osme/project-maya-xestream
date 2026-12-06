@@ -154,6 +154,7 @@ void help() {
         "  --hot-profile FILE      calibrated 'layer expert count' rows for hot expert pinning\n"
         "  --hot-per-layer N       upper limit on VRAM-resident experts per layer (default: 256)\n"
         "  --no-ragged-experts     disable grouping unequal prefill expert rows by DPAS M tile\n"
+        "  --xve-decode            use XVE W4A16/W8A16 GEMV for decode projections (rows <= 4)\n"
         "  --host-staged           disable PCIe peer access between GPUs\n"
         "  env MAYA_PLE_THREADS=N  N-gram SSD read threads (default 4x cores, clamped to 8..32)\n";
 }
@@ -187,6 +188,7 @@ int main(int argc, char** argv) try {
         if (arg == "--mixed-projections") { settings.mixed_projections = true; continue; }
         if (arg == "--allow-ram-offload") { settings.allow_ram_offload = true; continue; }
         if (arg == "--no-ragged-experts") { settings.ragged_experts = false; continue; }
+        if (arg == "--xve-decode") { settings.xve_decode = true; continue; }
         if (i + 1 == argc) throw std::invalid_argument("missing value for " + std::string(arg));
         const std::string_view val(argv[++i]);
         if (arg == "--pack") pack = val;

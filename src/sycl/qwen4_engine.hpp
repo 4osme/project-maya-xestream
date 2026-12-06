@@ -37,6 +37,7 @@ struct Settings {
     std::string cpu_cold_experts = "auto";   // cold expert execution: auto (PCIe vs CPU AVX-VNNI cost model), on, off
     bool coalesce_cold_dma = true;           // merge cold expert gate/up/down into 1 transfer
     bool ragged_experts = true;              // group unequal prefill expert row counts by DPAS M tile
+    bool xve_decode = false;                 // use XVE W4A16/W8A16 GEMV for decode (rows <= 4)
     bool enable_mtp = true;
     std::string mtp_quant = "bf16";          // MTP sidecar precision: bf16, w8, w4, or auto
     std::size_t mtp_steps = 2;               // autoregressive MTP draft tokens per verify step (1-3)

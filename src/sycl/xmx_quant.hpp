@@ -183,4 +183,37 @@ sycl::event hc_up_pre_mix_quant(sycl::queue& queue, Bits bits, std::size_t rows,
                                 const IntegerScratch& in_scratch, IntegerScratch& out_scratch,
                                 const std::vector<sycl::event>& deps = {});
 
+// Decode-optimized XVE (SIMD16) bandwidth-bound W4A16 / W8A16 GEMV for small M (1..4).
+// Reads existing packed INT4/INT8 tiles directly with BF16 activations (skips DPAS & int8 quantization).
+sycl::event multiply_xve_gemv(sycl::queue& queue, Bits bits, std::size_t rows,
+                              std::size_t outputs, std::size_t inputs,
+                              const Activation* a, const std::uint32_t* b, float* c,
+                              const std::vector<sycl::event>& deps = {});
+
+struct XveSwigluJob {
+    const std::uint32_t* gate_weights;
+    const std::uint32_t* up_weights;
+    std::size_t input_slot = 0;
+    std::size_t output_slot = 0;
+};
+
+struct XveDownJob {
+    const std::uint32_t* down_weights;
+    float* output;
+    std::size_t input_slot = 0;
+};
+
+// Grouped MoE Gate+Up+SwiGLU (writes FP32/BF16 intermediate to `mid_bf`) and Down GEMV in 1 kernel each.
+sycl::event fused_swiglu_xve_gemv_dev(
+    sycl::queue& queue, Bits bits, std::size_t rows, std::size_t intermediate,
+    std::size_t inputs, const XveSwigluJob* jobs_dev, std::size_t job_count,
+    const Activation* a_slots, Activation* mid_bf_slots,
+    const std::vector<sycl::event>& deps = {});
+
+sycl::event multiply_indirect_xve_gemv_dev(
+    sycl::queue& queue, Bits bits, std::size_t rows, std::size_t outputs,
+    std::size_t inputs, const XveDownJob* jobs_dev, std::size_t job_count,
+    const Activation* mid_bf_slots,
+    const std::vector<sycl::event>& deps = {});
+
 } // namespace maya::xmx

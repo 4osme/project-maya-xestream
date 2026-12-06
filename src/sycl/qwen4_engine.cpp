@@ -1254,20 +1254,29 @@ struct Engine::Impl {
                                Projection down_p, Projection up_p, const Events& deps,
                                bool fuse_post = false) {
         const bool use_quant = lane.dot != xmx::Dot::bf16;
+        const bool use_xve = settings.xve_decode && (rows <= 4) && (lane.dot == xmx::Dot::subbyte) &&
+                             (down_p.bits == xmx::Bits::i4 || down_p.bits == xmx::Bits::i8);
         auto n = rmsnorm_and_quantize(lane.compute, hc_width, lane.streams, norm_w,
-                                      lane.hc_fp, lane.hc_bf, use_quant ? &lane.integer : nullptr,
+                                      lane.hc_fp, lane.hc_bf, (use_quant && !use_xve) ? &lane.integer : nullptr,
                                       rows, deps, true, hidden,
                                       fuse_post ? lane.streams : nullptr,
                                       fuse_post ? lane.branch_out : nullptr,
                                       fuse_post ? lane.branch_scale : nullptr);
-        auto down = use_quant
+        auto down = use_xve
+            ? xmx::multiply_xve_gemv(lane.compute, down_p.bits, rows, hc_lowrank, hc_width,
+                                     lane.hc_bf, down_p.packed, lane.hc_mid, {n})
+            : use_quant
             ? xmx::multiply_prepared(lane.compute, down_p.bits, 1, rows, hc_lowrank, hc_width,
                                      down_p.packed, lane.hc_mid, rows * hc_lowrank, {n},
                                      lane.dot, lane.integer)
             : xmx::multiply(lane.compute, down_p.bits, rows, hc_lowrank, hc_width,
                             lane.hc_bf, down_p.packed, lane.hc_mid, {n}, xmx::Dot::bf16, nullptr);
-        if (use_quant) lane.integer.busy = down;
+        if (use_quant && !use_xve) lane.integer.busy = down;
         auto act = hc_silu_div_bf16(lane.compute, lane.hc_mid, lane.hc_mid_bf, rows * hc_lowrank, {down});
+        if (use_xve && (up_p.bits == xmx::Bits::i4 || up_p.bits == xmx::Bits::i8)) {
+            return xmx::multiply_xve_gemv(lane.compute, up_p.bits, rows, hc_width, hc_lowrank,
+                                          lane.hc_mid_bf, up_p.packed, lane.hc_delta, {act});
+        }
         return xmx::multiply(lane.compute, up_p.bits, rows, hc_width, hc_lowrank,
                              lane.hc_mid_bf, up_p.packed, lane.hc_delta, {act},
                              lane.dot, use_quant ? &lane.integer : nullptr);
@@ -1836,7 +1845,8 @@ struct Engine::Impl {
 
                 const bool use_quant = lane.dot != xmx::Dot::bf16;
                 sycl::event prep_a;
-                if (use_quant && settings.fused_hc) {
+                const bool use_xve_attn = settings.xve_decode && (rows <= 4) && (lane.dot == xmx::Dot::subbyte);
+                if (use_quant && settings.fused_hc && !use_xve_attn) {
                     prep_a = run_hc_fused(lane, rows, fp(w, m.hc_attn.norm),
                                           proj(m.hc_attn.down, w.fixed.at(m.hc_attn.down)),
                                           proj(m.hc_attn.up, w.fixed.at(m.hc_attn.up)),
@@ -1848,7 +1858,7 @@ struct Engine::Impl {
                                                      proj(m.hc_attn.up, w.fixed.at(m.hc_attn.up)), deps, pending_post);
                     prep_a = hc_pre_mix(lane.compute, rows, lane.hc_fp, lane.hc_delta,
                                         fp(w, m.hc_attn.inject), lane.x, lane.branch_scale, {hc_a_delta},
-                                        lane.norm, use_quant ? &lane.integer : nullptr);
+                                        lane.norm, (use_quant && !use_xve_attn) ? &lane.integer : nullptr);
                 }
                 pending_post = false;
                 mark({prep_a}, pb.hc_attn_ms, t0);
@@ -1857,6 +1867,10 @@ struct Engine::Impl {
                     const auto p = proj(t, w.fixed.at(t));
                     Events pdeps{prep_a};
                     if (extra_dep) pdeps.push_back(*extra_dep);
+                    if (use_xve_attn && (p.bits == xmx::Bits::i4 || p.bits == xmx::Bits::i8)) {
+                        return xmx::multiply_xve_gemv(lane.compute, p.bits, rows, t->outputs, t->inputs,
+                                                      lane.norm, p.packed, out, pdeps);
+                    }
                     if (use_quant) {
                         return xmx::multiply_prepared(lane.compute, p.bits, 1, rows, t->outputs, t->inputs,
                                                       p.packed, out, rows * t->outputs, pdeps, lane.dot, lane.integer);
@@ -1992,7 +2006,8 @@ struct Engine::Impl {
                 }
 
                 sycl::event prep_m;
-                if (use_quant && settings.fused_hc) {
+                const bool use_xve_mlp = settings.xve_decode && (rows <= 4) && (lane.dot == xmx::Dot::subbyte);
+                if (use_quant && settings.fused_hc && !use_xve_mlp) {
                     const bool need_norm_bf = !(gpu_decode_moe || rows == 1 || direct_prefill_q);
                     prep_m = run_hc_fused(lane, rows, fp(w, m.hc_mlp.norm),
                                           proj(m.hc_mlp.down, w.fixed.at(m.hc_mlp.down)),
