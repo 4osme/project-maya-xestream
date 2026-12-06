@@ -12,13 +12,14 @@
 
 namespace maya::qwen4 {
 
-// 1-layer BF16 Multi-Token Prediction (MTP) module running on Battlemage XMX.
-// Loaded from <pack>/mtp_bf16.{bin,json}; safely inactive if sidecar is absent.
+// 1-layer Multi-Token Prediction (MTP) module running on Battlemage XMX.
+// Supports BF16 (mtp_bf16) and quantized XMX int8/int4 routed experts (mtp_w8 / mtp_w4).
 class MtpModule {
 public:
     MtpModule(sycl::queue& compute_q, sycl::queue& copy_q,
               const std::filesystem::path& pack_dir, std::size_t context,
-              std::size_t sequences, std::size_t max_batch = 128);
+              std::size_t sequences, std::size_t max_batch = 128,
+              const std::string& quant_mode = "bf16");
     ~MtpModule();
     MtpModule(const MtpModule&) = delete;
     MtpModule& operator=(const MtpModule&) = delete;

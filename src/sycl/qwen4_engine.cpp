@@ -5,6 +5,8 @@
 #include "ling_route_map.hpp"
 
 #include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -190,17 +192,22 @@ Schema describe(const Pack& pack, std::size_t layer, bool mixed) {
     return l;
 }
 
-// On-demand SSD streaming reader for ple_ngram.bin + ple_ngram.json (never loads 41GB into RAM)
+// On-demand SSD streaming or DRAM-resident mmap reader for ple_ngram.bin + ple_ngram.json
 class PleSsdReader {
 public:
     PleSsdReader() = default;
     ~PleSsdReader() {
+        if (mapped_) {
+            ::munmap(const_cast<std::byte*>(mapped_), file_size_);
+            mapped_ = nullptr;
+            file_size_ = 0;
+        }
         if (fd_ >= 0) ::close(fd_);
     }
     PleSsdReader(const PleSsdReader&) = delete;
     PleSsdReader& operator=(const PleSsdReader&) = delete;
 
-    bool open_dir(const std::filesystem::path& dir) {
+    bool open_dir(const std::filesystem::path& dir, bool ram_mode = false) {
         const auto json_path = dir / "ple_ngram.json";
         const auto bin_path = dir / "ple_ngram.bin";
         if (!std::filesystem::is_regular_file(json_path) || !std::filesystem::is_regular_file(bin_path)) {
@@ -236,10 +243,22 @@ public:
         if (fd_ < 0) {
             throw std::runtime_error("failed to open ple_ngram.bin: " + std::string(std::strerror(errno)));
         }
+        if (ram_mode) {
+            struct stat st{};
+            if (::fstat(fd_, &st) == 0 && st.st_size > 0) {
+                void* addr = ::mmap(nullptr, static_cast<std::size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd_, 0);
+                if (addr != MAP_FAILED) {
+                    mapped_ = static_cast<const std::byte*>(addr);
+                    file_size_ = static_cast<std::size_t>(st.st_size);
+                    ::madvise(addr, file_size_, MADV_WILLNEED);
+                }
+            }
+        }
         return true;
     }
 
     bool active() const { return fd_ >= 0; }
+    bool ram_resident() const { return mapped_ != nullptr; }
 
     // One 256-byte pread per (token, head) - a cold chunk would otherwise wait 16 x rows times the
     // device latency on the calling thread. The token chain is sequential, the reads are not, so the
@@ -282,9 +301,27 @@ public:
             }
         }
 
-        const std::size_t threads = read_threads(items);
+        const std::size_t threads = mapped_
+            ? (items < 256 ? 1 : std::min<std::size_t>(std::max(1u, std::thread::hardware_concurrency()), 8))
+            : read_threads(items);
         std::atomic<bool> failed{false};
         auto worker = [&](std::size_t first, std::size_t last) {
+            if (mapped_) {
+                for (std::size_t i = first; i < last; ++i) {
+                    const auto off = static_cast<std::size_t>(offsets[i]);
+                    if (off + ple_head_dim * sizeof(std::uint16_t) > file_size_) {
+                        failed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    const auto* bf_row = reinterpret_cast<const std::uint16_t*>(mapped_ + off);
+                    float* out_row = dst_fp32 + i * ple_head_dim;
+                    for (std::size_t d = 0; d < ple_head_dim; ++d) {
+                        const std::uint32_t bits = static_cast<std::uint32_t>(bf_row[d]) << 16;
+                        out_row[d] = std::bit_cast<float>(bits);
+                    }
+                }
+                return;
+            }
             std::array<std::uint16_t, ple_head_dim> bf_row{};
             for (std::size_t i = first; i < last; ++i) {
                 const ssize_t got = ::pread(fd_, bf_row.data(), bf_row.size() * sizeof(std::uint16_t), offsets[i]);
@@ -385,6 +422,8 @@ private:
     }
 
     int fd_ = -1;
+    const std::byte* mapped_ = nullptr;
+    std::size_t file_size_ = 0;
     std::vector<std::int64_t> multipliers_, head_offsets_, head_vocab_;
     std::vector<std::uint64_t> shard_offsets_, shard_rows_, shard_row_prefix_;
 };
@@ -757,8 +796,9 @@ struct Engine::Impl {
         }
 
         const auto ple_dir = s.ple_path.empty() ? root : s.ple_path;
-        if (ple_reader.open_dir(ple_dir)) {
-            std::cerr << "Qwen4 PLE SSD streaming enabled from " << ple_dir << '\n';
+        if (ple_reader.open_dir(ple_dir, s.ple_ram)) {
+            std::cerr << "Qwen4 PLE " << (ple_reader.ram_resident() ? "DRAM mmap" : "SSD streaming")
+                      << " enabled from " << ple_dir << '\n';
         } else {
             std::cerr << "Qwen4 ple_ngram.json not found in " << ple_dir << "; skipping PLE N-gram SSD lookup\n";
         }
@@ -980,7 +1020,8 @@ struct Engine::Impl {
         }
         if (s.enable_mtp) {
             auto& last = *lanes.back();
-            mtp = std::make_unique<MtpModule>(last.compute, last.copy, root, s.context, s.sequences, s.prefill_batch);
+            mtp = std::make_unique<MtpModule>(last.compute, last.copy, root, s.context, s.sequences,
+                                              s.prefill_batch, s.mtp_quant);
             if (mtp->active()) {
                 const auto ms0 = last.vram.allocated();
                 mtp_emb_dev = last.vram.alloc<float>(s.prefill_batch * hidden);
@@ -2038,17 +2079,50 @@ struct Engine::Impl {
 
             if (d + 1 < lanes.size()) {
                 auto& next = *lanes[d + 1];
-                const auto act_bytes = rows * hc_width * sizeof(float);
                 const auto [out_h, in_h] = boundary[d];
-                if (!out_h) {
-                    deps.front().wait_and_throw();
-                    deps = {next.copy.memcpy(next.streams, lane.streams, act_bytes)};
-                    stats.boundary_bytes += act_bytes;
+                if (settings.boundary_bf16 && rows >= 16) {
+                    const std::size_t count = rows * hc_width;
+                    const std::size_t bf_bytes = count * sizeof(xmx::Activation);
+                    const float* src_fp = lane.streams;
+                    xmx::Activation* src_bf = lane.hc_bf;
+                    auto pack_ev = lane.compute.submit([&](sycl::handler& h) {
+                        h.depends_on(deps);
+                        h.parallel_for(sycl::range<1>(count), [=](sycl::id<1> i) {
+                            src_bf[i] = xmx::Activation(src_fp[i]);
+                        });
+                    });
+                    sycl::event xfer_ev;
+                    if (!out_h) {
+                        pack_ev.wait_and_throw();
+                        xfer_ev = next.copy.memcpy(next.hc_bf, lane.hc_bf, bf_bytes);
+                        stats.boundary_bytes += bf_bytes;
+                    } else {
+                        lane.copy.memcpy(out_h, lane.hc_bf, bf_bytes, pack_ev).wait_and_throw();
+                        std::memcpy(in_h, out_h, bf_bytes);
+                        xfer_ev = next.copy.memcpy(next.hc_bf, in_h, bf_bytes);
+                        stats.boundary_bytes += 2 * bf_bytes;
+                    }
+                    const xmx::Activation* dst_bf = next.hc_bf;
+                    float* dst_fp = next.streams;
+                    auto unpack_ev = next.compute.submit([&](sycl::handler& h) {
+                        h.depends_on(xfer_ev);
+                        h.parallel_for(sycl::range<1>(count), [=](sycl::id<1> i) {
+                            dst_fp[i] = static_cast<float>(dst_bf[i]);
+                        });
+                    });
+                    deps = {unpack_ev};
                 } else {
-                    lane.copy.memcpy(out_h, lane.streams, act_bytes, deps).wait_and_throw();
-                    std::memcpy(in_h, out_h, act_bytes);
-                    deps = {next.copy.memcpy(next.streams, in_h, act_bytes)};
-                    stats.boundary_bytes += 2 * act_bytes;
+                    const auto act_bytes = rows * hc_width * sizeof(float);
+                    if (!out_h) {
+                        deps.front().wait_and_throw();
+                        deps = {next.copy.memcpy(next.streams, lane.streams, act_bytes)};
+                        stats.boundary_bytes += act_bytes;
+                    } else {
+                        lane.copy.memcpy(out_h, lane.streams, act_bytes, deps).wait_and_throw();
+                        std::memcpy(in_h, out_h, act_bytes);
+                        deps = {next.copy.memcpy(next.streams, in_h, act_bytes)};
+                        stats.boundary_bytes += 2 * act_bytes;
+                    }
                 }
                 mark(deps, pb.boundary_ms, t0);
             }

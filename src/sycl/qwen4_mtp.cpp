@@ -49,6 +49,21 @@ struct HcWeights {
     float* inject{};
 };
 
+struct MtpGpuExpert {
+    const std::uint32_t* gate{};
+    const std::uint32_t* up{};
+    const std::uint32_t* down{};
+};
+
+std::uint32_t* upload_raw_words(sycl::queue& q, std::vector<void*>& owned,
+                                const std::byte* src, std::size_t nbytes,
+                                std::size_t* bytes_out = nullptr) {
+    const std::size_t words = (nbytes + sizeof(std::uint32_t) - 1) / sizeof(std::uint32_t);
+    auto* dst = alloc_dev<std::uint32_t>(q, owned, words, bytes_out);
+    q.memcpy(dst, src, nbytes).wait_and_throw();
+    return dst;
+}
+
 } // namespace
 
 struct MtpModule::Impl {
@@ -75,6 +90,13 @@ struct MtpModule::Impl {
     float *router{}, *shared_gate{};
     std::array<std::uint32_t*, 3> shared{};
     std::vector<std::array<std::uint32_t*, 3>> experts;
+    bool quant_experts = false;
+    xmx::Bits expert_quant_bits = xmx::Bits::bf16;
+    MtpGpuExpert* gpu_experts_dev{};
+    xmx::IntegerScratch in_int_scratch{};
+    xmx::IntegerScratch down_int_scratch{};
+    xmx::FusedSwigluJob* fused_jobs_dev{};
+    xmx::PreparedJob* down_jobs_dev{};
 
     // Per-sequence QSA Q8_0 cache
     std::vector<QsaCache> caches;
@@ -94,11 +116,31 @@ struct MtpModule::Impl {
     std::array<ExpertScratch, routes + 1> exp_scratch{};
 
     Impl(sycl::queue& comp, sycl::queue& cp, const std::filesystem::path& pack_dir,
-         std::size_t ctx, std::size_t seqs, std::size_t batch)
+         std::size_t ctx, std::size_t seqs, std::size_t batch, const std::string& quant_mode)
         : compute(comp), copy(cp), context(ctx), sequences(seqs), max_batch(std::max<std::size_t>(1, batch)) {
         Bf16Sidecar sc;
-        if (!sc.open(pack_dir, "mtp_bf16")) {
-            return;
+        std::string loaded_stem;
+        auto try_open = [&](const std::string& stem) {
+            if (sc.open(pack_dir, stem)) {
+                loaded_stem = stem;
+                return true;
+            }
+            return false;
+        };
+        if (quant_mode == "auto") {
+            if (!try_open("mtp_w4") && !try_open("mtp_w8") && !try_open("mtp_bf16")) return;
+        } else if (quant_mode == "w4") {
+            if (!try_open("mtp_w4")) {
+                throw std::runtime_error("requested --mtp-quant w4 but mtp_w4.{bin,json} not found in " + pack_dir.string());
+            }
+        } else if (quant_mode == "w8") {
+            if (!try_open("mtp_w8")) {
+                throw std::runtime_error("requested --mtp-quant w8 but mtp_w8.{bin,json} not found in " + pack_dir.string());
+            }
+        } else if (quant_mode == "bf16" || quant_mode.empty()) {
+            if (!try_open("mtp_bf16")) return;
+        } else {
+            throw std::invalid_argument("unknown --mtp-quant mode: " + quant_mode + " (expected bf16, w8, w4, or auto)");
         }
         auto load_hc = [&](const std::string& pfx, bool has_inject) {
             HcWeights w;
@@ -139,16 +181,35 @@ struct MtpModule::Impl {
         shared[1] = upload_vnni(compute, owned, sc.pack_vnni_2d(l0 + "mlp.shared_expert.up_proj.weight", shared_intermediate, hidden), &mem.weights);
         shared[2] = upload_vnni(compute, owned, sc.pack_vnni_2d(l0 + "mlp.shared_expert.down_proj.weight", hidden, shared_intermediate), &mem.weights);
 
-        experts.resize(expert_count);
-        const std::string gu_name = l0 + "mlp.experts.gate_up_proj";
-        const std::string dn_name = l0 + "mlp.experts.down_proj";
-        for (std::size_t e = 0; e < expert_count; ++e) {
-            experts[e][0] = upload_vnni(compute, owned,
-                sc.pack_vnni_3d_slice(gu_name, e, 0, 2 * expert_intermediate, expert_intermediate, hidden), &mem.weights);
-            experts[e][1] = upload_vnni(compute, owned,
-                sc.pack_vnni_3d_slice(gu_name, e, expert_intermediate, 2 * expert_intermediate, expert_intermediate, hidden), &mem.weights);
-            experts[e][2] = upload_vnni(compute, owned,
-                sc.pack_vnni_3d_slice(dn_name, e, 0, hidden, hidden, expert_intermediate), &mem.weights);
+        const int qbits = sc.expert_bits();
+        if (qbits == 4 || qbits == 8) {
+            quant_experts = true;
+            expert_quant_bits = (qbits == 4) ? xmx::Bits::i4 : xmx::Bits::i8;
+            std::vector<MtpGpuExpert> host_tbl(expert_count);
+            for (std::size_t e = 0; e < expert_count; ++e) {
+                const auto& tg = sc.tensor("mtp.e." + std::to_string(e) + ".g");
+                const auto& tu = sc.tensor("mtp.e." + std::to_string(e) + ".u");
+                const auto& td = sc.tensor("mtp.e." + std::to_string(e) + ".d");
+                host_tbl[e] = {
+                    upload_raw_words(compute, owned, sc.raw_bytes(tg), tg.nbytes, &mem.weights),
+                    upload_raw_words(compute, owned, sc.raw_bytes(tu), tu.nbytes, &mem.weights),
+                    upload_raw_words(compute, owned, sc.raw_bytes(td), td.nbytes, &mem.weights),
+                };
+            }
+            gpu_experts_dev = alloc_dev<MtpGpuExpert>(compute, owned, expert_count, &mem.weights);
+            compute.memcpy(gpu_experts_dev, host_tbl.data(), expert_count * sizeof(MtpGpuExpert)).wait_and_throw();
+        } else {
+            experts.resize(expert_count);
+            const std::string gu_name = l0 + "mlp.experts.gate_up_proj";
+            const std::string dn_name = l0 + "mlp.experts.down_proj";
+            for (std::size_t e = 0; e < expert_count; ++e) {
+                experts[e][0] = upload_vnni(compute, owned,
+                    sc.pack_vnni_3d_slice(gu_name, e, 0, 2 * expert_intermediate, expert_intermediate, hidden), &mem.weights);
+                experts[e][1] = upload_vnni(compute, owned,
+                    sc.pack_vnni_3d_slice(gu_name, e, expert_intermediate, 2 * expert_intermediate, expert_intermediate, hidden), &mem.weights);
+                experts[e][2] = upload_vnni(compute, owned,
+                    sc.pack_vnni_3d_slice(dn_name, e, 0, hidden, hidden, expert_intermediate), &mem.weights);
+            }
         }
         sc.release();
 
@@ -207,8 +268,29 @@ struct MtpModule::Impl {
                 alloc_dev<xmx::Activation>(compute, owned, expert_intermediate, &mem.scratch),
             };
         }
+        if (quant_experts) {
+            const std::size_t in_groups = hidden / xmx::group_k;
+            in_int_scratch.values = alloc_dev<std::int8_t>(compute, owned, in_groups * xmx::group_k, &mem.scratch);
+            in_int_scratch.scales = alloc_dev<float>(compute, owned, in_groups, &mem.scratch);
+            in_int_scratch.groups = in_groups;
+
+            const std::size_t down_groups = routes * (expert_intermediate / xmx::group_k);
+            down_int_scratch.values = alloc_dev<std::int8_t>(compute, owned, down_groups * xmx::group_k, &mem.scratch);
+            down_int_scratch.scales = alloc_dev<float>(compute, owned, down_groups, &mem.scratch);
+            down_int_scratch.groups = down_groups;
+            down_int_scratch.split_k_floats = routes * hidden * 8;
+            down_int_scratch.split_k = alloc_dev<float>(compute, owned, down_int_scratch.split_k_floats, &mem.scratch);
+
+            fused_jobs_dev = alloc_dev<xmx::FusedSwigluJob>(compute, owned, routes, &mem.scratch);
+            down_jobs_dev = alloc_dev<xmx::PreparedJob>(compute, owned, routes, &mem.scratch);
+        }
         enabled = true;
-        std::cerr << "Qwen4 MTP BF16 sidecar loaded (1 layer, 256 BF16 experts)\n";
+        if (quant_experts) {
+            std::cerr << "Qwen4 MTP XMX W" << qbits << " sidecar loaded (" << loaded_stem
+                      << ", 1 layer, 256 int" << qbits << " experts, zero-D2H)\n";
+        } else {
+            std::cerr << "Qwen4 MTP BF16 sidecar loaded (1 layer, 256 BF16 experts)\n";
+        }
     }
 
     ~Impl() {
@@ -293,13 +375,12 @@ struct MtpModule::Impl {
                                   qsa_split_out, qsa_split_ms);
         auto po = xmx::multiply_bf16(compute, 1, hidden, qsa_q_width, att_bf, o_proj, branch_out, {ctx});
 
-        // MTP Layer 0 MoE (BF16) with fused hc_post_mix -> hc_mlp and hc_pre_mix -> x_bf
+        // MTP Layer 0 MoE with fused hc_post_mix -> hc_mlp and hc_pre_mix -> x_bf
         auto hc_m = run_hc(hc_mlp, 1, {po}, true);
         auto pre_m = hc_pre_mix(compute, 1, hc_fp, hc_delta, hc_mlp.inject, x, branch_scale, {hc_m}, x_bf);
         auto rlog = router_logits(compute, 1, hidden, x, router, logits, {pre_m});
         auto rsel = select_experts(compute, 1, logits, selection, {rlog});
         auto sg = shared_gate_dot(compute, 1, hidden, x, shared_gate, shared_gate_out, {pre_m});
-        auto pick_ev = copy.memcpy(host_pick, selection, sizeof(Selection), rsel);
 
         auto bf16_exp = [](const std::array<std::uint32_t*, 3>& w) -> Expert {
             return {{xmx::Bits::bf16, w[0]}, {xmx::Bits::bf16, w[1]}, {xmx::Bits::bf16, w[2]}};
@@ -307,14 +388,43 @@ struct MtpModule::Impl {
         float* shared_out = expert_out + routes * hidden;
         Events ffn_done{expert_ffn(compute, bf16_exp(shared), 1, hidden, shared_intermediate,
                                    x_bf, exp_scratch[routes], shared_out, {pre_m}, xmx::Dot::bf16)};
-        pick_ev.wait_and_throw();
 
-        std::array<ExpertJob, routes> jobs{};
-        for (std::size_t slot = 0; slot < routes; ++slot) {
-            const auto e = host_pick[0].id[slot];
-            jobs[slot] = {bf16_exp(experts[e]), x_bf, exp_scratch[slot], expert_out + slot * hidden, 1};
+        if (quant_experts) {
+            auto qi = xmx::prepare_integer(compute, 1, hidden, x_bf, in_int_scratch, {pre_m});
+            const Selection* sel_ptr = selection;
+            const MtpGpuExpert* tbl = gpu_experts_dev;
+            auto* fjobs = fused_jobs_dev;
+            auto* djobs = down_jobs_dev;
+            float* exp_out_ptr = expert_out;
+            auto build_ev = compute.submit([&](sycl::handler& h) {
+                h.depends_on(rsel);
+                h.parallel_for(sycl::range<1>(routes), [=](sycl::id<1> idx_id) {
+                    const std::size_t s = idx_id[0];
+                    const std::uint32_t e = sel_ptr[0].id[s];
+                    const auto& ent = tbl[e];
+                    fjobs[s] = {ent.gate, ent.up, 0, s, 0.0f, 1};
+                    djobs[s] = {ent.down, exp_out_ptr + s * hidden, s, 1};
+                });
+            });
+            auto fe = xmx::fused_swiglu_quant_indirect_dev(
+                compute, expert_quant_bits, 1, expert_intermediate, hidden,
+                fused_jobs_dev, routes, in_int_scratch, down_int_scratch, true, {qi, build_ev});
+            auto de = xmx::multiply_indirect_prepared_dev(
+                compute, expert_quant_bits, 1, hidden, expert_intermediate,
+                down_jobs_dev, routes, down_int_scratch, {fe}, xmx::Dot::subbyte);
+            in_int_scratch.busy = fe;
+            down_int_scratch.busy = de;
+            ffn_done.push_back(de);
+        } else {
+            auto pick_ev = copy.memcpy(host_pick, selection, sizeof(Selection), rsel);
+            pick_ev.wait_and_throw();
+            std::array<ExpertJob, routes> jobs{};
+            for (std::size_t slot = 0; slot < routes; ++slot) {
+                const auto e = host_pick[0].id[slot];
+                jobs[slot] = {bf16_exp(experts[e]), x_bf, exp_scratch[slot], expert_out + slot * hidden, 1};
+            }
+            ffn_done.push_back(expert_ffn_batch(compute, jobs, 1, hidden, expert_intermediate, {pre_m}, xmx::Dot::bf16));
         }
-        ffn_done.push_back(expert_ffn_batch(compute, jobs, 1, hidden, expert_intermediate, {pre_m}, xmx::Dot::bf16));
         ffn_done.push_back(sg);
         auto comb = combine_experts(compute, 1, hidden, selection, expert_out,
                                     shared_out, shared_gate_out, branch_out, ffn_done);
@@ -325,8 +435,9 @@ struct MtpModule::Impl {
 
 MtpModule::MtpModule(sycl::queue& compute_q, sycl::queue& copy_q,
                      const std::filesystem::path& pack_dir, std::size_t context,
-                     std::size_t sequences, std::size_t max_batch)
-    : impl_(std::make_unique<Impl>(compute_q, copy_q, pack_dir, context, sequences, max_batch)) {}
+                     std::size_t sequences, std::size_t max_batch,
+                     const std::string& quant_mode)
+    : impl_(std::make_unique<Impl>(compute_q, copy_q, pack_dir, context, sequences, max_batch, quant_mode)) {}
 
 MtpModule::~MtpModule() = default;
 bool MtpModule::active() const noexcept { return impl_ && impl_->enabled; }

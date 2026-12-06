@@ -47,8 +47,11 @@ void help() {
         "  --layers-per-gpu N,N    contiguous layer split summing to 40 (e.g. 28,12 for B70+B580)\n"
         "  --vram-mib N,N          cap each GPU's VRAM budget in MiB\n"
         "  --ple-path DIR          directory containing ple_ngram.bin and ple_ngram.json (default: --pack)\n"
-        "  --mtp / --no-mtp        enable/disable BF16 MTP speculative decoding (default: --mtp)\n"
+        "  --ple-ram               mmap ple_ngram.bin into host DRAM (zero pread syscalls)\n"
+        "  --mtp / --no-mtp        enable/disable MTP speculative decoding (default: --mtp)\n"
+        "  --mtp-quant MODE        MTP sidecar precision: bf16 (default), w8, w4, or auto\n"
         "  --mtp-steps N           MTP speculative draft steps per verify, 1-3 (default: 2)\n"
+        "  --boundary-fp32         disable BF16 compression on multi-GPU prefill boundary transfers\n"
         "  --no-vision             disable loading vision_bf16 sidecar\n"
         "  --qsa-fp32-prefill      use FP32 reference prefill QSA (decode unchanged)\n"
         "  --gdn-fp32-prefill      use FP32 scalar prefill GDN (decode unchanged)\n"
@@ -81,6 +84,8 @@ int main(int argc, char** argv) try {
         if (arg == "--help" || arg == "-h") { help(); return 0; }
         if (arg == "--list-devices") { list = true; continue; }
         if (arg == "--host-staged") { settings.peer_access = false; continue; }
+        if (arg == "--ple-ram") { settings.ple_ram = true; continue; }
+        if (arg == "--boundary-fp32") { settings.boundary_bf16 = false; continue; }
         if (arg == "--mtp") { settings.enable_mtp = true; continue; }
         if (arg == "--no-mtp") { settings.enable_mtp = false; continue; }
         if (arg == "--qsa-fp32-prefill") { settings.qsa_xmx_prefill = false; continue; }
@@ -95,6 +100,7 @@ int main(int argc, char** argv) try {
         if (i + 1 == argc) throw std::invalid_argument("missing value for " + std::string(arg));
         const std::string_view val(argv[++i]);
         if (arg == "--pack") pack = val;
+        else if (arg == "--mtp-quant") settings.mtp_quant = std::string(val);
         else if (arg == "--mtp-steps") {
             const auto v = number(val);
             if (v < 1 || v > 3) throw std::invalid_argument("--mtp-steps must be 1..3");

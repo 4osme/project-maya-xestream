@@ -28,13 +28,16 @@ struct Settings {
     std::size_t hot_per_layer = expert_count;
     std::filesystem::path hot_profile;       // optional "layer expert count" lines for VRAM pinning
     std::filesystem::path ple_path;          // optional override for ple_ngram.{bin,json} directory
+    bool ple_ram = false;                    // mmap + MADV_WILLNEED ple_ngram.bin into host DRAM (zero pread syscalls)
     xmx::Dot dot = xmx::Dot::subbyte;        // Battlemage native int2/int4/int8 DPAS
     bool mixed_projections = false;          // allow int2/int4/int8 attention, HC, and shared FFN tensors
     bool peer_access = true;
+    bool boundary_bf16 = true;               // compress multi-GPU prefill boundary streams FP32->BF16 (halves PCIe traffic)
     bool allow_ram_offload = false;          // opt-in pinned host RAM cold-expert streaming (e.g. 12GB B580)
     bool coalesce_cold_dma = true;           // merge cold expert gate/up/down into 1 transfer
     bool ragged_experts = true;              // group unequal prefill expert row counts by DPAS M tile
     bool enable_mtp = true;
+    std::string mtp_quant = "bf16";          // MTP sidecar precision: bf16, w8, w4, or auto
     std::size_t mtp_steps = 2;               // autoregressive MTP draft tokens per verify step (1-3)
     bool trace_mtp = false;                  // trace speculative MTP tokens/logits
     bool profile = false;                    // collect per-phase GPU timing breakdown

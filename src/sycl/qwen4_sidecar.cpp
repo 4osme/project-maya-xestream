@@ -78,6 +78,7 @@ bool Bf16Sidecar::open(const std::filesystem::path& dir, std::string_view stem) 
     if (text.find("QWEN4_BF16_SIDECAR_V1") == std::string::npos) {
         throw std::runtime_error("unsupported BF16 sidecar format in " + json_path.string());
     }
+    expert_bits_ = static_cast<int>(extract_uint_field(text, "\"expert_bits\""));
 
     const auto arr_pos = text.find("\"tensors\"");
     if (arr_pos == std::string::npos) {
@@ -136,10 +137,14 @@ const SidecarTensor& Bf16Sidecar::tensor(std::string_view name) const {
 }
 
 const std::uint16_t* Bf16Sidecar::raw_bf16(const SidecarTensor& t) const {
+    return reinterpret_cast<const std::uint16_t*>(raw_bytes(t));
+}
+
+const std::byte* Bf16Sidecar::raw_bytes(const SidecarTensor& t) const {
     if (!mapped_ || t.offset > file_size_ || t.nbytes > file_size_ - t.offset) {
         throw std::runtime_error("BF16 sidecar tensor out of bounds: " + t.name);
     }
-    return reinterpret_cast<const std::uint16_t*>(mapped_ + t.offset);
+    return mapped_ + t.offset;
 }
 
 std::vector<float> Bf16Sidecar::decode_f32(std::string_view name, std::size_t expected_elems) const {

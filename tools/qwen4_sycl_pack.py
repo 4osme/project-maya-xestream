@@ -5,6 +5,7 @@ import argparse
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 import functools
+import hashlib
 import json
 import os
 import struct
@@ -86,12 +87,20 @@ def specs(expert_bits=4, hot_bits=4, hot=frozenset(), proj_bits=8, include_norm=
             yield weight("attn.dt_bias", "linear_attn.dt_bias", 1, GDN_V_HEADS, 0)
 
         if layer == PLE_LAYER:
-            yield weight("ple.conv", "ple.short_conv.conv.weight", PLE_WIDTH, PLE_CONV_TAPS, 0, transform="squeeze_conv")
+            yield weight("ple.conv",
+                         (hf + "ple.conv1d.weight", hf + "ple.short_conv.conv.weight"),
+                         PLE_WIDTH, PLE_CONV_TAPS, 0, transform="squeeze_conv")
             yield weight("ple.key", "ple.key_proj.weight", PLE_WIDTH, HIDDEN, proj_bits)
             yield weight("ple.value", "ple.value_proj.weight", HIDDEN, HIDDEN, proj_bits)
-            yield weight("ple.norm_conv", "ple.short_conv.norm.weight", 1, PLE_WIDTH, 0)
-            yield weight("ple.norm_key", "ple.key_norm.weight", 1, PLE_WIDTH, 0)
-            yield weight("ple.norm_query", "ple.query_norm.weight", 1, PLE_WIDTH, 0)
+            yield weight("ple.norm_conv",
+                         (hf + "ple.norm_conv.weight", hf + "ple.short_conv.norm.weight"),
+                         1, PLE_WIDTH, 0, transform="first_present")
+            yield weight("ple.norm_key",
+                         (hf + "ple.norm_key.weight", hf + "ple.key_norm.weight"),
+                         1, PLE_WIDTH, 0, transform="first_present")
+            yield weight("ple.norm_query",
+                         (hf + "ple.norm_query.weight", hf + "ple.query_norm.weight"),
+                         1, PLE_WIDTH, 0, transform="first_present")
 
         yield weight("router", "mlp.gate.weight", EXPERTS, HIDDEN, 0)
         yield weight("ff.g", "mlp.shared_expert.gate_proj.weight", SHARED_INTER, HIDDEN, proj_bits)
@@ -148,7 +157,8 @@ class Qwen4Checkpoint(Checkpoint):
                     return arr.reshape(spec.matrices, spec.rows, spec.cols)
             raise KeyError(f"none of {spec.source} found in checkpoint index")
         if spec.transform == "squeeze_conv":
-            arr = self.tensor(spec.source[0])
+            name = next((n for n in spec.source if n in self.index), spec.source[0])
+            arr = self.tensor(name)
             return arr.reshape(spec.matrices, spec.rows, spec.cols)
         if spec.transform.startswith(("exp_gate:", "exp_up:", "exp_down:")):
             kind, idx_s = spec.transform.split(":")
@@ -193,6 +203,62 @@ def export_bf16_sidecar(ckpt: Qwen4Checkpoint, output_dir: Path, stem: str, pref
             out.write(payload)
             meta.append({"name": name, "shape": shape, "offset": offset, "nbytes": len(payload)})
     json_path.write_text(json.dumps({"format": "QWEN4_BF16_SIDECAR_V1", "tensors": meta}, indent=2) + "\n")
+    return len(meta)
+
+
+def export_quant_mtp_sidecar(ckpt: Qwen4Checkpoint, output_dir: Path, bits: int, mse_clip: bool = True):
+    """Export self-contained MTP sidecar: BF16 non-routed tensors + native XMX int4/int8 routed experts."""
+    assert bits in (4, 8), f"unsupported MTP expert bits: {bits}"
+    stem = f"mtp_w{bits}"
+    prefix = "mtp."
+    gu_name = "mtp.layers.0.mlp.experts.gate_up_proj"
+    dn_name = "mtp.layers.0.mlp.experts.down_proj"
+    names = sorted(k for k in ckpt.index if k.startswith(prefix))
+    if not names:
+        return 0
+    bin_path = output_dir / f"{stem}.bin"
+    json_path = output_dir / f"{stem}.json"
+    sha_path = output_dir / f"{stem}.bin.sha256"
+    meta = []
+    hasher = hashlib.sha256()
+
+    def write_aligned(out, payload: bytes) -> int:
+        pad = -out.tell() % 64
+        if pad:
+            z = bytes(pad)
+            out.write(z)
+            hasher.update(z)
+        offset = out.tell()
+        out.write(payload)
+        hasher.update(payload)
+        return offset
+
+    with bin_path.open("wb") as out:
+        for name in names:
+            if name in (gu_name, dn_name) or ".mlp.experts." in name:
+                continue
+            shape, payload = ckpt.raw_bf16_bytes(name)
+            offset = write_aligned(out, payload)
+            meta.append({"name": name, "shape": shape, "offset": offset, "nbytes": len(payload)})
+
+        # Pack 256 routed experts as native XMX subbyte tiles (int4 or int8)
+        for e in range(EXPERTS):
+            for tag, rows, cols, transform, srcs in (
+                ("g", EXP_INTER, HIDDEN, f"exp_gate:{e}", (gu_name, f"mtp.layers.0.mlp.experts.{e}.gate_proj.weight")),
+                ("u", EXP_INTER, HIDDEN, f"exp_up:{e}", (gu_name, f"mtp.layers.0.mlp.experts.{e}.up_proj.weight")),
+                ("d", HIDDEN, EXP_INTER, f"exp_down:{e}", (dn_name, f"mtp.layers.0.mlp.experts.{e}.down_proj.weight")),
+            ):
+                sp = Spec(f"mtp.e.{e}.{tag}", srcs, rows, cols, bits, 1, transform)
+                payload = b"".join(quantized_chunks(sp, ckpt.get(sp), None, mse_clip=mse_clip))
+                offset = write_aligned(out, payload)
+                meta.append({"name": sp.name, "shape": [rows, cols], "offset": offset, "nbytes": len(payload)})
+
+    json_path.write_text(json.dumps({
+        "format": "QWEN4_BF16_SIDECAR_V1",
+        "expert_bits": bits,
+        "tensors": meta,
+    }, indent=2) + "\n")
+    sha_path.write_text(f"{hasher.hexdigest()}  {bin_path.name}\n")
     return len(meta)
 
 
@@ -300,6 +366,10 @@ def convert(args):
             mtp_n = export_bf16_sidecar(ckpt, args.output, "mtp_bf16", "mtp.")
             vis_n = export_bf16_sidecar(ckpt, args.output, "vision_bf16", "model.visual.")
             print(f"exported BF16 sidecars: mtp={mtp_n} tensors, vision={vis_n} tensors", flush=True)
+        if args.pack_quant_mtp:
+            for mbits in (8, 4):
+                mn = export_quant_mtp_sidecar(ckpt, args.output, mbits, mse_clip=args.mse_clip)
+                print(f"exported quantized MTP sidecar mtp_w{mbits}: {mn} tensors", flush=True)
     finally:
         if pool is not None:
             pool.shutdown(cancel_futures=True)
@@ -325,8 +395,25 @@ def main():
     cli.add_argument("--allow-uncalibrated-int2", action="store_true")
     cli.add_argument("--pack-sidecars", action="store_true",
                      help="also export mtp_bf16.{bin,json} and vision_bf16.{bin,json}")
+    cli.add_argument("--pack-quant-mtp", action="store_true",
+                     help="also export mtp_w8.{bin,json} and mtp_w4.{bin,json} XMX sidecars")
+    cli.add_argument("--only-quant-mtp", action="store_true",
+                     help="export only mtp_w8 and mtp_w4 XMX sidecars from --checkpoint into --output")
     cli.add_argument("--jobs", type=int, default=1)
     args = cli.parse_args()
+
+    if args.only_quant_mtp:
+        if args.checkpoint is None:
+            cli.error("--only-quant-mtp requires --checkpoint")
+        args.output.mkdir(parents=True, exist_ok=True)
+        ckpt = Qwen4Checkpoint(args.checkpoint)
+        try:
+            for mbits in (8, 4):
+                mn = export_quant_mtp_sidecar(ckpt, args.output, mbits, mse_clip=args.mse_clip)
+                print(f"exported quantized MTP sidecar mtp_w{mbits}: {mn} tensors", flush=True)
+        finally:
+            ckpt.close()
+        return
 
     if args.synthetic == (args.checkpoint is not None):
         cli.error("choose either --synthetic or --checkpoint")

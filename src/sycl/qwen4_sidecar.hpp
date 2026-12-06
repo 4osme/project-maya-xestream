@@ -33,9 +33,11 @@ public:
     void release() noexcept;
     bool is_open() const noexcept { return mapped_ != nullptr; }
     bool has(std::string_view name) const;
+    int expert_bits() const noexcept { return expert_bits_; }
 
     const SidecarTensor& tensor(std::string_view name) const;
     const std::uint16_t* raw_bf16(const SidecarTensor& t) const;
+    const std::byte* raw_bytes(const SidecarTensor& t) const;
 
     // Convert a 1D/ND BF16 sidecar tensor to FP32 on host.
     std::vector<float> decode_f32(std::string_view name, std::size_t expected_elems = 0) const;
@@ -56,6 +58,7 @@ public:
 private:
     const std::byte* mapped_ = nullptr;
     std::size_t file_size_ = 0;
+    int expert_bits_ = 0;
     std::unordered_map<std::string, SidecarTensor> tensors_;
 };
 
