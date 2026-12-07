@@ -3279,6 +3279,43 @@ sycl::event combine_experts(sycl::queue& queue, std::size_t tokens, std::size_t 
         (((reinterpret_cast<std::uintptr_t>(routed) |
            reinterpret_cast<std::uintptr_t>(shared) |
            reinterpret_cast<std::uintptr_t>(output)) & 15u) == 0);
+    if (vec4 && (width / 4) == 2 * wg_width) {
+        const auto vec_width = width / 4; // 512
+        return queue.submit([&](sycl::handler& handler) {
+            handler.depends_on(deps);
+            handler.parallel_for(
+                sycl::nd_range<2>({tokens, wg_width}, {1, wg_width}),
+                [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(sg_width)]] {
+                    const auto token = item.get_global_id(0);
+                    const auto c0 = item.get_local_id(1);
+                    const auto c1 = c0 + wg_width;
+                    const auto base = token * vec_width;
+                    const float sg = shared_gate_logits ? sigmoid(shared_gate_logits[token]) : 1.0f;
+                    const auto* r_vec = reinterpret_cast<const sycl::float4*>(routed);
+                    const auto* s_vec = reinterpret_cast<const sycl::float4*>(shared);
+                    sycl::float4 v0 = s_vec[base + c0] * sg;
+                    sycl::float4 v1 = s_vec[base + c1] * sg;
+                    const auto w = selected[token].weight;
+                    std::size_t r_idx[routes];
+                    #pragma unroll
+                    for (std::size_t slot = 0; slot < routes; ++slot) {
+                        r_idx[slot] = route_to_pool
+                            ? static_cast<std::size_t>(route_to_pool[token * routes + slot])
+                            : (token * routes + slot);
+                    }
+                    #pragma unroll
+                    for (std::size_t slot = 0; slot < routes; ++slot) {
+                        const sycl::float4 ws(w[slot]);
+                        const std::size_t rbase = r_idx[slot] * vec_width;
+                        v0 = sycl::fma(ws, r_vec[rbase + c0], v0);
+                        v1 = sycl::fma(ws, r_vec[rbase + c1], v1);
+                    }
+                    auto* o_vec = reinterpret_cast<sycl::float4*>(output);
+                    o_vec[base + c0] = v0;
+                    o_vec[base + c1] = v1;
+                });
+        });
+    }
     if (vec4 && (width / 4) % wg_width == 0) {
         const auto vec_width = width / 4;
         return queue.submit([&](sycl::handler& handler) {
