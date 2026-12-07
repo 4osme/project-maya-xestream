@@ -3232,8 +3232,9 @@ sycl::event submit_per_channel_dpas(
 }
 
 // High-throughput SLM double-buffered + software-pipelined Per-Channel XMX INT32 DPAS kernel.
-// WG = 2x4 (8 threads), tile = 32x128 (MR=2, M_DPAS=8, NR=2). Runs entire K-loop in INT32 without stalling.
-template <unsigned B, bool Indirect>
+// WG = WG_M x 4 (8 or 16 threads), tile = (WG_M*16) x 128 (MR=2, M_DPAS=8, NR=2).
+// WG_M=4 (64x128) doubles B-weight reuse for prefill batches (avg ~64 rows/expert at M=2048).
+template <unsigned B, int WG_M, bool Indirect>
 sycl::event submit_per_channel_dpas_slm(
     sycl::queue& queue, std::size_t job_count, std::size_t max_rows,
     std::size_t outputs, std::size_t inputs,
@@ -3242,10 +3243,11 @@ sycl::event submit_per_channel_dpas_slm(
     const PcDpasJob* jobs_dev,
     const std::vector<sycl::event>& deps) {
     static_assert(B == 4 || B == 8);
+    static_assert(WG_M == 2 || WG_M == 4);
     constexpr int M_DPAS = 8, MR = 2, NR = 2;
-    constexpr int WG_M = 2, WG_N = 4;
+    constexpr int WG_N = 4;
     constexpr int m_block = MR * M_DPAS;     // 16
-    constexpr int wg_rows = WG_M * m_block;  // 32
+    constexpr int wg_rows = WG_M * m_block;  // 32 or 64
     constexpr int wg_ntiles = WG_N * NR;     // 8 (128 outputs)
     constexpr int k_tile = 32;
     constexpr int K_UNROLL = (B == 4) ? 2 : 1; // 2x K-step per barrier for INT4 (64 K / barrier)
@@ -3303,8 +3305,9 @@ sycl::event submit_per_channel_dpas_slm(
                 const bool active_row = row < live_rows;
                 const bool has_hi = row + M_DPAS < live_rows;
 
+                const bool loads_b = (tid < wg_ntiles);
                 const std::size_t b_nt = nt_wg + tid;
-                const std::uint32_t* b_tile_data = (b_nt < n_tiles) ? (b + b_nt * tile_words + tile_n) : nullptr;
+                const std::uint32_t* b_tile_data = (loads_b && b_nt < n_tiles) ? (b + b_nt * tile_words + tile_n) : nullptr;
 
                 auto load_stage = [&](std::size_t kb, es::simd<std::uint32_t, K_UNROLL * 4 * a_words>& av_out,
                                       es::simd<std::uint32_t, K_UNROLL * b_words>& bv_out) SYCL_ESIMD_FUNCTION {
@@ -3345,12 +3348,14 @@ sycl::event submit_per_channel_dpas_slm(
                                 static_cast<std::uint32_t>(local_r * a_words * 4u),
                                 av_in.template select<a_words, 1>((ku * 4 + ar) * a_words).read());
                         }
-                        es::simd<std::uint32_t, b_words> btmp =
-                            bv_in.template select<b_words, 1>(ku * b_words).read();
-                        slm_store_b_tile<b_words>(
-                            buf_base + a_slm_bytes + static_cast<std::uint32_t>(ku) * b_step_bytes +
-                            static_cast<std::uint32_t>(tid * b_words * 4u),
-                            btmp);
+                        if (loads_b) {
+                            es::simd<std::uint32_t, b_words> btmp =
+                                bv_in.template select<b_words, 1>(ku * b_words).read();
+                            slm_store_b_tile<b_words>(
+                                buf_base + a_slm_bytes + static_cast<std::uint32_t>(ku) * b_step_bytes +
+                                static_cast<std::uint32_t>(tid * b_words * 4u),
+                                btmp);
+                        }
                     }
                 };
 
@@ -3465,8 +3470,12 @@ sycl::event dispatch_per_channel_dpas(
     const std::uint32_t* weights, float* c_base,
     const PcDpasJob* jobs_dev,
     const std::vector<sycl::event>& deps) {
+    if (B == 4 && max_rows > 32) {
+        return submit_per_channel_dpas_slm<B, 4, Indirect>(
+            queue, job_count, max_rows, outputs, inputs, a_q, a_scale, weights, c_base, jobs_dev, deps);
+    }
     if (max_rows > 8) {
-        return submit_per_channel_dpas_slm<B, Indirect>(
+        return submit_per_channel_dpas_slm<B, 2, Indirect>(
             queue, job_count, max_rows, outputs, inputs, a_q, a_scale, weights, c_base, jobs_dev, deps);
     }
     if (max_rows == 1) {
@@ -3742,7 +3751,7 @@ sycl::event fused_swiglu_pc_xve_gemv_dev(
     std::size_t inputs, const XveSwigluJob* jobs_dev, std::size_t job_count,
     const Activation* a_slots, Activation* mid_bf_slots,
     const std::vector<sycl::event>& deps) {
-    if (rows != 1 || !job_count || !intermediate || !inputs || !jobs_dev || !a_slots || !mid_bf_slots) {
+    if (!rows || rows > 4 || !job_count || !intermediate || !inputs || !jobs_dev || !a_slots || !mid_bf_slots) {
         throw std::invalid_argument("invalid fused_swiglu_pc_xve_gemv_dev arguments");
     }
     if (bits == Bits::i4) return submit_fused_swiglu_pc_xve_gemv_dev<4>(queue, intermediate, inputs, jobs_dev, job_count, a_slots, mid_bf_slots, deps);
@@ -3754,7 +3763,7 @@ sycl::event multiply_indirect_pc_xve_gemv_dev(
     sycl::queue& queue, Bits bits, std::size_t rows, std::size_t outputs,
     std::size_t inputs, const XveDownJob* jobs_dev, std::size_t job_count,
     const Activation* mid_bf_slots, const std::vector<sycl::event>& deps) {
-    if (rows != 1 || !job_count || !outputs || !inputs || !jobs_dev || !mid_bf_slots) {
+    if (!rows || rows > 4 || !job_count || !outputs || !inputs || !jobs_dev || !mid_bf_slots) {
         throw std::invalid_argument("invalid multiply_indirect_pc_xve_gemv_dev arguments");
     }
     if (bits == Bits::i4) return submit_multiply_indirect_pc_xve_gemv_dev<4>(queue, outputs, inputs, jobs_dev, job_count, mid_bf_slots, deps);
@@ -3895,8 +3904,8 @@ sycl::event submit_fused_swiglu_pc_dpas(
 }
 
 // High-throughput SLM double-buffered Fused Gate + Up + SwiGLU Per-Channel DPAS (for max_rows > 8).
-// WG = 2x4 (8 threads), tile = 32x64 (MR=2, M_DPAS=8, NR=1 for gate+up pair).
-template <unsigned B>
+// WG = WG_M x 4 (8 or 16 threads), tile = (WG_M*16) x 64 (MR=2, M_DPAS=8, NR=1 for gate+up pair).
+template <unsigned B, int WG_M>
 sycl::event submit_fused_swiglu_pc_dpas_slm(
     sycl::queue& queue, std::size_t job_count, std::size_t max_rows,
     std::size_t intermediate, std::size_t inputs,
@@ -3904,10 +3913,11 @@ sycl::event submit_fused_swiglu_pc_dpas_slm(
     const std::int8_t* a_q, const float* a_scale,
     const std::vector<sycl::event>& deps) {
     static_assert(B == 4 || B == 8);
+    static_assert(WG_M == 2 || WG_M == 4);
     constexpr int M_DPAS = 8, MR = 2;
-    constexpr int WG_M = 2, WG_N = 4;
+    constexpr int WG_N = 4;
     constexpr int m_block = MR * M_DPAS;    // 16
-    constexpr int wg_rows = WG_M * m_block; // 32
+    constexpr int wg_rows = WG_M * m_block; // 32 or 64
     constexpr int wg_ntiles = WG_N;         // 4 N-tiles (64 outputs), each needs gate + up = 8 B-tiles total
     constexpr int k_tile = 32;
     constexpr int K_UNROLL = (B == 4) ? 2 : 1; // 2x K-step per barrier for INT4
@@ -3956,9 +3966,10 @@ sycl::event submit_fused_swiglu_pc_dpas_slm(
                 const bool has_hi = row + M_DPAS < job.rows;
 
                 // tid 0..3 load gate B-tiles for nt_wg + 0..3; tid 4..7 load up B-tiles for nt_wg + 0..3
+                const bool loads_b = (tid < 8u);
                 const std::size_t b_nt = nt_wg + (tid & 3u);
                 const std::uint32_t* b_src = (tid < 4u) ? job.gate_weights : job.up_weights;
-                const std::uint32_t* b_tile_data = (b_nt < n_tiles) ? (b_src + b_nt * tile_words + tile_n) : nullptr;
+                const std::uint32_t* b_tile_data = (loads_b && b_nt < n_tiles) ? (b_src + b_nt * tile_words + tile_n) : nullptr;
 
                 auto load_stage = [&](std::size_t kb, es::simd<std::uint32_t, K_UNROLL * 4 * a_words>& av_out,
                                       es::simd<std::uint32_t, K_UNROLL * b_words>& bv_out) SYCL_ESIMD_FUNCTION {
@@ -3999,12 +4010,14 @@ sycl::event submit_fused_swiglu_pc_dpas_slm(
                                 static_cast<std::uint32_t>(local_r * a_words * 4u),
                                 av_in.template select<a_words, 1>((ku * 4 + ar) * a_words).read());
                         }
-                        es::simd<std::uint32_t, b_words> btmp =
-                            bv_in.template select<b_words, 1>(ku * b_words).read();
-                        slm_store_b_tile<b_words>(
-                            buf_base + a_slm_bytes + static_cast<std::uint32_t>(ku) * b_step_bytes +
-                            static_cast<std::uint32_t>(tid * b_words * 4u),
-                            btmp);
+                        if (loads_b) {
+                            es::simd<std::uint32_t, b_words> btmp =
+                                bv_in.template select<b_words, 1>(ku * b_words).read();
+                            slm_store_b_tile<b_words>(
+                                buf_base + a_slm_bytes + static_cast<std::uint32_t>(ku) * b_step_bytes +
+                                static_cast<std::uint32_t>(tid * b_words * 4u),
+                                btmp);
+                        }
                     }
                 };
 
@@ -4111,8 +4124,12 @@ sycl::event dispatch_fused_swiglu_pc_dpas(
     const PcSwigluDpasJob* jobs_dev,
     const std::int8_t* a_q, const float* a_scale,
     const std::vector<sycl::event>& deps) {
+    if (B == 4 && max_rows > 32) {
+        return submit_fused_swiglu_pc_dpas_slm<B, 4>(
+            queue, job_count, max_rows, intermediate, inputs, jobs_dev, a_q, a_scale, deps);
+    }
     if (max_rows > 8) {
-        return submit_fused_swiglu_pc_dpas_slm<B>(
+        return submit_fused_swiglu_pc_dpas_slm<B, 2>(
             queue, job_count, max_rows, intermediate, inputs, jobs_dev, a_q, a_scale, deps);
     }
     if (max_rows == 1) {

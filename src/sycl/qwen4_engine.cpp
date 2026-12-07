@@ -2291,10 +2291,12 @@ struct Engine::Impl {
                     const GpuExpertEntry* tbl = w.gpu_experts_dev;
                     float* exp_out = lane.expert_out;
                     if (expert_hadamard) {
-                        const std::size_t jslot = l % Lane::job_slots;
-                        auto* base_p = lane.pc_jobs_dev + jslot * 3 * Lane::pc_wave_cap;
-                        auto* xjobs = reinterpret_cast<xmx::XveMixedSwigluJob*>(base_p);
-                        auto* xdjobs = reinterpret_cast<xmx::XveMixedDownJob*>(base_p + 2 * Lane::pc_wave_cap);
+                        std::array<xmx::XveSwigluJob*, 3> xjobs{};
+                        std::array<xmx::XveDownJob*, 3> xdjobs{};
+                        for (std::size_t bi = 0; bi < n_bits; ++bi) {
+                            xjobs[bi] = reinterpret_cast<xmx::XveSwigluJob*>(fjobs[bi]);
+                            xdjobs[bi] = reinterpret_cast<xmx::XveDownJob*>(djobs[bi]);
+                        }
                         auto build_xve = lane.compute.submit([&](sycl::handler& h) {
                             h.depends_on(sel);
                             h.parallel_for(sycl::range<1>(total_jobs), [=](sycl::id<1> idx_id) {
@@ -2303,25 +2305,36 @@ struct Engine::Impl {
                                 const std::size_t s = idx % routes;
                                 const std::uint32_t e = sel_ptr[r].id[s];
                                 const auto& ent = tbl[e];
-                                xjobs[idx] = {ent.gate, ent.up, r, idx, ent.bits};
-                                xdjobs[idx] = {ent.down, exp_out + idx * hidden, idx, ent.bits};
+                                for (std::size_t bi = 0; bi < n_bits; ++bi) {
+                                    if (ent.bits == bit_codes[bi]) {
+                                        xjobs[bi][idx] = {ent.gate, ent.up, r, idx};
+                                        xdjobs[bi][idx] = {ent.down, exp_out + idx * hidden, idx};
+                                    } else {
+                                        xjobs[bi][idx] = {nullptr, nullptr, 0, 0};
+                                        xdjobs[bi][idx] = {nullptr, nullptr, 0};
+                                    }
+                                }
                             });
                         });
                         auto f0 = xmx::fwht_bf16(lane.compute, rows, hidden, lane.norm, lane.norm_rot, {prep_m});
                         auto* mid_bf = reinterpret_cast<sycl::ext::oneapi::bfloat16*>(lane.pc_gate);
-                        auto fe = xmx::fused_swiglu_pc_xve_mixed_dev(
-                            lane.compute, expert_intermediate, hidden,
-                            xjobs, total_jobs, lane.norm_rot, mid_bf, {build_xve, f0});
-                        auto f1 = xmx::fwht_bf16(lane.compute, total_jobs, expert_intermediate, mid_bf, mid_bf, {fe});
-                        auto de = xmx::multiply_indirect_pc_xve_mixed_dev(
-                            lane.compute, hidden, expert_intermediate,
-                            xdjobs, total_jobs, mid_bf, {f1});
-                        ffn_done.push_back(de);
-                        if (cap_ptr) {
-                            cap_ptr->map.push_back(build_xve);
-                            cap_ptr->ffn.swiglu.push_back(fe);
-                            cap_ptr->ffn.down.push_back(de);
+                        Events fe_list;
+                        for (std::size_t bi = 0; bi < n_bits; ++bi) {
+                            auto fe = xmx::fused_swiglu_pc_xve_gemv_dev(
+                                lane.compute, bit_list[bi], rows, expert_intermediate, hidden,
+                                xjobs[bi], total_jobs, lane.norm_rot, mid_bf, {build_xve, f0});
+                            fe_list.push_back(fe);
+                            if (cap_ptr) cap_ptr->ffn.swiglu.push_back(fe);
                         }
+                        auto f1 = xmx::fwht_bf16(lane.compute, total_jobs, expert_intermediate, mid_bf, mid_bf, fe_list);
+                        for (std::size_t bi = 0; bi < n_bits; ++bi) {
+                            auto de = xmx::multiply_indirect_pc_xve_gemv_dev(
+                                lane.compute, bit_list[bi], rows, hidden, expert_intermediate,
+                                xdjobs[bi], total_jobs, mid_bf, {f1});
+                            ffn_done.push_back(de);
+                            if (cap_ptr) cap_ptr->ffn.down.push_back(de);
+                        }
+                        if (cap_ptr) cap_ptr->map.push_back(build_xve);
                     } else if (settings.xve_decode && rows == 1 && n_bits == 1 &&
                         (bit_list[0] == xmx::Bits::i4 || bit_list[0] == xmx::Bits::i8)) {
                         auto* xjobs = reinterpret_cast<xmx::XveSwigluJob*>(fjobs[0]);
