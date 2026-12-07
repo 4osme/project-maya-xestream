@@ -1190,6 +1190,22 @@ struct Engine::Impl {
                 ledger.back().mtp_weights = ms.weights;
                 ledger.back().mtp_kv = ms.kv;
                 ledger.back().mtp_scratch = ms.scratch + (last.vram.allocated() - ms0);
+
+                // Build an on-GPU INT4 copy of lm_head for MTP draft proposals only
+                // (2x faster draft head, zero impact on Target verification accuracy).
+                if (lm_head.bits == xmx::Bits::i8) {
+                    const auto& g = ledger.back();
+                    const std::size_t used = g.target_weights + g.target_kv + g.target_gdn + g.target_scratch +
+                                             g.vision_weights + g.mtp_weights + g.mtp_kv + g.mtp_scratch;
+                    const std::size_t i4_words = xmx::packed_word_count(vocab, hidden, xmx::Bits::i4);
+                    const std::size_t i4_bytes = i4_words * sizeof(std::uint32_t);
+                    if (g.dev_total > used + i4_bytes + 512 * mib) {
+                        auto* dst_i4 = last.vram.alloc<std::uint32_t>(i4_words);
+                        xmx::requantize_i8_to_i4(last.compute, vocab, hidden, lm_head.packed, dst_i4).wait_and_throw();
+                        mtp_lm_head = {xmx::Bits::i4, dst_i4};
+                        ledger.back().mtp_weights += i4_bytes;
+                    }
+                }
             }
         }
         for (std::size_t d = 0; d < ledger.size(); ++d) {
@@ -2158,9 +2174,14 @@ struct Engine::Impl {
                 }
 
                 const bool nr_xve = non_routed_hadamard && (rows <= 4);
+                const bool att_dp4a = nr_xve && (qsa_layer(l)
+                    ? (m.q_gate->bits == 8u && m.k->bits == 8u &&
+                       m.v->bits == 8u && m.idx_qk->bits == 8u)
+                    : (m.qkv->bits == 8u && m.z->bits == 8u &&
+                       m.a->bits == 8u && m.b->bits == 8u));
                 sycl::event att_in_ev = prep_a;
                 if (non_routed_hadamard) {
-                    att_in_ev = nr_xve
+                    att_in_ev = (nr_xve && !att_dp4a)
                         ? xmx::fwht_bf16(lane.compute, rows, hidden, lane.norm, lane.norm_rot, {prep_a})
                         : xmx::fwht_quantize_per_token(lane.compute, rows, hidden, lane.norm, lane.pc_in_q, lane.pc_in_sc, {prep_a});
                 }
@@ -2189,18 +2210,45 @@ struct Engine::Impl {
 
                 Events att_done;
                 if (qsa_layer(l)) {
-                    auto qg = proj_att(m.q_gate, lane.qkv);
-                    auto k = proj_att(m.k, lane.k_qsa);
-                    auto v = proj_att(m.v, lane.v_qsa);
-                    auto idx = proj_att(m.idx_qk, lane.idx_qk);
-                    if (use_quant && !non_routed_hadamard) lane.integer.busy = lane.compute.ext_oneapi_submit_barrier({qg, k, v, idx});
-                    mark({qg, k, v, idx}, pb.att_proj_ms, t0);
+                    Events att_proj_evs;
+                    if (nr_xve) {
+                        const auto p0 = proj(m.q_gate, w.fixed.at(m.q_gate));
+                        const auto p1 = proj(m.k, w.fixed.at(m.k));
+                        const auto p2 = proj(m.v, w.fixed.at(m.v));
+                        const auto p3 = proj(m.idx_qk, w.fixed.at(m.idx_qk));
+                        if (att_dp4a) {
+                            att_proj_evs.push_back(xmx::multiply_per_channel_dp4a_gemv_multi4(
+                                lane.compute, rows, m.q_gate->inputs, lane.pc_in_q, lane.pc_in_sc,
+                                {p0.packed, lane.qkv, m.q_gate->outputs},
+                                {p1.packed, lane.k_qsa, m.k->outputs},
+                                {p2.packed, lane.v_qsa, m.v->outputs},
+                                {p3.packed, lane.idx_qk, m.idx_qk->outputs}, {att_in_ev}));
+                        } else if (p0.bits == p1.bits && p0.bits == p2.bits && p0.bits == p3.bits) {
+                            att_proj_evs.push_back(xmx::multiply_per_channel_xve_gemv_multi4(
+                                lane.compute, p0.bits, rows, m.q_gate->inputs, lane.norm_rot,
+                                {p0.packed, lane.qkv, m.q_gate->outputs},
+                                {p1.packed, lane.k_qsa, m.k->outputs},
+                                {p2.packed, lane.v_qsa, m.v->outputs},
+                                {p3.packed, lane.idx_qk, m.idx_qk->outputs}, {att_in_ev}));
+                        } else {
+                            att_proj_evs = {proj_att(m.q_gate, lane.qkv), proj_att(m.k, lane.k_qsa),
+                                            proj_att(m.v, lane.v_qsa), proj_att(m.idx_qk, lane.idx_qk)};
+                        }
+                    } else {
+                        auto qg = proj_att(m.q_gate, lane.qkv);
+                        auto k = proj_att(m.k, lane.k_qsa);
+                        auto v = proj_att(m.v, lane.v_qsa);
+                        auto idx = proj_att(m.idx_qk, lane.idx_qk);
+                        att_proj_evs = {qg, k, v, idx};
+                        if (use_quant && !non_routed_hadamard) lane.integer.busy = lane.compute.ext_oneapi_submit_barrier(att_proj_evs);
+                    }
+                    mark(att_proj_evs, pb.att_proj_ms, t0);
                     auto& seq = w.sequence[sequence];
                     auto app = qsa_append_q8(lane.compute, positions[sequence], rows,
                                              lane.qkv, lane.k_qsa, lane.v_qsa, lane.idx_qk,
                                              fp(w, m.q_norm), fp(w, m.k_norm),
                                              fp(w, m.idx_q_norm), fp(w, m.idx_k_norm),
-                                             seq.qsa, {qg, k, v, idx});
+                                             seq.qsa, att_proj_evs);
                     std::size_t sel_cnt = 0;
                     QsaSelectProfile qprof;
                     auto sel = qsa_select_blocks_q8(lane.compute, positions[sequence] + rows, rows,
@@ -2231,14 +2279,41 @@ struct Engine::Impl {
                         t0 = Clock::now();
                     }
                 } else {
-                    auto qkv = proj_att(m.qkv, lane.qkv);
-                    auto z = proj_att(m.z, lane.z);
-                    // Both GDN a and b (outputs=32, n_tiles=2 < 32) use lane.integer.split_k when rows <= 4;
-                    // serialize b after a in quantized modes to avoid concurrent writes to split_k scratch.
-                    auto a = proj_att(m.a, lane.a);
-                    auto b = proj_att(m.b, lane.b, (use_quant && !non_routed_hadamard && rows < 64) ? std::optional<sycl::event>{a} : std::nullopt);
-                    if (use_quant && !non_routed_hadamard) lane.integer.busy = lane.compute.ext_oneapi_submit_barrier({qkv, z, a, b});
-                    mark({qkv, z, a, b}, pb.att_proj_ms, t0);
+                    Events gdn_proj_evs;
+                    if (nr_xve) {
+                        const auto p0 = proj(m.qkv, w.fixed.at(m.qkv));
+                        const auto p1 = proj(m.z, w.fixed.at(m.z));
+                        const auto p2 = proj(m.a, w.fixed.at(m.a));
+                        const auto p3 = proj(m.b, w.fixed.at(m.b));
+                        if (att_dp4a) {
+                            gdn_proj_evs.push_back(xmx::multiply_per_channel_dp4a_gemv_multi4(
+                                lane.compute, rows, m.qkv->inputs, lane.pc_in_q, lane.pc_in_sc,
+                                {p0.packed, lane.qkv, m.qkv->outputs},
+                                {p1.packed, lane.z, m.z->outputs},
+                                {p2.packed, lane.a, m.a->outputs},
+                                {p3.packed, lane.b, m.b->outputs}, {att_in_ev}));
+                        } else if (p0.bits == p1.bits && p0.bits == p2.bits && p0.bits == p3.bits) {
+                            gdn_proj_evs.push_back(xmx::multiply_per_channel_xve_gemv_multi4(
+                                lane.compute, p0.bits, rows, m.qkv->inputs, lane.norm_rot,
+                                {p0.packed, lane.qkv, m.qkv->outputs},
+                                {p1.packed, lane.z, m.z->outputs},
+                                {p2.packed, lane.a, m.a->outputs},
+                                {p3.packed, lane.b, m.b->outputs}, {att_in_ev}));
+                        } else {
+                            gdn_proj_evs = {proj_att(m.qkv, lane.qkv), proj_att(m.z, lane.z),
+                                            proj_att(m.a, lane.a), proj_att(m.b, lane.b)};
+                        }
+                    } else {
+                        auto qkv = proj_att(m.qkv, lane.qkv);
+                        auto z = proj_att(m.z, lane.z);
+                        // Both GDN a and b (outputs=32, n_tiles=2 < 32) use lane.integer.split_k when rows <= 4;
+                        // serialize b after a in quantized modes to avoid concurrent writes to split_k scratch.
+                        auto a = proj_att(m.a, lane.a);
+                        auto b = proj_att(m.b, lane.b, (use_quant && !non_routed_hadamard && rows < 64) ? std::optional<sycl::event>{a} : std::nullopt);
+                        gdn_proj_evs = {qkv, z, a, b};
+                        if (use_quant && !non_routed_hadamard) lane.integer.busy = lane.compute.ext_oneapi_submit_barrier(gdn_proj_evs);
+                    }
+                    mark(gdn_proj_evs, pb.att_proj_ms, t0);
                     auto& seq = w.sequence[sequence];
                     GdnProfile gprof;
                     const bool collect_gdn = prof && (rows > 1);
@@ -2249,7 +2324,7 @@ struct Engine::Impl {
                                       seq.history, seq.state, lane.att_out,
                                       gdn_quant_out ? nullptr : lane.att_bf,
                                       gdn_quant_out ? &lane.integer : nullptr};
-                        att_done = {gdn_chunk(lane.compute, gargs, rows, {qkv, z, a, b},
+                        att_done = {gdn_chunk(lane.compute, gargs, rows, gdn_proj_evs,
                                               w.ckpt_history, w.ckpt_state, {}, true,
                                               collect_gdn ? &gprof : nullptr)};
                     } else {
@@ -2258,11 +2333,11 @@ struct Engine::Impl {
                                       seq.history, seq.state, lane.att_out,
                                       gdn_quant_out ? nullptr : lane.att_bf,
                                       gdn_quant_out ? &lane.integer : nullptr};
-                        att_done = {rows > 1 ? gdn_chunk(lane.compute, gargs, rows, {qkv, z, a, b},
+                        att_done = {rows > 1 ? gdn_chunk(lane.compute, gargs, rows, gdn_proj_evs,
                                                          nullptr, nullptr, lane.gdn_wy_scratch,
                                                          settings.gdn_xmx_prefill,
                                                          collect_gdn ? &gprof : nullptr)
-                                             : gdn_step(lane.compute, gargs, {qkv, z, a, b})};
+                                             : gdn_step(lane.compute, gargs, gdn_proj_evs)};
                     }
                     mark(att_done, pb.gdn_ms, t0);
                     if (collect_gdn) {
@@ -2287,7 +2362,13 @@ struct Engine::Impl {
                 const auto po = proj(m.o, w.fixed.at(m.o));
                 sycl::event o_done;
                 if (non_routed_hadamard) {
-                    if (nr_xve) {
+                    if (nr_xve && po.bits == xmx::Bits::i8) {
+                        auto o_fq = xmx::fwht_quantize_per_token(
+                            lane.compute, rows, m.o->inputs, lane.att_bf, lane.pc_o_q, lane.pc_in_sc, att_done);
+                        o_done = xmx::multiply_per_channel_dp4a_gemv(
+                            lane.compute, rows, hidden, m.o->inputs,
+                            lane.pc_o_q, lane.pc_in_sc, po.packed, lane.branch_out, {o_fq});
+                    } else if (nr_xve) {
                         auto o_fw = xmx::fwht_bf16(lane.compute, rows, m.o->inputs, lane.att_bf, lane.att_bf, att_done);
                         o_done = xmx::multiply_per_channel_xve_gemv(
                             lane.compute, po.bits, rows, hidden, m.o->inputs,
@@ -2370,6 +2451,8 @@ struct Engine::Impl {
                 std::optional<sycl::event> pick_ev;
                 Events q_saved;
                 std::optional<sycl::event> decode_f0;
+                const bool decode_moe_dp4a = gpu_decode_moe && expert_hadamard && (rows <= 4) &&
+                                             lane.pc_in_q && lane.pc_in_sc && lane.pc_mid_q && lane.pc_mid_sc;
                 if (!gpu_decode_moe) {
                     pick_ev = (rows == 1 ? lane.compute : lane.copy)
                         .memcpy(lane.host_pick, lane.selection, rows * sizeof(Selection), sel);
@@ -2384,6 +2467,9 @@ struct Engine::Impl {
                         q_saved.push_back(lane.copy.memcpy(lane.prefill_q_scales, lane.integer.scales,
                                                            rows * (hidden / xmx::group_k) * sizeof(float), {prep_m}));
                     }
+                } else if (decode_moe_dp4a) {
+                    decode_f0 = xmx::fwht_quantize_per_token(
+                        lane.compute, rows, hidden, lane.norm, lane.pc_in_q, lane.pc_in_sc, {prep_m});
                 } else if (expert_hadamard || non_routed_hadamard) {
                     decode_f0 = xmx::fwht_bf16(lane.compute, rows, hidden, lane.norm, lane.norm_rot, {prep_m});
                 }
@@ -2392,7 +2478,21 @@ struct Engine::Impl {
                 const auto sh = make_expert(m.shared, {w.fixed.at(m.shared[0]), w.fixed.at(m.shared[1]), w.fixed.at(m.shared[2])});
                 Events ffn_done;
                 if (non_routed_hadamard) {
-                    if (gpu_decode_moe && rows <= 4 && sh.gate.bits == sh.up.bits) {
+                    if (decode_moe_dp4a && sh.gate.bits == xmx::Bits::i8 && sh.up.bits == xmx::Bits::i8 && sh.down.bits == xmx::Bits::i8) {
+                        auto sh_g = xmx::multiply_per_channel_dp4a_gemv(
+                            lane.compute, rows, shared_intermediate, hidden,
+                            lane.pc_in_q, lane.pc_in_sc, sh.gate.packed, lane.scratch[Lane::wave_cap].gate, {*decode_f0});
+                        auto sh_u = xmx::multiply_per_channel_dp4a_gemv(
+                            lane.compute, rows, shared_intermediate, hidden,
+                            lane.pc_in_q, lane.pc_in_sc, sh.up.packed, lane.scratch[Lane::wave_cap].up, {*decode_f0});
+                        auto sh_mid = xmx::swiglu_fwht_quantize_per_token(
+                            lane.compute, rows, shared_intermediate,
+                            lane.scratch[Lane::wave_cap].gate, lane.scratch[Lane::wave_cap].up,
+                            lane.pc_o_q, lane.pc_sh_sc, {sh_g, sh_u});
+                        ffn_done.push_back(xmx::multiply_per_channel_dp4a_gemv(
+                            lane.compute, rows, hidden, shared_intermediate,
+                            lane.pc_o_q, lane.pc_sh_sc, sh.down.packed, shared_out, {sh_mid}));
+                    } else if (gpu_decode_moe && !decode_moe_dp4a && rows <= 4 && sh.gate.bits == sh.up.bits) {
                         auto* sh_mid_bf = reinterpret_cast<xmx::Activation*>(lane.scratch[Lane::wave_cap].gate);
                         auto sh_gu = xmx::fused_swiglu_pc_xve_gemv(
                             lane.compute, sh.gate.bits, rows, shared_intermediate, hidden,
@@ -2469,7 +2569,128 @@ struct Engine::Impl {
                     if (expert_hadamard) {
                         auto f0 = *decode_f0;
                         auto* mid_bf = reinterpret_cast<sycl::ext::oneapi::bfloat16*>(lane.pc_gate);
-                        if (rows >= 2 && rows <= 4) {
+                        if (decode_moe_dp4a) {
+                            std::array<xmx::XveMultiSwigluJob*, 3> mjobs{};
+                            std::array<xmx::XveMultiDownJob*, 3> mdjobs{};
+                            for (std::size_t bi = 0; bi < n_bits; ++bi) {
+                                mjobs[bi] = reinterpret_cast<xmx::XveMultiSwigluJob*>(fjobs[bi]);
+                                mdjobs[bi] = reinterpret_cast<xmx::XveMultiDownJob*>(djobs[bi]);
+                            }
+                            sycl::event build_multi;
+                            if (rows == 1) {
+                                build_multi = lane.compute.submit([&](sycl::handler& h) {
+                                    h.depends_on(sel);
+                                    h.parallel_for(sycl::range<1>(routes), [=](sycl::id<1> idx_id) {
+                                        const std::size_t s = idx_id[0];
+                                        const std::uint32_t e = sel_ptr[0].id[s];
+                                        const auto& ent = tbl[e];
+                                        for (std::size_t bi = 0; bi < n_bits; ++bi) {
+                                            if (ent.bits == bit_codes[bi]) {
+                                                xmx::XveMultiSwigluJob sj{};
+                                                sj.gate_weights = ent.gate;
+                                                sj.up_weights = ent.up;
+                                                sj.count = 1;
+                                                sj.in_slot[0] = 0;
+                                                sj.out_slot[0] = static_cast<std::uint8_t>(s);
+                                                xmx::XveMultiDownJob dj{};
+                                                dj.down_weights = ent.down;
+                                                dj.count = 1;
+                                                dj.in_slot[0] = static_cast<std::uint8_t>(s);
+                                                dj.out_slot[0] = static_cast<std::uint8_t>(s);
+                                                mjobs[bi][s] = sj;
+                                                mdjobs[bi][s] = dj;
+                                            } else {
+                                                mjobs[bi][s] = {};
+                                                mdjobs[bi][s] = {};
+                                            }
+                                        }
+                                    });
+                                });
+                            } else {
+                                build_multi = lane.compute.submit([&](sycl::handler& h) {
+                                    h.depends_on(sel);
+                                    h.single_task([=]() {
+                                        std::uint32_t uniq_e[32];
+                                        std::uint8_t uniq_cnt[32];
+                                        std::uint8_t uniq_in[32][4];
+                                        std::uint8_t uniq_out[32][4];
+                                        std::size_t n_uniq = 0;
+                                        for (std::size_t r = 0; r < rows; ++r) {
+                                            for (std::size_t s = 0; s < routes; ++s) {
+                                                const std::uint32_t e = sel_ptr[r].id[s];
+                                                const std::uint8_t slot = static_cast<std::uint8_t>(r * routes + s);
+                                                std::size_t found = n_uniq;
+                                                for (std::size_t u = 0; u < n_uniq; ++u) {
+                                                    if (uniq_e[u] == e) { found = u; break; }
+                                                }
+                                                if (found == n_uniq) {
+                                                    uniq_e[n_uniq] = e;
+                                                    uniq_cnt[n_uniq] = 1;
+                                                    uniq_in[n_uniq][0] = static_cast<std::uint8_t>(r);
+                                                    uniq_out[n_uniq][0] = slot;
+                                                    ++n_uniq;
+                                                } else if (uniq_cnt[found] < 4) {
+                                                    const auto c = uniq_cnt[found]++;
+                                                    uniq_in[found][c] = static_cast<std::uint8_t>(r);
+                                                    uniq_out[found][c] = slot;
+                                                }
+                                            }
+                                        }
+                                        for (std::size_t u = 0; u < total_jobs; ++u) {
+                                            if (u < n_uniq) {
+                                                const auto& ent = tbl[uniq_e[u]];
+                                                for (std::size_t bi = 0; bi < n_bits; ++bi) {
+                                                    if (ent.bits == bit_codes[bi]) {
+                                                        xmx::XveMultiSwigluJob sj{};
+                                                        sj.gate_weights = ent.gate;
+                                                        sj.up_weights = ent.up;
+                                                        sj.count = uniq_cnt[u];
+                                                        xmx::XveMultiDownJob dj{};
+                                                        dj.down_weights = ent.down;
+                                                        dj.count = uniq_cnt[u];
+                                                        for (std::uint8_t c = 0; c < uniq_cnt[u]; ++c) {
+                                                            sj.in_slot[c] = uniq_in[u][c];
+                                                            sj.out_slot[c] = uniq_out[u][c];
+                                                            dj.in_slot[c] = uniq_out[u][c];
+                                                            dj.out_slot[c] = uniq_out[u][c];
+                                                        }
+                                                        mjobs[bi][u] = sj;
+                                                        mdjobs[bi][u] = dj;
+                                                    } else {
+                                                        mjobs[bi][u] = {};
+                                                        mdjobs[bi][u] = {};
+                                                    }
+                                                }
+                                            } else {
+                                                for (std::size_t bi = 0; bi < n_bits; ++bi) {
+                                                    mjobs[bi][u] = {};
+                                                    mdjobs[bi][u] = {};
+                                                }
+                                            }
+                                        }
+                                    });
+                                });
+                            }
+                            Events fe_list;
+                            for (std::size_t bi = 0; bi < n_bits; ++bi) {
+                                auto fe = xmx::fused_swiglu_pc_dp4a_multi_dev(
+                                    lane.compute, bit_list[bi], expert_intermediate, hidden,
+                                    mjobs[bi], total_jobs, lane.pc_in_q, lane.pc_in_sc, mid_bf, {build_multi, f0});
+                                fe_list.push_back(fe);
+                                if (cap_ptr) cap_ptr->ffn.swiglu.push_back(fe);
+                            }
+                            auto f1 = xmx::fwht_quantize_per_token(
+                                lane.compute, total_jobs, expert_intermediate, mid_bf,
+                                lane.pc_mid_q, lane.pc_mid_sc, fe_list);
+                            for (std::size_t bi = 0; bi < n_bits; ++bi) {
+                                auto de = xmx::multiply_indirect_pc_dp4a_multi_dev(
+                                    lane.compute, bit_list[bi], hidden, expert_intermediate,
+                                    mdjobs[bi], total_jobs, lane.pc_mid_q, lane.pc_mid_sc, exp_out, {f1});
+                                ffn_done.push_back(de);
+                                if (cap_ptr) cap_ptr->ffn.down.push_back(de);
+                            }
+                            if (cap_ptr) cap_ptr->map.push_back(build_multi);
+                        } else if (rows >= 2 && rows <= 4) {
                             // Deduplicate shared experts across MTP verify rows (2..4) on GPU so each unique
                             // expert weight is read from VRAM ONCE instead of up to `rows` times.
                             std::array<xmx::XveMultiSwigluJob*, 3> mjobs{};
@@ -2958,6 +3179,17 @@ struct Engine::Impl {
                 ? xmx::prepare_integer(last.compute, logits_rows, hidden, last.norm, last.integer, {bf})
                 : bf;
         }
+        if (out_argmax && head_xve) {
+            float* scratch_vals = last.logits;
+            auto* scratch_ids = reinterpret_cast<std::uint32_t*>(last.logits + 4 * 4096);
+            auto am = xmx::multiply_xve_gemv_argmax(last.compute, lm_head.bits, logits_rows, vocab, hidden,
+                                                    last.norm, lm_head.packed, last.argmax_ids,
+                                                    scratch_vals, scratch_ids, {head_in_ready});
+            last.copy.memcpy(last.argmax_host, last.argmax_ids, logits_rows * sizeof(std::uint32_t), am).wait_and_throw();
+            out_argmax->assign(last.argmax_host, last.argmax_host + logits_rows);
+            if (prof) pb.lm_head_ms += elapsed_ms(t0);
+            return {};
+        }
         auto h = head_xve
             ? xmx::multiply_xve_gemv(last.compute, lm_head.bits, logits_rows, vocab, hidden,
                                      last.norm, lm_head.packed, last.logits, {head_in_ready})
@@ -3073,8 +3305,9 @@ struct Engine::Impl {
             return 0;
         }
         mtp_step_ready.reset();
+        const auto& draft_head = mtp_lm_head.packed ? mtp_lm_head : lm_head;
         const bool head_quant = last.dot != xmx::Dot::bf16;
-        const bool head_xve = head_quant && (lm_head.bits == xmx::Bits::i4 || lm_head.bits == xmx::Bits::i8);
+        const bool head_xve = head_quant && (draft_head.bits == xmx::Bits::i4 || draft_head.bits == xmx::Bits::i8);
         sycl::event head_in_ready;
         if (rms) {
             head_in_ready = rmsnorm_and_quantize(last.compute, hidden, mtp_out_hidden, rms, last.fp_norm,
@@ -3086,16 +3319,22 @@ struct Engine::Impl {
                 ? xmx::prepare_integer(last.compute, 1, hidden, last.norm, last.integer, {bf})
                 : bf;
         }
-        auto h = head_xve
-            ? xmx::multiply_xve_gemv(last.compute, lm_head.bits, 1, vocab, hidden,
-                                     last.norm, lm_head.packed, last.logits, {head_in_ready})
-            : (head_quant
-                ? xmx::multiply_prepared(last.compute, lm_head.bits, 1, 1, vocab, hidden,
-                                         lm_head.packed, last.logits, vocab, {head_in_ready},
-                                         last.dot, last.integer)
-                : xmx::multiply(last.compute, lm_head.bits, 1, vocab, hidden,
-                                last.norm, lm_head.packed, last.logits, {head_in_ready}, xmx::Dot::bf16, nullptr));
-        if (head_quant && !head_xve) last.integer.busy = h;
+        if (head_xve) {
+            float* scratch_vals = last.logits;
+            auto* scratch_ids = reinterpret_cast<std::uint32_t*>(last.logits + 4 * 4096);
+            auto am = xmx::multiply_xve_gemv_argmax(last.compute, draft_head.bits, 1, vocab, hidden,
+                                                    last.norm, draft_head.packed, last.argmax_ids,
+                                                    scratch_vals, scratch_ids, {head_in_ready});
+            last.copy.memcpy(last.argmax_host, last.argmax_ids, sizeof(std::uint32_t), am).wait_and_throw();
+            return last.argmax_host[0];
+        }
+        auto h = head_quant
+            ? xmx::multiply_prepared(last.compute, lm_head.bits, 1, 1, vocab, hidden,
+                                     lm_head.packed, last.logits, vocab, {head_in_ready},
+                                     last.dot, last.integer)
+            : xmx::multiply(last.compute, lm_head.bits, 1, vocab, hidden,
+                            last.norm, lm_head.packed, last.logits, {head_in_ready}, xmx::Dot::bf16, nullptr);
+        if (head_quant) last.integer.busy = h;
         auto am = argmax_rows(last.compute, 1, vocab, last.logits, last.argmax_ids, {h});
         last.copy.memcpy(last.argmax_host, last.argmax_ids, sizeof(std::uint32_t), am).wait_and_throw();
         return last.argmax_host[0];
@@ -3296,7 +3535,7 @@ struct Engine::Impl {
     std::vector<std::pair<std::size_t, std::size_t>> ranges;
     std::vector<std::pair<float*, float*>> boundary;
     Ref embed{}, head{}, final_norm{}, hc_final_norm{}, hc_final_down{}, hc_final_up{};
-    Projection embedding{}, lm_head{}, hc_final_down_p{}, hc_final_up_p{};
+    Projection embedding{}, lm_head{}, mtp_lm_head{}, hc_final_down_p{}, hc_final_up_p{};
     const float *rms{}, *hc_final_norm_w{};
     float *mtp_emb_dev{}, *mtp_emb_host{}, *mtp_prefill_streams{}, *mtp_prime_streams{}, *mtp_last_streams{}, *mtp_out_hidden{};
     std::optional<sycl::event> mtp_streams_ready, mtp_step_ready;

@@ -2904,8 +2904,42 @@ sycl::event router_logits(sycl::queue& queue, std::size_t tokens, std::size_t in
         });
     }
     if (input_width % 4 == 0) {
-        const auto work = checked_mul(total, sg_width);
         const auto width4 = input_width / 4;
+        if (tokens >= 2 && tokens <= 4) {
+            auto run_multi = [&]<std::size_t R>() {
+                const auto work = checked_mul(expert_count, sg_width);
+                return queue.submit([&](sycl::handler& handler) {
+                    handler.depends_on(deps);
+                    handler.parallel_for(sycl::nd_range<1>(work, wg_width),
+                        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(sg_width)]] {
+                            const auto sg = item.get_sub_group();
+                            const auto e = item.get_global_linear_id() / sg_width;
+                            const auto* w4 = reinterpret_cast<const sycl::float4*>(weights + e * input_width);
+                            sycl::float4 dot4[R];
+                            #pragma unroll
+                            for (std::size_t r = 0; r < R; ++r) dot4[r] = sycl::float4(0.0f);
+                            for (std::size_t k = sg.get_local_linear_id(); k < width4; k += sg_width) {
+                                const sycl::float4 wv = w4[k];
+                                #pragma unroll
+                                for (std::size_t r = 0; r < R; ++r) {
+                                    const auto* x4 = reinterpret_cast<const sycl::float4*>(input + r * input_width);
+                                    dot4[r] = sycl::fma(x4[k], wv, dot4[r]);
+                                }
+                            }
+                            #pragma unroll
+                            for (std::size_t r = 0; r < R; ++r) {
+                                const float dot = dot4[r].x() + dot4[r].y() + dot4[r].z() + dot4[r].w();
+                                const float val = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+                                if (sg.leader()) logits[r * expert_count + e] = val;
+                            }
+                        });
+                });
+            };
+            if (tokens == 2) return run_multi.template operator()<2>();
+            if (tokens == 3) return run_multi.template operator()<3>();
+            return run_multi.template operator()<4>();
+        }
+        const auto work = checked_mul(total, sg_width);
         return queue.submit([&](sycl::handler& handler) {
             handler.depends_on(deps);
             handler.parallel_for(sycl::nd_range<1>(work, wg_width),

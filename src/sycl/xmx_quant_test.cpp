@@ -760,6 +760,155 @@ int main(int argc, char** argv) {
                 }
             }
 
+            // Test & benchmark ESIMD dp4a Per-Channel GEMV (rows=1..4)
+            {
+                const std::size_t N = 2048, K = 4096;
+                std::vector<float> w_orig(N * K);
+                for (std::size_t i = 0; i < w_orig.size(); ++i) {
+                    w_orig[i] = static_cast<float>((static_cast<int>((i * 2654435761u) >> 16) % 2001) - 1000) * 1e-3f;
+                }
+                auto packed = xmx::pack_weights_per_channel(w_orig, N, K, xmx::Bits::i8);
+                auto* w_d = sycl::malloc_device<std::uint32_t>(packed.words.size(), queue);
+                queue.memcpy(w_d, packed.words.data(), packed.words.size() * sizeof(std::uint32_t)).wait_and_throw();
+                for (std::size_t R : {std::size_t(1), std::size_t(2), std::size_t(4)}) {
+                    std::vector<std::int8_t> aq_h(R * K);
+                    std::vector<float> asc_h(R);
+                    for (std::size_t r = 0; r < R; ++r) {
+                        asc_h[r] = 0.01f * static_cast<float>(r + 1);
+                        for (std::size_t k = 0; k < K; ++k) {
+                            aq_h[r * K + k] = static_cast<std::int8_t>(((r * 131 + k * 37) % 251) - 125);
+                        }
+                    }
+                    auto* aq_d = sycl::malloc_device<std::int8_t>(R * K, queue);
+                    auto* asc_d = sycl::malloc_device<float>(R, queue);
+                    auto* c_d = sycl::malloc_device<float>(R * N, queue);
+                    queue.memcpy(aq_d, aq_h.data(), R * K).wait_and_throw();
+                    queue.memcpy(asc_d, asc_h.data(), R * sizeof(float)).wait_and_throw();
+                    xmx::multiply_per_channel_dp4a_gemv(queue, R, N, K, aq_d, asc_d, w_d, c_d).wait_and_throw();
+                    std::vector<float> h_c(R * N);
+                    queue.memcpy(h_c.data(), c_d, R * N * sizeof(float)).wait_and_throw();
+                    double dot = 0, n1 = 0, n2 = 0;
+                    for (std::size_t r = 0; r < R; ++r) {
+                        for (std::size_t n = 0; n < 128; ++n) {
+                            float ref = 0.0f;
+                            for (std::size_t k = 0; k < K; ++k) ref += float(aq_h[r * K + k]) * asc_h[r] * w_orig[n * K + k];
+                            const float got = h_c[r * N + n];
+                            dot += double(got) * double(ref);
+                            n1 += double(got) * double(got);
+                            n2 += double(ref) * double(ref);
+                        }
+                    }
+                    const double cos_sim = dot / (std::sqrt(n1) * std::sqrt(n2) + 1e-30);
+                    // Microbenchmark 50 iters
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int it = 0; it < 50; ++it) {
+                        xmx::multiply_per_channel_dp4a_gemv(queue, R, N, K, aq_d, asc_d, w_d, c_d);
+                    }
+                    queue.wait_and_throw();
+                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 50.0;
+                    const double gbs = (static_cast<double>(N * K) / 1e9) / (ms / 1e3);
+                    std::cout << "PASS PC-DP4A int8 R=" << R << " N=" << N << " K=" << K
+                              << " cos=" << cos_sim << " " << ms << " ms (" << gbs << " GB/s)\n";
+                    sycl::free(aq_d, queue);
+                    sycl::free(asc_d, queue);
+                    sycl::free(c_d, queue);
+                    if (cos_sim < 0.999) throw std::runtime_error("PC-DP4A int8 test failed");
+                }
+                sycl::free(w_d, queue);
+            }
+
+            // Test & benchmark ESIMD dp4a INT4 MoE (XOR-offset s4 -> ssdp4a)
+            {
+                const std::size_t E = 8, I = 512, H = 2048;
+                std::vector<float> wg(I * H), wu(I * H), wd(H * I);
+                for (std::size_t i = 0; i < wg.size(); ++i) {
+                    wg[i] = static_cast<float>((static_cast<int>((i * 2654435761u) >> 16) % 2001) - 1000) * 1e-3f;
+                    wu[i] = static_cast<float>((static_cast<int>(((i + 17) * 2246822519u) >> 16) % 2001) - 1000) * 1e-3f;
+                }
+                for (std::size_t i = 0; i < wd.size(); ++i) {
+                    wd[i] = static_cast<float>((static_cast<int>(((i + 31) * 3266489917u) >> 16) % 2001) - 1000) * 1e-3f;
+                }
+                auto pg = xmx::pack_weights_per_channel(wg, I, H, xmx::Bits::i4);
+                auto pu = xmx::pack_weights_per_channel(wu, I, H, xmx::Bits::i4);
+                auto pd = xmx::pack_weights_per_channel(wd, H, I, xmx::Bits::i4);
+                auto* wg_d = sycl::malloc_device<std::uint32_t>(pg.words.size(), queue);
+                auto* wu_d = sycl::malloc_device<std::uint32_t>(pu.words.size(), queue);
+                auto* wd_d = sycl::malloc_device<std::uint32_t>(pd.words.size(), queue);
+                queue.memcpy(wg_d, pg.words.data(), pg.words.size() * 4).wait_and_throw();
+                queue.memcpy(wu_d, pu.words.data(), pu.words.size() * 4).wait_and_throw();
+                queue.memcpy(wd_d, pd.words.data(), pd.words.size() * 4).wait_and_throw();
+
+                std::vector<std::int8_t> aq_h(H);
+                float asc_h = 0.01f;
+                for (std::size_t k = 0; k < H; ++k) aq_h[k] = static_cast<std::int8_t>(((k * 53) % 251) - 125);
+                auto* aq_d = sycl::malloc_device<std::int8_t>(H, queue);
+                auto* asc_d = sycl::malloc_device<float>(1, queue);
+                auto* mid_bf = sycl::malloc_device<xmx::Activation>(E * I, queue);
+                auto* mid_q = sycl::malloc_device<std::int8_t>(E * I, queue);
+                auto* mid_sc = sycl::malloc_device<float>(E, queue);
+                auto* out_d = sycl::malloc_device<float>(E * H, queue);
+                queue.memcpy(aq_d, aq_h.data(), H).wait_and_throw();
+                queue.memcpy(asc_d, &asc_h, 4).wait_and_throw();
+
+                std::vector<xmx::XveMultiSwigluJob> sj_h(E);
+                std::vector<xmx::XveMultiDownJob> dj_h(E);
+                for (std::size_t e = 0; e < E; ++e) {
+                    sj_h[e].gate_weights = wg_d; sj_h[e].up_weights = wu_d; sj_h[e].count = 1;
+                    sj_h[e].in_slot[0] = 0; sj_h[e].out_slot[0] = static_cast<std::uint8_t>(e);
+                    dj_h[e].down_weights = wd_d; dj_h[e].count = 1;
+                    dj_h[e].in_slot[0] = static_cast<std::uint8_t>(e); dj_h[e].out_slot[0] = static_cast<std::uint8_t>(e);
+                }
+                auto* sj_d = sycl::malloc_device<xmx::XveMultiSwigluJob>(E, queue);
+                auto* dj_d = sycl::malloc_device<xmx::XveMultiDownJob>(E, queue);
+                queue.memcpy(sj_d, sj_h.data(), E * sizeof(xmx::XveMultiSwigluJob)).wait_and_throw();
+                queue.memcpy(dj_d, dj_h.data(), E * sizeof(xmx::XveMultiDownJob)).wait_and_throw();
+
+                auto fe = xmx::fused_swiglu_pc_dp4a_multi_dev(queue, xmx::Bits::i4, I, H, sj_d, E, aq_d, asc_d, mid_bf);
+                fe.wait_and_throw();
+                std::vector<xmx::Activation> h_mid(I);
+                queue.memcpy(h_mid.data(), mid_bf, I * sizeof(xmx::Activation)).wait_and_throw();
+                // Compare against reference BF16 XVE kernel on the exact same packed INT4 weights
+                std::vector<xmx::Activation> a_bf_h(H);
+                for (std::size_t k = 0; k < H; ++k) a_bf_h[k] = xmx::Activation(float(aq_h[k]) * asc_h);
+                auto* a_bf_d = sycl::malloc_device<xmx::Activation>(H, queue);
+                auto* ref_bf_d = sycl::malloc_device<xmx::Activation>(E * I, queue);
+                queue.memcpy(a_bf_d, a_bf_h.data(), H * sizeof(xmx::Activation)).wait_and_throw();
+                xmx::fused_swiglu_pc_xve_multi_dev(queue, xmx::Bits::i4, I, H, sj_d, E, a_bf_d, ref_bf_d).wait_and_throw();
+                std::vector<xmx::Activation> h_ref(I);
+                queue.memcpy(h_ref.data(), ref_bf_d, I * sizeof(xmx::Activation)).wait_and_throw();
+                sycl::free(a_bf_d, queue);
+                sycl::free(ref_bf_d, queue);
+                double dot = 0, n1 = 0, n2 = 0;
+                for (std::size_t i = 0; i < I; ++i) {
+                    const float ref = static_cast<float>(h_ref[i]);
+                    const float got = static_cast<float>(h_mid[i]);
+                    dot += double(got) * double(ref);
+                    n1 += double(got) * double(got);
+                    n2 += double(ref) * double(ref);
+                }
+                const double cos_gu = dot / (std::sqrt(n1) * std::sqrt(n2) + 1e-30);
+                auto fq = xmx::fwht_quantize_per_token(queue, E, I, mid_bf, mid_q, mid_sc);
+                auto de = xmx::multiply_indirect_pc_dp4a_multi_dev(queue, xmx::Bits::i4, H, I, dj_d, E, mid_q, mid_sc, out_d, {fq});
+                de.wait_and_throw();
+
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int it = 0; it < 50; ++it) {
+                    auto e1 = xmx::fused_swiglu_pc_dp4a_multi_dev(queue, xmx::Bits::i4, I, H, sj_d, E, aq_d, asc_d, mid_bf);
+                    auto e2 = xmx::fwht_quantize_per_token(queue, E, I, mid_bf, mid_q, mid_sc, {e1});
+                    xmx::multiply_indirect_pc_dp4a_multi_dev(queue, xmx::Bits::i4, H, I, dj_d, E, mid_q, mid_sc, out_d, {e2});
+                }
+                queue.wait_and_throw();
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 50.0;
+                const double bytes = static_cast<double>(E) * 3.0 * static_cast<double>(I * H) * 0.5;
+                std::cout << "PASS PC-DP4A MoE-8x int4 cos_vs_xve=" << cos_gu << " " << ms << " ms ("
+                          << (bytes / 1e9) / (ms / 1e3) << " GB/s)\n";
+                sycl::free(wg_d, queue); sycl::free(wu_d, queue); sycl::free(wd_d, queue);
+                sycl::free(aq_d, queue); sycl::free(asc_d, queue); sycl::free(mid_bf, queue);
+                sycl::free(mid_q, queue); sycl::free(mid_sc, queue); sycl::free(out_d, queue);
+                sycl::free(sj_d, queue); sycl::free(dj_d, queue);
+                if (cos_gu < 0.999) throw std::runtime_error("PC-DP4A MoE-8x int4 test failed");
+            }
+
             return 0;
         }
         if (subbyte) {

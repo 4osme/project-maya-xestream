@@ -205,6 +205,22 @@ sycl::event multiply_xve_gemv(sycl::queue& queue, Bits bits, std::size_t rows,
                               const Activation* a, const std::uint32_t* b, float* c,
                               const std::vector<sycl::event>& deps = {});
 
+// Fused XVE GEMV + argmax for lm_head (rows 1..4, large outputs): avoids materializing
+// the full [rows, outputs] logits buffer and runs a 2-stage WG->row argmax reduction.
+// scratch_vals and scratch_ids each need at least rows * ceil(ceil(outputs/16)/8) elements.
+sycl::event multiply_xve_gemv_argmax(sycl::queue& queue, Bits bits, std::size_t rows,
+                                     std::size_t outputs, std::size_t inputs,
+                                     const Activation* a, const std::uint32_t* b,
+                                     std::uint32_t* out_ids,
+                                     float* scratch_vals, std::uint32_t* scratch_ids,
+                                     const std::vector<sycl::event>& deps = {});
+
+// On-GPU Group-128 INT8 -> Group-128 INT4 re-quantizer (used to build a 2x faster
+// INT4 lm_head copy for MTP draft proposals without touching Target INT8 lm_head).
+sycl::event requantize_i8_to_i4(sycl::queue& queue, std::size_t outputs, std::size_t inputs,
+                                const std::uint32_t* src_i8, std::uint32_t* dst_i4,
+                                const std::vector<sycl::event>& deps = {});
+
 struct XveSwigluJob {
     const std::uint32_t* gate_weights;
     const std::uint32_t* up_weights;
@@ -341,6 +357,35 @@ sycl::event multiply_per_channel_xve_gemv(
     const Activation* a, const std::uint32_t* weights, float* c,
     const std::vector<sycl::event>& deps = {});
 
+struct PcXveProj {
+    const std::uint32_t* weights{};
+    float* out{};
+    std::size_t outputs{};
+};
+
+// Fused 4-way per-channel XVE GEMV sharing a single BF16 input (e.g. QSA q_gate/k/v/idx_qk
+// or GDN qkv/z/a/b): 1 kernel launch instead of 4, shared L1 input, zero tail effect on tiny projs.
+sycl::event multiply_per_channel_xve_gemv_multi4(
+    sycl::queue& queue, Bits bits, std::size_t rows, std::size_t inputs,
+    const Activation* a, const PcXveProj& p0, const PcXveProj& p1,
+    const PcXveProj& p2, const PcXveProj& p3,
+    const std::vector<sycl::event>& deps = {});
+
+// ESIMD native dp4a (s8 x s8 -> s32) Per-Channel GEMV for INT8 weights (rows=1..4):
+// 256-byte LSC block loads + 4-MAC/instruction dp4a, zero shuffles, zero K-loop dequant.
+sycl::event multiply_per_channel_dp4a_gemv(
+    sycl::queue& queue, std::size_t rows, std::size_t outputs, std::size_t inputs,
+    const std::int8_t* a_q, const float* a_scale,
+    const std::uint32_t* weights, float* c,
+    const std::vector<sycl::event>& deps = {});
+
+sycl::event multiply_per_channel_dp4a_gemv_multi4(
+    sycl::queue& queue, std::size_t rows, std::size_t inputs,
+    const std::int8_t* a_q, const float* a_scale,
+    const PcXveProj& p0, const PcXveProj& p1,
+    const PcXveProj& p2, const PcXveProj& p3,
+    const std::vector<sycl::event>& deps = {});
+
 // Multi-row (rows=1..4) Fused Gate+Up+SwiGLU Per-Channel XVE GEMV for shared_expert Decode & MTP verify.
 sycl::event fused_swiglu_pc_xve_gemv(
     sycl::queue& queue, Bits bits, std::size_t rows,
@@ -374,6 +419,22 @@ sycl::event multiply_indirect_pc_xve_multi_dev(
     sycl::queue& queue, Bits bits, std::size_t outputs, std::size_t inputs,
     const XveMultiDownJob* jobs_dev, std::size_t job_count,
     const Activation* mid_bf_slots, float* exp_out_base,
+    const std::vector<sycl::event>& deps = {});
+
+// ESIMD native dp4a (256B LSC loads + XOR-offset s4/s8 -> ssdp4a) deduplicated MoE kernels
+// for rows=1..4 (XveMultiSwigluJob / XveMultiDownJob, count=1..4).
+sycl::event fused_swiglu_pc_dp4a_multi_dev(
+    sycl::queue& queue, Bits bits, std::size_t intermediate, std::size_t inputs,
+    const XveMultiSwigluJob* jobs_dev, std::size_t job_count,
+    const std::int8_t* a_q_slots, const float* a_scale_slots,
+    Activation* mid_bf_slots,
+    const std::vector<sycl::event>& deps = {});
+
+sycl::event multiply_indirect_pc_dp4a_multi_dev(
+    sycl::queue& queue, Bits bits, std::size_t outputs, std::size_t inputs,
+    const XveMultiDownJob* jobs_dev, std::size_t job_count,
+    const std::int8_t* mid_q_slots, const float* mid_scale_slots,
+    float* exp_out_base,
     const std::vector<sycl::event>& deps = {});
 
 } // namespace maya::xmx
