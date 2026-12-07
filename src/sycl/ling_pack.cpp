@@ -29,9 +29,18 @@ Pack::Pack(const std::filesystem::path& root, Kind kind) {
     std::ifstream file(root / "index.txt");
     std::string line;
     const bool nextn = kind == Kind::nextn;
-    const std::string_view header = nextn ? "LINGNEXTN 1" : "LINGPACK 1";
-    if (!std::getline(file, line) || line != header) {
-        throw std::runtime_error("expected " + std::string(header) + " at " + (root / "index.txt").string());
+    bool is_v2 = false;
+    if (!std::getline(file, line)) {
+        throw std::runtime_error("cannot read header at " + (root / "index.txt").string());
+    }
+    if (nextn) {
+        if (line != "LINGNEXTN 1") {
+            throw std::runtime_error("expected LINGNEXTN 1 at " + (root / "index.txt").string());
+        }
+    } else if (line == "LINGPACK 2") {
+        is_v2 = true;
+    } else if (line != "LINGPACK 1") {
+        throw std::runtime_error("expected LINGPACK 1 or LINGPACK 2 at " + (root / "index.txt").string());
     }
     const auto bytes = std::filesystem::file_size(root / "weights.bin");
     if (bytes == 0 || bytes > std::numeric_limits<std::ptrdiff_t>::max()) {
@@ -39,7 +48,24 @@ Pack::Pack(const std::filesystem::path& root, Kind kind) {
     }
     size_ = static_cast<std::size_t>(bytes);
     std::size_t previous_end = 0;
+    auto is_routed_expert = [](std::string_view name) {
+        return name.find(".e.") != std::string_view::npos &&
+               (name.ends_with(".g") || name.ends_with(".u") || name.ends_with(".d"));
+    };
     while (std::getline(file, line)) {
+        if (line.empty()) continue;
+        if (is_v2 && line.starts_with("meta ")) {
+            std::istringstream mrow(line.substr(5));
+            std::string key, val;
+            if (!(mrow >> key >> val)) {
+                throw std::runtime_error("invalid LINGPACK 2 meta line: " + line.substr(0, 160));
+            }
+            if (key == "format") format_name_ = val;
+            else if (key == "expert_quant") expert_per_channel_ = (val == "per_channel");
+            else if (key == "hadamard_gate_up") hadamard_gate_up_ = std::stoull(val);
+            else if (key == "hadamard_down") hadamard_down_ = std::stoull(val);
+            continue;
+        }
         Tensor t{};
         std::istringstream row(line);
         std::string name;
@@ -59,6 +85,11 @@ Pack::Pack(const std::filesystem::path& root, Kind kind) {
             t.bytes = mul(mul(mul(t.batches, t.outputs), t.inputs), sizeof(float));
         } else if (nextn) {
             t.bytes = mul(mul(xmx::bf16_word_count(t.outputs, t.inputs), t.batches), sizeof(std::uint32_t));
+        } else if (expert_per_channel_ && is_routed_expert(name)) {
+            t.per_channel = true;
+            t.hadamard_block_size = name.ends_with(".d") ? hadamard_down_ : hadamard_gate_up_;
+            t.bytes = mul(mul(xmx::per_channel_word_count(t.outputs, t.inputs, static_cast<xmx::Bits>(t.bits)),
+                              t.batches), sizeof(std::uint32_t));
         } else {
             t.bytes = mul(mul(xmx::packed_word_count(t.outputs, t.inputs, static_cast<xmx::Bits>(t.bits)),
                               t.batches), sizeof(std::uint32_t));

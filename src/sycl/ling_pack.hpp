@@ -16,6 +16,8 @@ struct Tensor {
     std::size_t inputs;
     std::size_t offset;
     std::size_t bytes;
+    bool per_channel = false;
+    std::size_t hadamard_block_size = 0;
 };
 
 class Pack {
@@ -30,11 +32,19 @@ public:
                          std::size_t batches = 1) const;
     const void* data(const Tensor& tensor) const;
     void release_payload() noexcept;
+    bool expert_per_channel() const noexcept { return expert_per_channel_; }
+    std::size_t hadamard_gate_up() const noexcept { return hadamard_gate_up_; }
+    std::size_t hadamard_down() const noexcept { return hadamard_down_; }
+    const std::string& format_name() const noexcept { return format_name_; }
 private:
     void validate_nextn() const;
     const std::byte* mapped_ = nullptr;
     std::size_t size_ = 0;
     std::unordered_map<std::string, Tensor> index_;
+    bool expert_per_channel_ = false;
+    std::size_t hadamard_gate_up_ = 0;
+    std::size_t hadamard_down_ = 0;
+    std::string format_name_;
 };
 
 } // namespace maya::ling

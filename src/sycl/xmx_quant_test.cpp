@@ -452,10 +452,11 @@ void test_hc_up_pre_mix(sycl::queue& queue, xmx::Bits bits, std::size_t rows) {
 
 int main(int argc, char** argv) {
     const auto mode = argc == 2 ? std::string_view(argv[1]) : std::string_view{};
+    const bool hadamard_mode = mode == "--hadamard";
     const bool subbyte = mode == "--subbyte" || mode == "--subbyte-bench";
     const bool bench = mode == "--bench" || mode == "--subbyte-bench";
-    if (argc != 1 && !bench && !subbyte) {
-        std::cerr << "Usage: maya-xmx-quant-test [--bench|--subbyte|--subbyte-bench]\n";
+    if (argc != 1 && !bench && !subbyte && !hadamard_mode) {
+        std::cerr << "Usage: maya-xmx-quant-test [--bench|--subbyte|--subbyte-bench|--hadamard]\n";
         return 2;
     }
     try {
@@ -465,6 +466,199 @@ int main(int argc, char** argv) {
             }
         }, sycl::property::queue::enable_profiling{});
         std::cout << queue.get_device().get_info<sycl::info::device::name>() << std::endl;
+        if (hadamard_mode) {
+            auto fwht_cpu = [](std::vector<float>& v, std::size_t rows, std::size_t width) {
+                const float inv = 1.0f / std::sqrt(static_cast<float>(width));
+                for (std::size_t r = 0; r < rows; ++r) {
+                    float* row = v.data() + r * width;
+                    for (std::size_t h = 1; h < width; h <<= 1) {
+                        for (std::size_t i = 0; i < width; i += 2 * h) {
+                            for (std::size_t j = 0; j < h; ++j) {
+                                float a = row[i + j], b = row[i + j + h];
+                                row[i + j] = a + b;
+                                row[i + j + h] = a - b;
+                            }
+                        }
+                    }
+                    for (std::size_t i = 0; i < width; ++i) row[i] *= inv;
+                }
+            };
+
+            // 1. Test FWHT BF16 involutiveness
+            for (std::size_t width : {512ul, 2048ul}) {
+                const std::size_t rows = 8;
+                std::vector<xmx::Activation> h_in(rows * width), h_out(rows * width);
+                for (std::size_t i = 0; i < h_in.size(); ++i) {
+                    h_in[i] = xmx::Activation(0.5f * std::sin(static_cast<float>(i % 311) * 0.17f));
+                }
+                auto* d_buf = sycl::malloc_device<xmx::Activation>(rows * width, queue);
+                queue.memcpy(d_buf, h_in.data(), h_in.size() * sizeof(xmx::Activation)).wait();
+                auto e1 = xmx::fwht_bf16(queue, rows, width, d_buf, d_buf);
+                xmx::fwht_bf16(queue, rows, width, d_buf, d_buf, {e1}).wait_and_throw();
+                queue.memcpy(h_out.data(), d_buf, h_out.size() * sizeof(xmx::Activation)).wait();
+                float max_d = 0.0f;
+                for (std::size_t i = 0; i < h_in.size(); ++i) {
+                    max_d = std::max(max_d, std::abs(float(h_in[i]) - float(h_out[i])));
+                }
+                sycl::free(d_buf, queue);
+                std::cout << "PASS fwht_bf16 involutive width=" << width << " max_diff=" << max_d << '\n';
+                if (max_d > 0.05f) throw std::runtime_error("fwht_bf16 tolerance exceeded");
+            }
+
+            // 2. Test FWHT + Per-Channel XMX DPAS accuracy & Prefill speed vs Group-128 DPAS
+            for (auto bits : {xmx::Bits::i4, xmx::Bits::i8}) {
+                const std::size_t M = 256, N = 512, K = 2048;
+                std::vector<float> w_orig(N * K);
+                std::uint64_t rng = 0x123456789abcdef0ULL;
+                auto next_f = [&]() -> float {
+                    rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+                    const float u = static_cast<float>((rng >> 40) & 0xFFFFFFu) / 16777216.0f;
+                    return (u - 0.5f) * 2.0f;
+                };
+                for (std::size_t i = 0; i < w_orig.size(); ++i) {
+                    w_orig[i] = 0.03f * (next_f() + next_f() + next_f()) * 0.5f;
+                }
+                std::vector<float> w_rot = w_orig;
+                fwht_cpu(w_rot, N, K);
+                auto pc_packed = xmx::pack_weights_per_channel(w_rot, N, K, bits);
+                auto g128_packed = xmx::pack_weights(w_orig, N, K, bits);
+
+                std::vector<xmx::Activation> a_host(M * K);
+                for (std::size_t i = 0; i < a_host.size(); ++i) {
+                    a_host[i] = xmx::Activation(0.4f * (next_f() + next_f()) * 0.5f);
+                }
+
+                auto* a_bf = sycl::malloc_device<xmx::Activation>(M * K, queue);
+                auto* a_q = sycl::malloc_device<std::int8_t>(M * K, queue);
+                auto* a_sc = sycl::malloc_device<float>(M, queue);
+                auto* w_pc = sycl::malloc_device<std::uint32_t>(pc_packed.words.size(), queue);
+                auto* w_g128 = sycl::malloc_device<std::uint32_t>(g128_packed.words.size(), queue);
+                auto* c_pc = sycl::malloc_device<float>(M * N, queue);
+                auto* c_g128 = sycl::malloc_device<float>(M * N, queue);
+
+                queue.memcpy(a_bf, a_host.data(), a_host.size() * sizeof(xmx::Activation)).wait();
+                queue.memcpy(w_pc, pc_packed.words.data(), pc_packed.words.size() * sizeof(std::uint32_t)).wait();
+                queue.memcpy(w_g128, g128_packed.words.data(), g128_packed.words.size() * sizeof(std::uint32_t)).wait();
+
+                xmx::IntegerScratch scratch{};
+                const std::size_t sc_groups = xmx::row_pad(M) * (K / xmx::group_k);
+                scratch.values = sycl::malloc_device<std::int8_t>(sc_groups * xmx::group_k, queue);
+                scratch.scales = sycl::malloc_device<float>(sc_groups, queue);
+                scratch.groups = sc_groups;
+                scratch.split_k_floats = M * N * 8;
+                scratch.split_k = sycl::malloc_device<float>(scratch.split_k_floats, queue);
+
+                auto fq = xmx::fwht_quantize_per_token(queue, M, K, a_bf, a_q, a_sc);
+                xmx::multiply_per_channel_dpas(queue, bits, M, N, K, a_q, a_sc, w_pc, c_pc, {fq}).wait_and_throw();
+                xmx::multiply(queue, bits, M, N, K, a_bf, w_g128, c_g128, {}, xmx::Dot::subbyte, &scratch).wait_and_throw();
+
+                std::vector<float> h_pc(M * N), h_g128(M * N);
+                queue.memcpy(h_pc.data(), c_pc, h_pc.size() * sizeof(float)).wait();
+                queue.memcpy(h_g128.data(), c_g128, h_g128.size() * sizeof(float)).wait();
+                double dot = 0, n1 = 0, n2 = 0;
+                for (std::size_t i = 0; i < M * N; ++i) {
+                    dot += double(h_pc[i]) * double(h_g128[i]);
+                    n1 += double(h_pc[i]) * double(h_pc[i]);
+                    n2 += double(h_g128[i]) * double(h_g128[i]);
+                }
+                const double cos_sim = dot / (std::sqrt(n1) * std::sqrt(n2) + 1e-30);
+                std::cout << "PASS Hadamard Per-Channel DPAS int" << (bits == xmx::Bits::i4 ? 4 : 8)
+                          << " M=" << M << " N=" << N << " K=" << K << " cos_sim_vs_g128=" << cos_sim << '\n';
+                if (cos_sim < (bits == xmx::Bits::i4 ? 0.975 : 0.999)) {
+                    throw std::runtime_error("Hadamard Per-Channel DPAS accuracy failed");
+                }
+
+                constexpr int kReps = 50;
+                auto t0 = std::chrono::steady_clock::now();
+                for (int r = 0; r < kReps; ++r) {
+                    xmx::multiply_per_channel_dpas(queue, bits, M, N, K, a_q, a_sc, w_pc, c_pc).wait();
+                }
+                const double pc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / kReps;
+
+                auto prep = xmx::prepare_integer(queue, M, K, a_bf, scratch);
+                prep.wait();
+                auto t1 = std::chrono::steady_clock::now();
+                for (int r = 0; r < kReps; ++r) {
+                    xmx::multiply_prepared(queue, bits, 1, M, N, K, w_g128, c_g128, 0, {}, xmx::Dot::subbyte, scratch).wait();
+                }
+                const double g128_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count() / kReps;
+                const double tops_pc = (2.0 * M * N * K) / (pc_ms * 1e9);
+                const double tops_g128 = (2.0 * M * N * K) / (g128_ms * 1e9);
+                std::cout << "[BENCH Prefill] int" << (bits == xmx::Bits::i4 ? 4 : 8)
+                          << " M=" << M << " N=" << N << " K=" << K
+                          << ": PerChannel=" << pc_ms << " ms (" << tops_pc << " TOPS)"
+                          << " vs Group128=" << g128_ms << " ms (" << tops_g128 << " TOPS)"
+                          << " speedup=" << (g128_ms / pc_ms) << "x\n";
+
+                sycl::free(a_bf, queue);
+                sycl::free(a_q, queue);
+                sycl::free(a_sc, queue);
+                sycl::free(w_pc, queue);
+                sycl::free(w_g128, queue);
+                sycl::free(c_pc, queue);
+                sycl::free(c_g128, queue);
+                sycl::free(scratch.values, queue);
+                sycl::free(scratch.scales, queue);
+                sycl::free(scratch.split_k, queue);
+            }
+
+            // 3. Benchmark Decode MoE-8x M=1 Per-Channel XVE Grouped GEMV + FWHT
+            {
+                constexpr std::size_t experts = 8, hidden = 2048, inter = 512;
+                const std::size_t gu_words = xmx::per_channel_word_count(inter, hidden, xmx::Bits::i4);
+                const std::size_t dn_words = xmx::per_channel_word_count(hidden, inter, xmx::Bits::i4);
+                const std::size_t gu_bytes = gu_words * sizeof(std::uint32_t);
+                const std::size_t dn_bytes = dn_words * sizeof(std::uint32_t);
+                auto* a_dev = sycl::malloc_device<xmx::Activation>(hidden, queue);
+                auto* a_rot = sycl::malloc_device<xmx::Activation>(hidden, queue);
+                auto* mid_dev = sycl::malloc_device<xmx::Activation>(experts * inter, queue);
+                auto* out_dev = sycl::malloc_device<float>(experts * hidden, queue);
+                auto* gu_pool = sycl::malloc_device<std::uint32_t>(experts * 2 * gu_words, queue);
+                auto* dn_pool = sycl::malloc_device<std::uint32_t>(experts * dn_words, queue);
+                auto* swiglu_jobs = sycl::malloc_device<xmx::XveSwigluJob>(experts, queue);
+                auto* down_jobs = sycl::malloc_device<xmx::XveDownJob>(experts, queue);
+                queue.memset(a_dev, 0, hidden * sizeof(xmx::Activation)).wait();
+                queue.memset(gu_pool, 0, experts * 2 * gu_bytes).wait();
+                queue.memset(dn_pool, 0, experts * dn_bytes).wait();
+                std::vector<xmx::XveSwigluJob> h_s(experts);
+                std::vector<xmx::XveDownJob> h_d(experts);
+                for (std::size_t e = 0; e < experts; ++e) {
+                    h_s[e] = {gu_pool + (2 * e) * gu_words, gu_pool + (2 * e + 1) * gu_words, 0, e};
+                    h_d[e] = {dn_pool + e * dn_words, out_dev + e * hidden, e};
+                }
+                queue.memcpy(swiglu_jobs, h_s.data(), experts * sizeof(xmx::XveSwigluJob)).wait();
+                queue.memcpy(down_jobs, h_d.data(), experts * sizeof(xmx::XveDownJob)).wait();
+
+                for (int i = 0; i < 10; ++i) {
+                    auto f0 = xmx::fwht_bf16(queue, 1, hidden, a_dev, a_rot);
+                    auto fe = xmx::fused_swiglu_pc_xve_gemv_dev(queue, xmx::Bits::i4, 1, inter, hidden, swiglu_jobs, experts, a_rot, mid_dev, {f0});
+                    auto f1 = xmx::fwht_bf16(queue, experts, inter, mid_dev, mid_dev, {fe});
+                    xmx::multiply_indirect_pc_xve_gemv_dev(queue, xmx::Bits::i4, 1, hidden, inter, down_jobs, experts, mid_dev, {f1}).wait();
+                }
+                constexpr int iters = 100;
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < iters; ++i) {
+                    auto f0 = xmx::fwht_bf16(queue, 1, hidden, a_dev, a_rot);
+                    auto fe = xmx::fused_swiglu_pc_xve_gemv_dev(queue, xmx::Bits::i4, 1, inter, hidden, swiglu_jobs, experts, a_rot, mid_dev, {f0});
+                    auto f1 = xmx::fwht_bf16(queue, experts, inter, mid_dev, mid_dev, {fe});
+                    xmx::multiply_indirect_pc_xve_gemv_dev(queue, xmx::Bits::i4, 1, hidden, inter, down_jobs, experts, mid_dev, {f1}).wait();
+                }
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iters;
+                const double total_bytes = static_cast<double>(experts) * (2 * gu_bytes + dn_bytes);
+                std::cout << "[BENCH Decode] MoE-8x PerChannel INT4 + FWHT M=1: "
+                          << ms << " ms (" << (total_bytes / (ms * 1e6)) << " GB/s)\n";
+
+                sycl::free(a_dev, queue);
+                sycl::free(a_rot, queue);
+                sycl::free(mid_dev, queue);
+                sycl::free(out_dev, queue);
+                sycl::free(gu_pool, queue);
+                sycl::free(dn_pool, queue);
+                sycl::free(swiglu_jobs, queue);
+                sycl::free(down_jobs, queue);
+            }
+            return 0;
+        }
         if (subbyte) {
             shared_integer_input(queue, xmx::Dot::subbyte);
             for (auto bits : {xmx::Bits::i2, xmx::Bits::i4, xmx::Bits::i8}) {

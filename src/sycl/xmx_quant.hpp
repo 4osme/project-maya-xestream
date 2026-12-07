@@ -62,6 +62,12 @@ PackedMatrix pack_weights(std::span<const float> weights, std::size_t outputs,
                           std::size_t inputs, Bits bits);
 
 std::size_t packed_word_count(std::size_t outputs, std::size_t inputs, Bits bits);
+// Group-less per-channel packed layout (XMX-Hadamard):
+// Outer order: [N_tile], each tile starts with 16 fp32 scales followed by
+// [K_pad * bits / 32][16] packed words (K_pad = ceil(inputs / 32) * 32).
+std::size_t per_channel_word_count(std::size_t outputs, std::size_t inputs, Bits bits);
+PackedMatrix pack_weights_per_channel(std::span<const float> weights, std::size_t outputs,
+                                      std::size_t inputs, Bits bits);
 
 // Native BF16 draft projection. Payload is [N tile][K group][K pair][16]
 // uint32 words, two BF16 values per word (earlier K in the low half).
@@ -211,6 +217,58 @@ sycl::event fused_swiglu_xve_gemv_dev(
     const std::vector<sycl::event>& deps = {});
 
 sycl::event multiply_indirect_xve_gemv_dev(
+    sycl::queue& queue, Bits bits, std::size_t rows, std::size_t outputs,
+    std::size_t inputs, const XveDownJob* jobs_dev, std::size_t job_count,
+    const Activation* mid_bf_slots,
+    const std::vector<sycl::event>& deps = {});
+
+// --- XMX-Hadamard (Group-less Per-Channel + Online FWHT) ---
+
+// Orthonormal Walsh-Hadamard transform along `width` (power of 2, <= 4096).
+// Supports in-place (src == dst).
+sycl::event fwht_bf16(sycl::queue& queue, std::size_t rows, std::size_t width,
+                      const Activation* src, Activation* dst,
+                      const std::vector<sycl::event>& deps = {});
+
+// Fused FWHT + Per-Token symmetric INT8 quantization (BF16 [rows, width] -> int8 [rows, width] + scale [rows]).
+sycl::event fwht_quantize_per_token(sycl::queue& queue, std::size_t rows, std::size_t width,
+                                    const Activation* src, std::int8_t* out_q, float* out_scale,
+                                    const std::vector<sycl::event>& deps = {});
+
+// Fused SwiGLU + FWHT + Per-Token symmetric INT8 quantization.
+sycl::event swiglu_fwht_quantize_per_token(sycl::queue& queue, std::size_t rows, std::size_t width,
+                                           const float* gate, const float* up,
+                                           std::int8_t* out_q, float* out_scale,
+                                           const std::vector<sycl::event>& deps = {});
+
+// Group-less Per-Channel XMX integer DPAS (K-loop runs entirely in INT32, single epilogue scale).
+sycl::event multiply_per_channel_dpas(sycl::queue& queue, Bits bits, std::size_t rows,
+                                      std::size_t outputs, std::size_t inputs,
+                                      const std::int8_t* a_q, const float* a_scale,
+                                      const std::uint32_t* weights, float* c,
+                                      const std::vector<sycl::event>& deps = {});
+
+struct PcDpasJob {
+    const std::uint32_t* weights;
+    float* output;
+    std::size_t row_offset = 0; // row offset into a_q / a_scale
+    std::size_t rows = 0;       // active rows for this job
+};
+
+sycl::event multiply_indirect_per_channel_dpas_dev(
+    sycl::queue& queue, Bits bits, std::size_t max_rows, std::size_t outputs, std::size_t inputs,
+    const PcDpasJob* jobs_dev, std::size_t job_count,
+    const std::int8_t* a_q, const float* a_scale,
+    const std::vector<sycl::event>& deps = {});
+
+// Group-less Per-Channel XVE Grouped GEMV (Decode M=1, no group boundaries).
+sycl::event fused_swiglu_pc_xve_gemv_dev(
+    sycl::queue& queue, Bits bits, std::size_t rows, std::size_t intermediate,
+    std::size_t inputs, const XveSwigluJob* jobs_dev, std::size_t job_count,
+    const Activation* a_slots, Activation* mid_bf_slots,
+    const std::vector<sycl::event>& deps = {});
+
+sycl::event multiply_indirect_pc_xve_gemv_dev(
     sycl::queue& queue, Bits bits, std::size_t rows, std::size_t outputs,
     std::size_t inputs, const XveDownJob* jobs_dev, std::size_t job_count,
     const Activation* mid_bf_slots,

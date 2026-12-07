@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ling_sycl_pack import Checkpoint, Spec, Writer, byte_count, load_factor, pack_matrix, quantized_chunks
+from ling_sycl_pack import Checkpoint, Spec, TILE, Writer, byte_count, load_factor, pack_matrix, quantized_chunks
 
 LAYERS, HIDDEN, VOCAB = 40, 2048, 248320
 EXPERTS, EXP_INTER, SHARED_INTER = 256, 512, 512
@@ -309,25 +309,132 @@ def _init_worker(path: Path):
     _worker_ckpt = Qwen4Checkpoint(path)
 
 
-def _expert_payload(s: Spec, factor_path: Path | None, mse_clip: bool):
+def load_hot_json(path: Path | None):
+    if path is None:
+        return frozenset()
+    data = json.loads(path.read_text())
+    layers = data.get("layers", {})
+    out = set()
+    for layer_s, experts in layers.items():
+        layer = int(layer_s)
+        for e in experts:
+            out.add((layer, int(e)))
+    return frozenset(out)
+
+
+def fwht_rows(x: np.ndarray) -> np.ndarray:
+    """Deterministic orthonormal Walsh-Hadamard transform along the last axis."""
+    n = x.shape[-1]
+    if n <= 0 or (n & (n - 1)) != 0:
+        raise ValueError(f"FWHT length must be a power of 2, got {n}")
+    y = x.astype(np.float32, copy=True)
+    h = 1
+    while h < n:
+        y = y.reshape(*x.shape[:-1], n // (2 * h), 2, h)
+        a = y[..., 0, :].copy()
+        b = y[..., 1, :]
+        y[..., 0, :] = a + b
+        y[..., 1, :] = a - b
+        y = y.reshape(*x.shape)
+        h *= 2
+    y *= np.float32(1.0 / np.sqrt(n))
+    return y
+
+
+def byte_count_per_channel(s: Spec) -> int:
+    if not s.bits:
+        return s.matrices * s.rows * s.cols * 4
+    tiles = (s.rows + TILE - 1) // TILE
+    k_pad = ((s.cols + 31) // 32) * 32
+    return s.matrices * tiles * (1 + k_pad * s.bits // 32) * TILE * 4
+
+
+def pack_matrix_per_channel(w: np.ndarray, bits: int, mse_clip: bool = False) -> np.ndarray:
+    rows, cols = w.shape
+    if not np.isfinite(w).all():
+        raise ValueError("non-finite source weights")
+    tiles = (rows + TILE - 1) // TILE
+    k_pad = ((cols + 31) // 32) * 32
+    per_word = 32 // bits
+    qmin, qmax = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+
+    padded = np.zeros((tiles * TILE, k_pad), dtype=np.float32)
+    padded[:rows, :cols] = w
+
+    max_scale = np.maximum(np.minimum(padded.min(axis=1), 0) / qmin,
+                           np.maximum(padded.max(axis=1), 0) / qmax)
+    if mse_clip and bits == 4:
+        alphas = np.linspace(0.55, 1.00, 19, dtype=np.float32)
+        best_err = np.full(tiles * TILE, np.inf, dtype=np.float32)
+        best_scale = max_scale.copy()
+        active = padded[:, :cols]
+        for a in alphas:
+            sc = max_scale * a
+            safe = np.where(sc > 0, sc, np.float32(1.0))
+            q = np.clip(np.rint(active / safe[:, None]), qmin, qmax)
+            err = np.sum((active - q * sc[:, None]) ** 2, axis=1)
+            better = err < best_err
+            best_err = np.where(better, err, best_err)
+            best_scale = np.where(better, sc, best_scale)
+        scales = best_scale
+    else:
+        scales = max_scale
+
+    safe = np.where(scales > 0, scales, np.float32(1.0))
+    scaled = padded / safe[:, None]
+    codes = np.clip(np.copysign(np.floor(np.abs(scaled) + 0.5), scaled), qmin, qmax).astype(np.int8)
+
+    shape = (tiles, TILE, k_pad // per_word, per_word)
+    mask = (1 << bits) - 1
+    shifts = np.arange(per_word, dtype=np.uint32) * bits
+    words = np.bitwise_or.reduce((codes.reshape(shape).astype(np.uint32) & mask) << shifts, axis=-1)
+    payload = np.empty((tiles, 1 + k_pad // per_word, TILE), dtype="<u4")
+    payload[:, 0, :] = scales.astype("<f4", copy=False).view("<u4").reshape(tiles, TILE)
+    payload[:, 1:, :] = words.transpose(0, 2, 1)
+    return payload
+
+
+def _expert_payload(s: Spec, factor_path: Path | None, mse_clip: bool, hadamard: bool = False):
+    arr = _worker_ckpt.get(s)
+    if hadamard:
+        chunks = []
+        for m in range(s.matrices):
+            w_rot = fwht_rows(arr[m])
+            chunks.append(pack_matrix_per_channel(w_rot, s.bits, mse_clip=mse_clip).tobytes())
+        return b"".join(chunks)
     factor = load_factor(factor_path) if factor_path is not None else None
-    return b"".join(quantized_chunks(s, _worker_ckpt.get(s), factor, mse_clip=mse_clip))
+    return b"".join(quantized_chunks(s, arr, factor, mse_clip=mse_clip))
 
 
 def convert(args):
     validate_config(args.checkpoint)
-    hot = load_hot(args.hot_profile, args.hot_per_layer)
+    hot = load_hot_json(args.hot_json) if args.hot_json else load_hot(args.hot_profile, args.hot_per_layer)
     ckpt = Qwen4Checkpoint(args.checkpoint)
     include_norm = "model.language_model.norm.weight" in ckpt.index
     writer = Writer(args.output, checksum=True)
+    if args.hadamard:
+        writer.lines = [
+            "LINGPACK 2\n",
+            "meta format xmx-hadamard-v1\n",
+            "meta expert_quant per_channel\n",
+            f"meta hadamard_gate_up {HIDDEN}\n",
+            f"meta hadamard_down {EXP_INTER}\n",
+        ]
     pool = None
     pending = deque()
     last_layer = ""
     calibrated = 0
 
+    def write_raw_payload(s: Spec, payload: bytes, expected_bytes: int):
+        if len(payload) != expected_bytes:
+            raise RuntimeError(f"wrong generated payload size: {s.name} ({len(payload)} != {expected_bytes})")
+        offset = writer.offset()
+        writer.write_bytes(payload)
+        writer.add(s, offset)
+
     def flush_one():
-        s, fut = pending.popleft()
-        writer.write_payload(s, fut.result())
+        s, fut, expected = pending.popleft()
+        write_raw_payload(s, fut.result(), expected)
 
     try:
         if args.jobs > 1:
@@ -339,7 +446,8 @@ def convert(args):
                 last_layer = layer
             factor_path = None
             is_expert = ".e." in s.name
-            if is_expert and s.bits in (2, 4):
+            use_hadamard = bool(args.hadamard and is_expert)
+            if is_expert and s.bits in (2, 4) and not use_hadamard:
                 if args.hessian_dir:
                     cand = args.hessian_dir / (s.name + ".npy")
                     if not cand.is_file():
@@ -351,14 +459,23 @@ def convert(args):
                 if factor_path is None and (args.require_gptq or (s.bits == 2 and not args.allow_uncalibrated_int2)):
                     raise ValueError(f"missing GPTQ factor for {s.name}")
             if pool is not None and is_expert:
-                pending.append((s, pool.submit(_expert_payload, s, factor_path, args.mse_clip)))
+                expected = byte_count_per_channel(s) if use_hadamard else byte_count(s)
+                pending.append((s, pool.submit(_expert_payload, s, factor_path, args.mse_clip, use_hadamard), expected))
                 if len(pending) >= 2 * args.jobs:
                     flush_one()
             else:
                 while pending:
                     flush_one()
-                factor = load_factor(factor_path) if factor_path is not None else None
-                writer.write(s, ckpt.get(s), factor, mse_clip=args.mse_clip)
+                if use_hadamard:
+                    arr = ckpt.get(s)
+                    payload = b"".join(
+                        pack_matrix_per_channel(fwht_rows(arr[m]), s.bits, mse_clip=args.mse_clip).tobytes()
+                        for m in range(s.matrices)
+                    )
+                    write_raw_payload(s, payload, byte_count_per_channel(s))
+                else:
+                    factor = load_factor(factor_path) if factor_path is not None else None
+                    writer.write(s, ckpt.get(s), factor, mse_clip=args.mse_clip)
         while pending:
             flush_one()
         writer.publish()
@@ -388,7 +505,10 @@ def main():
     cli.add_argument("--proj-bits", type=int, choices=[2, 4, 8], default=8,
                      help="bit width for attention/HC/shared projections (use --mixed-projections if != 8)")
     cli.add_argument("--hot-profile", type=Path)
+    cli.add_argument("--hot-json", type=Path, help="hot_experts.json specifying per-layer hot expert IDs")
     cli.add_argument("--hot-per-layer", type=int, default=EXPERTS)
+    cli.add_argument("--hadamard", action="store_true",
+                     help="apply Local Walsh-Hadamard rotation + group-less per-channel quantization to routed experts (LINGPACK 2)")
     cli.add_argument("--hessian-dir", type=Path, help="precomputed inverse-Hessian upper Cholesky factors (.npy)")
     cli.add_argument("--require-gptq", action="store_true")
     cli.add_argument("--mse-clip", action="store_true")
