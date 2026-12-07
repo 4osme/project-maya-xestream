@@ -3751,7 +3751,7 @@ sycl::event fused_swiglu_pc_xve_gemv_dev(
     std::size_t inputs, const XveSwigluJob* jobs_dev, std::size_t job_count,
     const Activation* a_slots, Activation* mid_bf_slots,
     const std::vector<sycl::event>& deps) {
-    if (!rows || rows > 4 || !job_count || !intermediate || !inputs || !jobs_dev || !a_slots || !mid_bf_slots) {
+    if (!rows || !job_count || !intermediate || !inputs || !jobs_dev || !a_slots || !mid_bf_slots) {
         throw std::invalid_argument("invalid fused_swiglu_pc_xve_gemv_dev arguments");
     }
     if (bits == Bits::i4) return submit_fused_swiglu_pc_xve_gemv_dev<4>(queue, intermediate, inputs, jobs_dev, job_count, a_slots, mid_bf_slots, deps);
@@ -3763,7 +3763,7 @@ sycl::event multiply_indirect_pc_xve_gemv_dev(
     sycl::queue& queue, Bits bits, std::size_t rows, std::size_t outputs,
     std::size_t inputs, const XveDownJob* jobs_dev, std::size_t job_count,
     const Activation* mid_bf_slots, const std::vector<sycl::event>& deps) {
-    if (!rows || rows > 4 || !job_count || !outputs || !inputs || !jobs_dev || !mid_bf_slots) {
+    if (!rows || !job_count || !outputs || !inputs || !jobs_dev || !mid_bf_slots) {
         throw std::invalid_argument("invalid multiply_indirect_pc_xve_gemv_dev arguments");
     }
     if (bits == Bits::i4) return submit_multiply_indirect_pc_xve_gemv_dev<4>(queue, outputs, inputs, jobs_dev, job_count, mid_bf_slots, deps);
