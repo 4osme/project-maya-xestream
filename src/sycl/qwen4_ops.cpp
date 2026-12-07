@@ -1447,7 +1447,8 @@ static sycl::event gdn_rows(sycl::queue& queue, GdnArgs args, std::size_t rows, 
                     #pragma unroll
                     for (std::size_t t = 0; t < 8; ++t) {
                         const std::size_t col = t * sg_width + lane;
-                        const float out_val = vals[t] * rrms * args.norm[col] * sigmoid(args.z[base + col]);
+                        float out_val = vals[t] * rrms * args.norm[col] * sigmoid(args.z[base + col]);
+                        if (!sycl::isfinite(out_val)) out_val = 0.0f;
                         args.output[base + col] = out_val;
                         if (args.bf_output) {
                             args.bf_output[base + col] = xmx::Activation(out_val);

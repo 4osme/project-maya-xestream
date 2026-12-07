@@ -187,14 +187,16 @@ sycl::event hc_up_pre_mix_quant(sycl::queue& queue, Bits bits, std::size_t rows,
                                 const std::uint32_t* up_weights, const float* hc_normed,
                                 float* layer_in, Activation* bf_out,
                                 const IntegerScratch& in_scratch, IntegerScratch& out_scratch,
-                                const std::vector<sycl::event>& deps = {});
+                                const std::vector<sycl::event>& deps = {},
+                                bool skip_quant = false);
 
 sycl::event hc_up_pre_mix_quant(sycl::queue& queue, Bits bits, std::size_t rows,
                                 std::size_t hidden, std::size_t hc_streams, std::size_t inputs,
                                 const std::uint32_t* up_weights, const Activation* hc_normed,
                                 float* layer_in, Activation* bf_out,
                                 const IntegerScratch& in_scratch, IntegerScratch& out_scratch,
-                                const std::vector<sycl::event>& deps = {});
+                                const std::vector<sycl::event>& deps = {},
+                                bool skip_quant = false);
 
 // Decode-optimized XVE (SIMD16) bandwidth-bound W4A16 / W8A16 GEMV for small M (1..4).
 // Reads existing packed INT4/INT8 tiles directly with BF16 activations (skips DPAS & int8 quantization).
@@ -329,6 +331,49 @@ sycl::event multiply_indirect_pc_xve_mixed_dev(
     sycl::queue& queue, std::size_t outputs, std::size_t inputs,
     const XveMixedDownJob* jobs_dev, std::size_t job_count,
     const Activation* mid_bf_slots,
+    const std::vector<sycl::event>& deps = {});
+
+// Multi-row (rows=1..4) Group-less Per-Channel XVE GEMV for non-routed Decode & MTP verify.
+// Reads each weight word once and shares it across all active rows.
+sycl::event multiply_per_channel_xve_gemv(
+    sycl::queue& queue, Bits bits, std::size_t rows,
+    std::size_t outputs, std::size_t inputs,
+    const Activation* a, const std::uint32_t* weights, float* c,
+    const std::vector<sycl::event>& deps = {});
+
+// Multi-row (rows=1..4) Fused Gate+Up+SwiGLU Per-Channel XVE GEMV for shared_expert Decode & MTP verify.
+sycl::event fused_swiglu_pc_xve_gemv(
+    sycl::queue& queue, Bits bits, std::size_t rows,
+    std::size_t intermediate, std::size_t inputs,
+    const Activation* a, const std::uint32_t* gate_weights, const std::uint32_t* up_weights,
+    Activation* mid_bf, const std::vector<sycl::event>& deps = {});
+
+// Deduplicated multi-row (1..4 rows per unique expert) Per-Channel XVE MoE GEMV for MTP verify.
+struct XveMultiSwigluJob {
+    const std::uint32_t* gate_weights;
+    const std::uint32_t* up_weights;
+    std::uint8_t count = 0; // 1..4 active rows sharing this expert (0 = empty)
+    std::uint8_t in_slot[4]{};
+    std::uint8_t out_slot[4]{};
+};
+
+struct XveMultiDownJob {
+    const std::uint32_t* down_weights;
+    std::uint8_t count = 0; // 1..4 active rows sharing this expert (0 = empty)
+    std::uint8_t in_slot[4]{};
+    std::uint8_t out_slot[4]{}; // slot index into exp_out_base[out_slot * outputs]
+};
+
+sycl::event fused_swiglu_pc_xve_multi_dev(
+    sycl::queue& queue, Bits bits, std::size_t intermediate, std::size_t inputs,
+    const XveMultiSwigluJob* jobs_dev, std::size_t job_count,
+    const Activation* a_slots, Activation* mid_bf_slots,
+    const std::vector<sycl::event>& deps = {});
+
+sycl::event multiply_indirect_pc_xve_multi_dev(
+    sycl::queue& queue, Bits bits, std::size_t outputs, std::size_t inputs,
+    const XveMultiDownJob* jobs_dev, std::size_t job_count,
+    const Activation* mid_bf_slots, float* exp_out_base,
     const std::vector<sycl::event>& deps = {});
 
 } // namespace maya::xmx

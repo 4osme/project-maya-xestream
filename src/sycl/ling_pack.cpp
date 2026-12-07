@@ -52,6 +52,14 @@ Pack::Pack(const std::filesystem::path& root, Kind kind) {
         return name.find(".e.") != std::string_view::npos &&
                (name.ends_with(".g") || name.ends_with(".u") || name.ends_with(".d"));
     };
+    auto is_non_routed_pc = [](std::string_view name) {
+        return name.ends_with(".attn.qkv") || name.ends_with(".attn.z") ||
+               name.ends_with(".attn.a") || name.ends_with(".attn.b") ||
+               name.ends_with(".attn.q_gate") || name.ends_with(".attn.k") ||
+               name.ends_with(".attn.v") || name.ends_with(".attn.idx_qk") ||
+               name.ends_with(".attn.o") || name.ends_with(".ff.g") ||
+               name.ends_with(".ff.u") || name.ends_with(".ff.d");
+    };
     while (std::getline(file, line)) {
         if (line.empty()) continue;
         if (is_v2 && line.starts_with("meta ")) {
@@ -62,8 +70,12 @@ Pack::Pack(const std::filesystem::path& root, Kind kind) {
             }
             if (key == "format") format_name_ = val;
             else if (key == "expert_quant") expert_per_channel_ = (val == "per_channel");
+            else if (key == "non_routed_quant") non_routed_per_channel_ = (val == "per_channel");
             else if (key == "hadamard_gate_up") hadamard_gate_up_ = std::stoull(val);
             else if (key == "hadamard_down") hadamard_down_ = std::stoull(val);
+            else if (key == "hadamard_non_routed") hadamard_non_routed_ = std::stoull(val);
+            else if (key == "hadamard_o_proj") hadamard_o_proj_ = std::stoull(val);
+            else if (key == "hadamard_shared_down") hadamard_shared_down_ = std::stoull(val);
             continue;
         }
         Tensor t{};
@@ -88,6 +100,13 @@ Pack::Pack(const std::filesystem::path& root, Kind kind) {
         } else if (expert_per_channel_ && is_routed_expert(name)) {
             t.per_channel = true;
             t.hadamard_block_size = name.ends_with(".d") ? hadamard_down_ : hadamard_gate_up_;
+            t.bytes = mul(mul(xmx::per_channel_word_count(t.outputs, t.inputs, static_cast<xmx::Bits>(t.bits)),
+                              t.batches), sizeof(std::uint32_t));
+        } else if (non_routed_per_channel_ && is_non_routed_pc(name)) {
+            t.per_channel = true;
+            if (name.ends_with(".attn.o")) t.hadamard_block_size = hadamard_o_proj_;
+            else if (name.ends_with(".ff.d")) t.hadamard_block_size = hadamard_shared_down_;
+            else t.hadamard_block_size = hadamard_non_routed_;
             t.bytes = mul(mul(xmx::per_channel_word_count(t.outputs, t.inputs, static_cast<xmx::Bits>(t.bits)),
                               t.batches), sizeof(std::uint32_t));
         } else {

@@ -38,7 +38,8 @@ PLE_WIDTH = 8192
 PLE_CONV_TAPS = 4
 
 
-def specs(expert_bits=4, hot_bits=4, hot=frozenset(), proj_bits=8, include_norm=False):
+def specs(expert_bits=4, hot_bits=4, hot=frozenset(), proj_bits=8, include_norm=False, non_routed_w4=False):
+    large_nr_bits = 4 if non_routed_w4 else proj_bits
     yield Spec("emb", ("model.language_model.embed_tokens.weight",), VOCAB, HIDDEN, 8)
     yield Spec("head", ("lm_head.weight",), VOCAB, HIDDEN, 8)
     if include_norm:
@@ -66,23 +67,23 @@ def specs(expert_bits=4, hot_bits=4, hot=frozenset(), proj_bits=8, include_norm=
                          HC_STREAMS, HC_WIDTH, 0, transform="first_present")
 
         if (layer + 1) % 4 == 0:
-            yield weight("attn.q_gate", "self_attn.q_proj.weight", QSA_Q_GATE_WIDTH, HIDDEN, proj_bits)
+            yield weight("attn.q_gate", "self_attn.q_proj.weight", QSA_Q_GATE_WIDTH, HIDDEN, large_nr_bits)
             yield weight("attn.k", "self_attn.k_proj.weight", QSA_KV_WIDTH, HIDDEN, proj_bits)
             yield weight("attn.v", "self_attn.v_proj.weight", QSA_KV_WIDTH, HIDDEN, proj_bits)
-            yield weight("attn.o", "self_attn.o_proj.weight", HIDDEN, QSA_Q_WIDTH, proj_bits)
+            yield weight("attn.o", "self_attn.o_proj.weight", HIDDEN, QSA_Q_WIDTH, large_nr_bits)
             yield weight("attn.q_norm", "self_attn.q_norm.weight", 1, QSA_HEAD_DIM, 0)
             yield weight("attn.k_norm", "self_attn.k_norm.weight", 1, QSA_HEAD_DIM, 0)
             yield weight("attn.idx_qk", "self_attn.indexer.index_qk_proj.weight", QSA_IDX_QK_WIDTH, HIDDEN, proj_bits)
             yield weight("attn.idx_q_norm", "self_attn.indexer.q_layernorm.weight", 1, QSA_IDX_DIM, 0)
             yield weight("attn.idx_k_norm", "self_attn.indexer.k_layernorm.weight", 1, QSA_IDX_DIM, 0)
         else:
-            yield weight("attn.qkv", "linear_attn.in_proj_qkv.weight", GDN_QKV_WIDTH, HIDDEN, proj_bits)
-            yield weight("attn.z", "linear_attn.in_proj_z.weight", GDN_V_WIDTH, HIDDEN, proj_bits)
+            yield weight("attn.qkv", "linear_attn.in_proj_qkv.weight", GDN_QKV_WIDTH, HIDDEN, large_nr_bits)
+            yield weight("attn.z", "linear_attn.in_proj_z.weight", GDN_V_WIDTH, HIDDEN, large_nr_bits)
             yield weight("attn.a", "linear_attn.in_proj_a.weight", GDN_V_HEADS, HIDDEN, proj_bits)
             yield weight("attn.b", "linear_attn.in_proj_b.weight", GDN_V_HEADS, HIDDEN, proj_bits)
             yield weight("attn.conv", "linear_attn.conv1d.weight", GDN_QKV_WIDTH, CONV_TAPS, 0, transform="squeeze_conv")
             yield weight("attn.norm", "linear_attn.norm.weight", 1, GDN_DIM, 0)
-            yield weight("attn.o", "linear_attn.out_proj.weight", HIDDEN, GDN_V_WIDTH, proj_bits)
+            yield weight("attn.o", "linear_attn.out_proj.weight", HIDDEN, GDN_V_WIDTH, large_nr_bits)
             yield weight("attn.a_log", "linear_attn.A_log", 1, GDN_V_HEADS, 0)
             yield weight("attn.dt_bias", "linear_attn.dt_bias", 1, GDN_V_HEADS, 0)
 
@@ -103,9 +104,9 @@ def specs(expert_bits=4, hot_bits=4, hot=frozenset(), proj_bits=8, include_norm=
                          1, PLE_WIDTH, 0, transform="first_present")
 
         yield weight("router", "mlp.gate.weight", EXPERTS, HIDDEN, 0)
-        yield weight("ff.g", "mlp.shared_expert.gate_proj.weight", SHARED_INTER, HIDDEN, proj_bits)
-        yield weight("ff.u", "mlp.shared_expert.up_proj.weight", SHARED_INTER, HIDDEN, proj_bits)
-        yield weight("ff.d", "mlp.shared_expert.down_proj.weight", HIDDEN, SHARED_INTER, proj_bits)
+        yield weight("ff.g", "mlp.shared_expert.gate_proj.weight", SHARED_INTER, HIDDEN, large_nr_bits)
+        yield weight("ff.u", "mlp.shared_expert.up_proj.weight", SHARED_INTER, HIDDEN, large_nr_bits)
+        yield weight("ff.d", "mlp.shared_expert.down_proj.weight", HIDDEN, SHARED_INTER, large_nr_bits)
         yield weight("ff.gate", "mlp.shared_expert_gate.weight", 1, HIDDEN, 0)
 
         for expert in range(EXPERTS):
@@ -413,13 +414,26 @@ def convert(args):
     include_norm = "model.language_model.norm.weight" in ckpt.index
     writer = Writer(args.output, checksum=True)
     if args.hadamard:
-        writer.lines = [
-            "LINGPACK 2\n",
-            "meta format xmx-hadamard-v1\n",
-            "meta expert_quant per_channel\n",
-            f"meta hadamard_gate_up {HIDDEN}\n",
-            f"meta hadamard_down {EXP_INTER}\n",
-        ]
+        if args.non_routed_hadamard:
+            writer.lines = [
+                "LINGPACK 2\n",
+                "meta format xmx-hadamard-v2\n",
+                "meta expert_quant per_channel\n",
+                "meta non_routed_quant per_channel\n",
+                f"meta hadamard_gate_up {HIDDEN}\n",
+                f"meta hadamard_down {EXP_INTER}\n",
+                f"meta hadamard_non_routed {HIDDEN}\n",
+                f"meta hadamard_o_proj {GDN_V_WIDTH}\n",
+                f"meta hadamard_shared_down {SHARED_INTER}\n",
+            ]
+        else:
+            writer.lines = [
+                "LINGPACK 2\n",
+                "meta format xmx-hadamard-v1\n",
+                "meta expert_quant per_channel\n",
+                f"meta hadamard_gate_up {HIDDEN}\n",
+                f"meta hadamard_down {EXP_INTER}\n",
+            ]
     pool = None
     pending = deque()
     last_layer = ""
@@ -439,14 +453,21 @@ def convert(args):
     try:
         if args.jobs > 1:
             pool = ProcessPoolExecutor(max_workers=args.jobs, initializer=_init_worker, initargs=(args.checkpoint,))
-        for s in specs(args.expert_bits, args.hot_bits, hot, args.proj_bits, include_norm=include_norm):
+        NON_ROUTED_PC_SUFFIXES = (
+            ".attn.qkv", ".attn.z", ".attn.a", ".attn.b",
+            ".attn.q_gate", ".attn.k", ".attn.v", ".attn.idx_qk",
+            ".attn.o", ".ff.g", ".ff.u", ".ff.d",
+        )
+        for s in specs(args.expert_bits, args.hot_bits, hot, args.proj_bits,
+                       include_norm=include_norm, non_routed_w4=args.non_routed_w4):
             layer = s.name.partition(".")[2].partition(".")[0] if s.name.startswith("l.") else s.name
             if last_layer != layer:
                 print(f"packing {s.name} ...", flush=True)
                 last_layer = layer
             factor_path = None
             is_expert = ".e." in s.name
-            use_hadamard = bool(args.hadamard and is_expert)
+            is_non_routed_pc = s.name.endswith(NON_ROUTED_PC_SUFFIXES)
+            use_hadamard = bool(args.hadamard and (is_expert or (args.non_routed_hadamard and is_non_routed_pc)))
             if is_expert and s.bits in (2, 4) and not use_hadamard:
                 if args.hessian_dir:
                     cand = args.hessian_dir / (s.name + ".npy")
@@ -509,6 +530,10 @@ def main():
     cli.add_argument("--hot-per-layer", type=int, default=EXPERTS)
     cli.add_argument("--hadamard", action="store_true",
                      help="apply Local Walsh-Hadamard rotation + group-less per-channel quantization to routed experts (LINGPACK 2)")
+    cli.add_argument("--non-routed-hadamard", action="store_true",
+                     help="also apply Per-Channel Hadamard quantization to att_proj/o_proj/shared_expert (xmx-hadamard-v2)")
+    cli.add_argument("--non-routed-w4", action="store_true",
+                     help="quantize large non-routed projections (qkv/z/q_gate/o_proj/shared) to INT4 for W4 speed tier")
     cli.add_argument("--hessian-dir", type=Path, help="precomputed inverse-Hessian upper Cholesky factors (.npy)")
     cli.add_argument("--require-gptq", action="store_true")
     cli.add_argument("--mse-clip", action="store_true")

@@ -390,11 +390,10 @@ struct MtpModule::Impl {
                                    x_bf, exp_scratch[routes], shared_out, {pre_m}, xmx::Dot::bf16)};
 
         if (quant_experts) {
-            auto qi = xmx::prepare_integer(compute, 1, hidden, x_bf, in_int_scratch, {pre_m});
             const Selection* sel_ptr = selection;
             const MtpGpuExpert* tbl = gpu_experts_dev;
-            auto* fjobs = fused_jobs_dev;
-            auto* djobs = down_jobs_dev;
+            auto* xjobs = reinterpret_cast<xmx::XveSwigluJob*>(fused_jobs_dev);
+            auto* xdjobs = reinterpret_cast<xmx::XveDownJob*>(down_jobs_dev);
             float* exp_out_ptr = expert_out;
             auto build_ev = compute.submit([&](sycl::handler& h) {
                 h.depends_on(rsel);
@@ -402,18 +401,17 @@ struct MtpModule::Impl {
                     const std::size_t s = idx_id[0];
                     const std::uint32_t e = sel_ptr[0].id[s];
                     const auto& ent = tbl[e];
-                    fjobs[s] = {ent.gate, ent.up, 0, s, 0.0f, 1};
-                    djobs[s] = {ent.down, exp_out_ptr + s * hidden, s, 1};
+                    xjobs[s] = {ent.gate, ent.up, 0, s};
+                    xdjobs[s] = {ent.down, exp_out_ptr + s * hidden, s};
                 });
             });
-            auto fe = xmx::fused_swiglu_quant_indirect_dev(
+            auto* mid_bf = reinterpret_cast<xmx::Activation*>(down_int_scratch.split_k);
+            auto fe = xmx::fused_swiglu_xve_gemv_dev(
                 compute, expert_quant_bits, 1, expert_intermediate, hidden,
-                fused_jobs_dev, routes, in_int_scratch, down_int_scratch, true, {qi, build_ev});
-            auto de = xmx::multiply_indirect_prepared_dev(
+                xjobs, routes, x_bf, mid_bf, {pre_m, build_ev});
+            auto de = xmx::multiply_indirect_xve_gemv_dev(
                 compute, expert_quant_bits, 1, hidden, expert_intermediate,
-                down_jobs_dev, routes, down_int_scratch, {fe}, xmx::Dot::subbyte);
-            in_int_scratch.busy = fe;
-            down_int_scratch.busy = de;
+                xdjobs, routes, mid_bf, {fe});
             ffn_done.push_back(de);
         } else {
             auto pick_ev = copy.memcpy(host_pick, selection, sizeof(Selection), rsel);

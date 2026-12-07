@@ -484,8 +484,8 @@ int main(int argc, char** argv) {
                 }
             };
 
-            // 1. Test FWHT BF16 involutiveness
-            for (std::size_t width : {512ul, 2048ul}) {
+            // 1. Test FWHT BF16 involutiveness (all fast tensor-product widths: 512, 1024, 2048, 4096)
+            for (std::size_t width : {512ul, 1024ul, 2048ul, 4096ul}) {
                 const std::size_t rows = 8;
                 std::vector<xmx::Activation> h_in(rows * width), h_out(rows * width);
                 for (std::size_t i = 0; i < h_in.size(); ++i) {
@@ -656,6 +656,108 @@ int main(int argc, char** argv) {
                 sycl::free(dn_pool, queue);
                 sycl::free(swiglu_jobs, queue);
                 sycl::free(down_jobs, queue);
+            }
+
+            // 4. Test multi-row (R=1..4) multiply_per_channel_xve_gemv (i4/i8, small/med/large N) vs FP32 reference
+            for (auto bits : {xmx::Bits::i4, xmx::Bits::i8}) {
+                for (auto [N, K] : std::vector<std::pair<std::size_t, std::size_t>>{{32, 2048}, {2048, 4096}, {6144, 2048}}) {
+                    for (std::size_t R : {1ul, 2ul, 3ul, 4ul}) {
+                        std::vector<float> w_orig(N * K);
+                        std::uint64_t rng = 0xdeadbeef12345678ULL ^ (N << 12) ^ (K << 3) ^ R;
+                        auto next_f = [&]() -> float {
+                            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+                            return (static_cast<float>((rng >> 40) & 0xFFFFFFu) / 16777216.0f - 0.5f) * 2.0f;
+                        };
+                        for (auto& v : w_orig) v = 0.025f * next_f();
+                        auto pc_packed = xmx::pack_weights_per_channel(w_orig, N, K, bits);
+                        std::vector<xmx::Activation> a_host(R * K);
+                        for (auto& v : a_host) v = xmx::Activation(0.4f * next_f());
+
+                        auto* a_dev = sycl::malloc_device<xmx::Activation>(R * K, queue);
+                        auto* w_dev = sycl::malloc_device<std::uint32_t>(pc_packed.words.size(), queue);
+                        auto* c_xve = sycl::malloc_device<float>(R * N, queue);
+                        queue.memcpy(a_dev, a_host.data(), a_host.size() * sizeof(xmx::Activation)).wait();
+                        queue.memcpy(w_dev, pc_packed.words.data(), pc_packed.words.size() * sizeof(std::uint32_t)).wait();
+
+                        xmx::multiply_per_channel_xve_gemv(queue, bits, R, N, K, a_dev, w_dev, c_xve).wait_and_throw();
+                        std::vector<float> h_xve(R * N);
+                        queue.memcpy(h_xve.data(), c_xve, h_xve.size() * sizeof(float)).wait();
+
+                        double dot = 0, n1 = 0, n2 = 0;
+                        for (std::size_t r = 0; r < R; ++r) {
+                            for (std::size_t n = 0; n < N; ++n) {
+                                float ref = 0.0f;
+                                for (std::size_t k = 0; k < K; ++k) ref += float(a_host[r * K + k]) * w_orig[n * K + k];
+                                const float got = h_xve[r * N + n];
+                                dot += double(got) * double(ref);
+                                n1 += double(got) * double(got);
+                                n2 += double(ref) * double(ref);
+                            }
+                        }
+                        const double cos_sim = dot / (std::sqrt(n1) * std::sqrt(n2) + 1e-30);
+                        sycl::free(a_dev, queue);
+                        sycl::free(w_dev, queue);
+                        sycl::free(c_xve, queue);
+                        if (cos_sim < (bits == xmx::Bits::i4 ? 0.990 : 0.9999)) {
+                            throw std::runtime_error("multiply_per_channel_xve_gemv accuracy failed: cos=" + std::to_string(cos_sim));
+                        }
+                    }
+                }
+                std::cout << "PASS multiply_per_channel_xve_gemv int" << (bits == xmx::Bits::i4 ? 4 : 8) << " R=1..4 N={32,2048,6144}\n";
+            }
+
+            // 5. Test Per-Channel DPAS INT8 across non-routed shapes (M=16,32,64; N=8192,K=2048 and N=2048,K=4096)
+            for (auto [M, N, K] : std::vector<std::tuple<std::size_t, std::size_t, std::size_t>>{
+                     {16, 8192, 2048}, {32, 8192, 2048}, {64, 8192, 2048}, {32, 2048, 4096}, {64, 2048, 4096}}) {
+                std::vector<float> w_orig(N * K);
+                std::uint64_t rng = 0x9988776655443322ULL ^ (M << 16) ^ N ^ K;
+                auto next_f = [&]() -> float {
+                    rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+                    return (static_cast<float>((rng >> 40) & 0xFFFFFFu) / 16777216.0f - 0.5f) * 2.0f;
+                };
+                for (auto& v : w_orig) v = 0.02f * next_f();
+                auto pc_packed = xmx::pack_weights_per_channel(w_orig, N, K, xmx::Bits::i8);
+                std::vector<std::int8_t> aq_host(M * K);
+                std::vector<float> asc_host(M);
+                for (std::size_t i = 0; i < M * K; ++i) aq_host[i] = static_cast<std::int8_t>(int(next_f() * 100.0f));
+                for (std::size_t r = 0; r < M; ++r) asc_host[r] = 0.01f + 0.005f * std::abs(next_f());
+
+                auto* aq_d = sycl::malloc_device<std::int8_t>(M * K, queue);
+                auto* asc_d = sycl::malloc_device<float>(M, queue);
+                auto* w_d = sycl::malloc_device<std::uint32_t>(pc_packed.words.size(), queue);
+                auto* c_d = sycl::malloc_device<float>(M * N, queue);
+                queue.memcpy(aq_d, aq_host.data(), aq_host.size()).wait();
+                queue.memcpy(asc_d, asc_host.data(), asc_host.size() * sizeof(float)).wait();
+                queue.memcpy(w_d, pc_packed.words.data(), pc_packed.words.size() * sizeof(std::uint32_t)).wait();
+                queue.memset(c_d, 0, M * N * sizeof(float)).wait();
+
+                xmx::multiply_per_channel_dpas(queue, xmx::Bits::i8, M, N, K, aq_d, asc_d, w_d, c_d).wait_and_throw();
+                std::vector<float> h_c(M * N);
+                queue.memcpy(h_c.data(), c_d, h_c.size() * sizeof(float)).wait();
+                std::size_t nonfinite = 0;
+                for (float v : h_c) if (!std::isfinite(v)) ++nonfinite;
+                // Spot-check row 0 and last row against FP32 reference
+                double dot = 0, n1 = 0, n2 = 0;
+                for (std::size_t r : {std::size_t(0), M - 1}) {
+                    for (std::size_t n = 0; n < std::min<std::size_t>(N, 256); ++n) {
+                        float ref = 0.0f;
+                        for (std::size_t k = 0; k < K; ++k) ref += float(aq_host[r * K + k]) * asc_host[r] * w_orig[n * K + k];
+                        const float got = h_c[r * N + n];
+                        dot += double(got) * double(ref);
+                        n1 += double(got) * double(got);
+                        n2 += double(ref) * double(ref);
+                    }
+                }
+                const double cos_sim = dot / (std::sqrt(n1) * std::sqrt(n2) + 1e-30);
+                sycl::free(aq_d, queue);
+                sycl::free(asc_d, queue);
+                sycl::free(w_d, queue);
+                sycl::free(c_d, queue);
+                std::cout << "PASS PC-DPAS int8 M=" << M << " N=" << N << " K=" << K
+                          << " nonfinite=" << nonfinite << " cos=" << cos_sim << '\n';
+                if (nonfinite > 0 || cos_sim < 0.999) {
+                    throw std::runtime_error("PC-DPAS int8 shape test failed");
+                }
             }
 
             return 0;

@@ -2165,7 +2165,7 @@ sycl::event gather_int8_batch(sycl::queue& queue, std::size_t rows, std::size_t 
 }
 
 
-template <unsigned B, int M_DPAS, int MR = 1, typename HcNormT = float>
+template <unsigned B, int M_DPAS, int MR = 1, typename HcNormT = float, bool DoQuant = true>
 sycl::event submit_hc_up_pre_mix_quant(
     sycl::queue& queue, std::size_t rows, std::size_t hidden, std::size_t hc_streams, std::size_t inputs,
     const std::uint32_t* up_weights, const HcNormT* hc_normed,
@@ -2196,7 +2196,9 @@ sycl::event submit_hc_up_pre_mix_quant(
 
     std::vector<sycl::event> wait = deps;
     if (in_scratch.prepared) wait.push_back(*in_scratch.prepared);
-    if (out_scratch.busy) wait.push_back(*out_scratch.busy);
+    if constexpr (DoQuant) {
+        if (out_scratch.busy) wait.push_back(*out_scratch.busy);
+    }
 
     const auto grf_props = sycl::ext::oneapi::experimental::properties{
         sycl::ext::intel::experimental::grf_size<(M_DPAS >= 4) ? 256 : 128>};
@@ -2407,7 +2409,32 @@ sycl::event submit_hc_up_pre_mix_quant(
                     }
                 }
 
-                // Store layer_in (FP32), optional bf_out (BF16), and group-128 INT8 quantize into out_scratch.
+                // Store layer_in (FP32), optional bf_out (BF16), and optional group-128 INT8 quantize into out_scratch.
+                if constexpr (!DoQuant) {
+                    #pragma unroll
+                    for (int m = 0; m < MR; ++m) {
+                        const std::size_t row_base = row + m * M_DPAS;
+                        for (int r = 0; r < M_DPAS; ++r) {
+                            const std::size_t gr = row_base + static_cast<std::size_t>(r);
+                            if (gr < rows) {
+                                const int idx = (m * M_DPAS + r) * tile_n;
+                                es::simd<float, tile_n> v0 = mix0.template select<tile_n, 1>(idx).read() * inv_streams;
+                                es::simd<float, tile_n> v1 = mix1.template select<tile_n, 1>(idx).read() * inv_streams;
+                                if (layer_in) {
+                                    es::block_store<float, tile_n>(layer_in + gr * hidden + col0, v0);
+                                    es::block_store<float, tile_n>(layer_in + gr * hidden + col1, v1);
+                                }
+                                if (bf_out) {
+                                    es::simd<Activation, tile_n> bf0 = v0;
+                                    es::simd<Activation, tile_n> bf1 = v1;
+                                    es::block_store<Activation, tile_n>(bf_out + gr * hidden + col0, bf0);
+                                    es::block_store<Activation, tile_n>(bf_out + gr * hidden + col1, bf1);
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
                 #pragma unroll
                 for (int m = 0; m < MR; ++m) {
                     const std::size_t row_base = row + m * M_DPAS;
@@ -2484,8 +2511,10 @@ sycl::event submit_hc_up_pre_mix_quant(
                 }
             });
     });
-    out_scratch.prepared = ev;
-    out_scratch.busy = ev;
+    if constexpr (DoQuant) {
+        out_scratch.prepared = ev;
+        out_scratch.busy = ev;
+    }
     return ev;
 }
 
@@ -2495,32 +2524,33 @@ sycl::event dispatch_hc_up_pre_mix_quant(sycl::queue& queue, Bits bits, std::siz
                                          const std::uint32_t* up_weights, const HcNormT* hc_normed,
                                          float* layer_in, Activation* bf_out,
                                          const IntegerScratch& in_scratch, IntegerScratch& out_scratch,
-                                         const std::vector<sycl::event>& deps) {
+                                         const std::vector<sycl::event>& deps,
+                                         bool skip_quant = false) {
     if (queue.get_backend() != sycl::backend::ext_oneapi_level_zero || !queue.get_device().is_gpu()) {
         throw std::invalid_argument("XMX fused HC requires a Level Zero GPU queue");
     }
     if (!rows || !hidden || !hc_streams || !inputs || hidden % group_k != 0 || inputs % group_k != 0 ||
         !up_weights || !hc_normed || !in_scratch.values || !in_scratch.scales ||
-        !out_scratch.values || !out_scratch.scales || bits == Bits::bf16) {
+        (!skip_quant && (!out_scratch.values || !out_scratch.scales)) || bits == Bits::bf16) {
         throw std::invalid_argument("invalid XMX fused HC arguments");
     }
     packed_word_count(hc_streams * hidden, inputs, bits);
     const auto padded = row_pad(rows);
     if (padded * blocks(inputs, group_k) > in_scratch.groups ||
-        padded * blocks(hidden, group_k) > out_scratch.groups) {
+        (!skip_quant && padded * blocks(hidden, group_k) > out_scratch.groups)) {
         throw std::invalid_argument("XMX fused HC scratch out of bounds");
     }
-    auto dispatch = [&]<unsigned B>() {
-        if (rows == 1) return submit_hc_up_pre_mix_quant<B, 1, 1, HcNormT>(queue, rows, hidden, hc_streams, inputs, up_weights, hc_normed, layer_in, bf_out, in_scratch, out_scratch, deps);
-        if (rows == 2) return submit_hc_up_pre_mix_quant<B, 2, 1, HcNormT>(queue, rows, hidden, hc_streams, inputs, up_weights, hc_normed, layer_in, bf_out, in_scratch, out_scratch, deps);
-        if (rows <= 4) return submit_hc_up_pre_mix_quant<B, 4, 1, HcNormT>(queue, rows, hidden, hc_streams, inputs, up_weights, hc_normed, layer_in, bf_out, in_scratch, out_scratch, deps);
-        if (rows <= 8) return submit_hc_up_pre_mix_quant<B, 8, 1, HcNormT>(queue, rows, hidden, hc_streams, inputs, up_weights, hc_normed, layer_in, bf_out, in_scratch, out_scratch, deps);
-        return submit_hc_up_pre_mix_quant<B, 8, 2, HcNormT>(queue, rows, hidden, hc_streams, inputs, up_weights, hc_normed, layer_in, bf_out, in_scratch, out_scratch, deps);
+    auto dispatch = [&]<unsigned B, bool DoQ>() {
+        if (rows == 1) return submit_hc_up_pre_mix_quant<B, 1, 1, HcNormT, DoQ>(queue, rows, hidden, hc_streams, inputs, up_weights, hc_normed, layer_in, bf_out, in_scratch, out_scratch, deps);
+        if (rows == 2) return submit_hc_up_pre_mix_quant<B, 2, 1, HcNormT, DoQ>(queue, rows, hidden, hc_streams, inputs, up_weights, hc_normed, layer_in, bf_out, in_scratch, out_scratch, deps);
+        if (rows <= 4) return submit_hc_up_pre_mix_quant<B, 4, 1, HcNormT, DoQ>(queue, rows, hidden, hc_streams, inputs, up_weights, hc_normed, layer_in, bf_out, in_scratch, out_scratch, deps);
+        if (rows <= 8) return submit_hc_up_pre_mix_quant<B, 8, 1, HcNormT, DoQ>(queue, rows, hidden, hc_streams, inputs, up_weights, hc_normed, layer_in, bf_out, in_scratch, out_scratch, deps);
+        return submit_hc_up_pre_mix_quant<B, 8, 2, HcNormT, DoQ>(queue, rows, hidden, hc_streams, inputs, up_weights, hc_normed, layer_in, bf_out, in_scratch, out_scratch, deps);
     };
     switch (bits) {
-        case Bits::i2: return dispatch.template operator()<2>();
-        case Bits::i4: return dispatch.template operator()<4>();
-        case Bits::i8: return dispatch.template operator()<8>();
+        case Bits::i2: return skip_quant ? dispatch.template operator()<2, false>() : dispatch.template operator()<2, true>();
+        case Bits::i4: return skip_quant ? dispatch.template operator()<4, false>() : dispatch.template operator()<4, true>();
+        case Bits::i8: return skip_quant ? dispatch.template operator()<8, false>() : dispatch.template operator()<8, true>();
         case Bits::bf16: break;
     }
     throw std::invalid_argument("unsupported bits for XMX fused HC");
@@ -2531,10 +2561,11 @@ sycl::event hc_up_pre_mix_quant(sycl::queue& queue, Bits bits, std::size_t rows,
                                 const std::uint32_t* up_weights, const float* hc_normed,
                                 float* layer_in, Activation* bf_out,
                                 const IntegerScratch& in_scratch, IntegerScratch& out_scratch,
-                                const std::vector<sycl::event>& deps) {
+                                const std::vector<sycl::event>& deps,
+                                bool skip_quant) {
     return dispatch_hc_up_pre_mix_quant<float>(queue, bits, rows, hidden, hc_streams, inputs,
                                                up_weights, hc_normed, layer_in, bf_out,
-                                               in_scratch, out_scratch, deps);
+                                               in_scratch, out_scratch, deps, skip_quant);
 }
 
 sycl::event hc_up_pre_mix_quant(sycl::queue& queue, Bits bits, std::size_t rows,
@@ -2542,10 +2573,11 @@ sycl::event hc_up_pre_mix_quant(sycl::queue& queue, Bits bits, std::size_t rows,
                                 const std::uint32_t* up_weights, const Activation* hc_normed,
                                 float* layer_in, Activation* bf_out,
                                 const IntegerScratch& in_scratch, IntegerScratch& out_scratch,
-                                const std::vector<sycl::event>& deps) {
+                                const std::vector<sycl::event>& deps,
+                                bool skip_quant) {
     return dispatch_hc_up_pre_mix_quant<Activation>(queue, bits, rows, hidden, hc_streams, inputs,
                                                     up_weights, hc_normed, layer_in, bf_out,
-                                                    in_scratch, out_scratch, deps);
+                                                    in_scratch, out_scratch, deps, skip_quant);
 }
 
 template <unsigned B, std::size_t M, std::size_t KS = 8>
@@ -2557,6 +2589,93 @@ sycl::event submit_xve_gemv(sycl::queue& queue, std::size_t rows, std::size_t ou
     constexpr std::size_t per_word = 32u / B;
     constexpr std::size_t k_words = group_k / per_word;
     constexpr std::size_t block_words = (1u + k_words) * tile_n;
+
+    if constexpr (KS == 1) {
+        constexpr std::size_t tiles_per_wg = 8u;
+        const std::size_t tile_wgs = blocks(tiles, tiles_per_wg);
+        return queue.submit([&](sycl::handler& handler) {
+            handler.depends_on(deps);
+            handler.parallel_for(
+                sycl::nd_range<1>({tile_wgs * tiles_per_wg * tile_n}, {tiles_per_wg * tile_n}),
+                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                    const std::size_t g0 = item.get_global_id(0);
+                    const std::size_t nt = g0 / tile_n;
+                    if (nt >= tiles) return;
+                    const std::size_t nl = g0 % tile_n;
+                    auto sg = item.get_sub_group();
+
+                    float acc[M]{};
+                    const std::uint32_t* tile_ptr = b + nt * groups * block_words;
+
+                    for (std::size_t g = 0; g < groups; ++g) {
+                        const std::uint32_t* blk = tile_ptr + g * block_words;
+                        const float ws = *reinterpret_cast<const float*>(blk + nl);
+                        float g_acc[M]{};
+
+                        if constexpr (B == 4) {
+                            for (std::size_t kw_base = 0; kw_base < k_words; kw_base += 2) {
+                                const std::uint32_t w0 = blk[(1u + kw_base) * tile_n + nl];
+                                const std::uint32_t w1 = blk[(1u + kw_base + 1u) * tile_n + nl];
+                                const std::size_t k_base = g * group_k + kw_base * 8u;
+                                #pragma unroll
+                                for (std::size_t m = 0; m < M; ++m) {
+                                    const std::size_t k_idx = k_base + nl;
+                                    const float a_val = (k_idx < inputs) ? static_cast<float>(a[m * inputs + k_idx]) : 0.0f;
+                                    float m_sum = 0.0f;
+                                    #pragma unroll
+                                    for (unsigned p = 0; p < 8; ++p) {
+                                        m_sum += sycl::select_from_group(sg, a_val, p) *
+                                                 static_cast<float>(static_cast<int>(w0 << (28u - p * 4u)) >> 28);
+                                    }
+                                    #pragma unroll
+                                    for (unsigned p = 0; p < 8; ++p) {
+                                        m_sum += sycl::select_from_group(sg, a_val, 8u + p) *
+                                                 static_cast<float>(static_cast<int>(w1 << (28u - p * 4u)) >> 28);
+                                    }
+                                    g_acc[m] += m_sum;
+                                }
+                            }
+                        } else if constexpr (B == 8) {
+                            for (std::size_t kw_base = 0; kw_base < k_words; kw_base += 4) {
+                                const std::uint32_t w0 = blk[(1u + kw_base) * tile_n + nl];
+                                const std::uint32_t w1 = blk[(1u + kw_base + 1u) * tile_n + nl];
+                                const std::uint32_t w2 = blk[(1u + kw_base + 2u) * tile_n + nl];
+                                const std::uint32_t w3 = blk[(1u + kw_base + 3u) * tile_n + nl];
+                                const std::size_t k_base = g * group_k + kw_base * 4u;
+                                #pragma unroll
+                                for (std::size_t m = 0; m < M; ++m) {
+                                    const std::size_t k_idx = k_base + nl;
+                                    const float a_val = (k_idx < inputs) ? static_cast<float>(a[m * inputs + k_idx]) : 0.0f;
+                                    float m_sum = 0.0f;
+                                    #pragma unroll
+                                    for (unsigned p = 0; p < 4; ++p) {
+                                        m_sum += sycl::select_from_group(sg, a_val, p) *
+                                                 static_cast<float>(static_cast<std::int8_t>((w0 >> (p * 8u)) & 0xFFu));
+                                        m_sum += sycl::select_from_group(sg, a_val, 4u + p) *
+                                                 static_cast<float>(static_cast<std::int8_t>((w1 >> (p * 8u)) & 0xFFu));
+                                        m_sum += sycl::select_from_group(sg, a_val, 8u + p) *
+                                                 static_cast<float>(static_cast<std::int8_t>((w2 >> (p * 8u)) & 0xFFu));
+                                        m_sum += sycl::select_from_group(sg, a_val, 12u + p) *
+                                                 static_cast<float>(static_cast<std::int8_t>((w3 >> (p * 8u)) & 0xFFu));
+                                    }
+                                    g_acc[m] += m_sum;
+                                }
+                            }
+                        }
+                        #pragma unroll
+                        for (std::size_t m = 0; m < M; ++m) acc[m] += g_acc[m] * ws;
+                    }
+
+                    const std::size_t out_row = nt * tile_n + nl;
+                    if (out_row < outputs) {
+                        #pragma unroll
+                        for (std::size_t m = 0; m < M; ++m) {
+                            c[m * outputs + out_row] = acc[m];
+                        }
+                    }
+                });
+        });
+    }
 
     return queue.submit([&](sycl::handler& handler) {
         handler.depends_on(deps);
@@ -2659,11 +2778,18 @@ sycl::event multiply_xve_gemv(sycl::queue& queue, Bits bits, std::size_t rows,
     if (!rows || rows > 4 || !outputs || !inputs || !a || !b || !c) {
         throw std::invalid_argument("invalid XVE GEMV arguments");
     }
+    const bool use_ks1 = blocks(outputs, tile_n) >= 256;
     auto dispatch = [&]<unsigned B>() {
-        if (rows == 1) return submit_xve_gemv<B, 1>(queue, rows, outputs, inputs, a, b, c, deps);
-        if (rows == 2) return submit_xve_gemv<B, 2>(queue, rows, outputs, inputs, a, b, c, deps);
-        if (rows == 3) return submit_xve_gemv<B, 3>(queue, rows, outputs, inputs, a, b, c, deps);
-        return submit_xve_gemv<B, 4>(queue, rows, outputs, inputs, a, b, c, deps);
+        if (use_ks1) {
+            if (rows == 1) return submit_xve_gemv<B, 1, 1>(queue, rows, outputs, inputs, a, b, c, deps);
+            if (rows == 2) return submit_xve_gemv<B, 2, 1>(queue, rows, outputs, inputs, a, b, c, deps);
+            if (rows == 3) return submit_xve_gemv<B, 3, 1>(queue, rows, outputs, inputs, a, b, c, deps);
+            return submit_xve_gemv<B, 4, 1>(queue, rows, outputs, inputs, a, b, c, deps);
+        }
+        if (rows == 1) return submit_xve_gemv<B, 1, 8>(queue, rows, outputs, inputs, a, b, c, deps);
+        if (rows == 2) return submit_xve_gemv<B, 2, 8>(queue, rows, outputs, inputs, a, b, c, deps);
+        if (rows == 3) return submit_xve_gemv<B, 3, 8>(queue, rows, outputs, inputs, a, b, c, deps);
+        return submit_xve_gemv<B, 4, 8>(queue, rows, outputs, inputs, a, b, c, deps);
     };
     if (bits == Bits::i4) return dispatch.template operator()<4>();
     if (bits == Bits::i8) return dispatch.template operator()<8>();
@@ -2908,12 +3034,12 @@ sycl::event submit_fwht_kernel(
     }
     const float inv_sqrt = 1.0f / std::sqrt(static_cast<float>(width));
 
-    // Fast 1-barrier tensor-product FWHT for width == 512 (H_4 x H_128) and width == 2048 (H_16 x H_128).
+    // Fast 1-barrier tensor-product FWHT for width == 512 (H_4 x H_128), 1024 (H_8 x H_128), 2048 (H_16 x H_128).
     // Each SIMD16 sub-group computes a full 128-point FWHT in registers (3 reg stages + 4 SG-XOR stages, 0 barriers),
-    // synchronizes once via SLM, then computes H_4 (in registers) or H_16 (in SG-XOR) with 0 further barriers.
-    if (width == 512 || width == 2048) {
-        const std::size_t M = width / 128; // 4 or 16
-        const std::size_t wg = M * 16;     // 64 or 256
+    // synchronizes once via SLM, then computes H_4 / H_8 (in registers) or H_16 (in SG-XOR) with 0 further barriers.
+    if (width == 512 || width == 1024 || width == 2048) {
+        const std::size_t M = width / 128; // 4, 8, or 16
+        const std::size_t wg = M * 16;     // 64, 128, or 256
         return queue.submit([&](sycl::handler& handler) {
             handler.depends_on(deps);
             sycl::local_accessor<float, 1> slm(sycl::range<1>(width), handler);
@@ -2940,7 +3066,8 @@ sycl::event submit_fwht_kernel(
                         } else if constexpr (Mode == 3) {
                             v[j] = gate_f[sg_base + j];
                         } else {
-                            v[j] = static_cast<float>(src_bf[sg_base + j]);
+                            float val = static_cast<float>(src_bf[sg_base + j]);
+                            v[j] = sycl::isfinite(val) ? val : 0.0f;
                         }
                     }
 
@@ -3015,8 +3142,9 @@ sycl::event submit_fwht_kernel(
                             }
                             const float row_max = sycl::reduce_over_group(
                                 item.get_group(), local_max, sycl::maximum<float>());
-                            const float scale = (row_max > 0.0f) ? (row_max / 127.0f) : 0.0f;
-                            const float inv_scale = (row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
+                            const bool ok = sycl::isfinite(row_max) && row_max > 0.0f;
+                            const float scale = ok ? (row_max / 127.0f) : 0.0f;
+                            const float inv_scale = ok ? (127.0f / row_max) : 0.0f;
                             if (lid == 0) out_scale[row] = scale;
                             #pragma unroll
                             for (int s = 0; s < 4; ++s) {
@@ -3024,6 +3152,49 @@ sycl::event submit_fwht_kernel(
                                     std::clamp(static_cast<int>(sycl::rint(r0[s] * inv_scale)), -127, 127));
                                 out_q[base + s * 128u + c1] = static_cast<std::int8_t>(
                                     std::clamp(static_cast<int>(sycl::rint(r1[s] * inv_scale)), -127, 127));
+                            }
+                        }
+                    } else if (width == 1024) {
+                        // wg = 128 threads, each handles 1 column c = lid in [0, 128) across all 8 subgroups
+                        float r[8];
+                        #pragma unroll
+                        for (int s = 0; s < 8; ++s) r[s] = slm[s * 128u + lid];
+                        #pragma unroll
+                        for (int i = 0; i < 8; i += 2) {
+                            float a = r[i], b = r[i + 1];
+                            r[i] = a + b; r[i + 1] = a - b;
+                        }
+                        #pragma unroll
+                        for (int i = 0; i < 8; i += 4) {
+                            float a0 = r[i], b0 = r[i + 2], a1 = r[i + 1], b1 = r[i + 3];
+                            r[i] = a0 + b0; r[i + 2] = a0 - b0;
+                            r[i + 1] = a1 + b1; r[i + 3] = a1 - b1;
+                        }
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            float a = r[i], b = r[i + 4];
+                            r[i] = (a + b) * inv_sqrt;
+                            r[i + 4] = (a - b) * inv_sqrt;
+                        }
+                        if constexpr (Mode == 0) {
+                            #pragma unroll
+                            for (int s = 0; s < 8; ++s) {
+                                dst_bf[base + s * 128u + lid] = Activation(r[s]);
+                            }
+                        } else {
+                            float local_max = 0.0f;
+                            #pragma unroll
+                            for (int s = 0; s < 8; ++s) local_max = sycl::fmax(local_max, sycl::fabs(r[s]));
+                            const float row_max = sycl::reduce_over_group(
+                                item.get_group(), local_max, sycl::maximum<float>());
+                            const bool ok = sycl::isfinite(row_max) && row_max > 0.0f;
+                            const float scale = ok ? (row_max / 127.0f) : 0.0f;
+                            const float inv_scale = ok ? (127.0f / row_max) : 0.0f;
+                            if (lid == 0) out_scale[row] = scale;
+                            #pragma unroll
+                            for (int s = 0; s < 8; ++s) {
+                                out_q[base + s * 128u + lid] = static_cast<std::int8_t>(
+                                    std::clamp(static_cast<int>(sycl::rint(r[s] * inv_scale)), -127, 127));
                             }
                         }
                     } else {
@@ -3054,14 +3225,136 @@ sycl::event submit_fwht_kernel(
                             for (int j = 0; j < 8; ++j) local_max = sycl::fmax(local_max, sycl::fabs(r[j]));
                             const float row_max = sycl::reduce_over_group(
                                 item.get_group(), local_max, sycl::maximum<float>());
-                            const float scale = (row_max > 0.0f) ? (row_max / 127.0f) : 0.0f;
-                            const float inv_scale = (row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
+                            const bool ok = sycl::isfinite(row_max) && row_max > 0.0f;
+                            const float scale = ok ? (row_max / 127.0f) : 0.0f;
+                            const float inv_scale = ok ? (127.0f / row_max) : 0.0f;
                             if (lid == 0) out_scale[row] = scale;
                             #pragma unroll
                             for (int j = 0; j < 8; ++j) {
                                 out_q[base + lane * 128u + col_base + j] = static_cast<std::int8_t>(
                                     std::clamp(static_cast<int>(sycl::rint(r[j] * inv_scale)), -127, 127));
                             }
+                        }
+                    }
+                });
+        });
+    }
+
+    // Fast 1-barrier tensor-product FWHT for width == 4096 (H_32 x H_128, 16 subgroups, 2 blocks/SG).
+    if (width == 4096) {
+        constexpr std::size_t wg = 256;
+        return queue.submit([&](sycl::handler& handler) {
+            handler.depends_on(deps);
+            sycl::local_accessor<float, 1> slm(sycl::range<1>(4096), handler);
+            handler.parallel_for(
+                sycl::nd_range<2>({rows, wg}, {1, wg}),
+                [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+                    const std::size_t row = item.get_group(0);
+                    const std::size_t lid = item.get_local_id(1);
+                    auto sg = item.get_sub_group();
+                    const std::size_t sg_id = lid >> 4;
+                    const std::size_t lane = lid & 15u;
+                    const std::size_t base = row * 4096u;
+
+                    // 1-4. Each subgroup processes 2 blocks of 128 elements (blk = sg_id*2 + b)
+                    for (std::size_t b = 0; b < 2; ++b) {
+                        const std::size_t blk = sg_id * 2u + b;
+                        float v[8];
+                        const std::size_t sg_base = base + blk * 128u + lane * 8u;
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            if constexpr (Mode == 2) {
+                                const float g = gate_f[sg_base + j];
+                                const float u = up_f[sg_base + j];
+                                float val = (g / (1.0f + sycl::exp(-g))) * u;
+                                v[j] = sycl::isfinite(val) ? val : 0.0f;
+                            } else if constexpr (Mode == 3) {
+                                v[j] = gate_f[sg_base + j];
+                            } else {
+                                v[j] = static_cast<float>(src_bf[sg_base + j]);
+                            }
+                        }
+                        #pragma unroll
+                        for (int i = 0; i < 8; i += 2) {
+                            float a = v[i], bb = v[i + 1];
+                            v[i] = a + bb; v[i + 1] = a - bb;
+                        }
+                        #pragma unroll
+                        for (int i = 0; i < 8; i += 4) {
+                            float a0 = v[i], b0 = v[i + 2], a1 = v[i + 1], b1 = v[i + 3];
+                            v[i] = a0 + b0; v[i + 2] = a0 - b0;
+                            v[i + 1] = a1 + b1; v[i + 3] = a1 - b1;
+                        }
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            float a = v[i], bb = v[i + 4];
+                            v[i] = a + bb; v[i + 4] = a - bb;
+                        }
+                        #pragma unroll
+                        for (unsigned m = 1; m < 16; m <<= 1) {
+                            const bool hi = (lane & m) != 0;
+                            #pragma unroll
+                            for (int j = 0; j < 8; ++j) {
+                                const float peer = sycl::permute_group_by_xor(sg, v[j], m);
+                                v[j] = hi ? (peer - v[j]) : (v[j] + peer);
+                            }
+                        }
+                        const std::size_t slm_off = blk * 128u + lane * 8u;
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) slm[slm_off + j] = v[j];
+                    }
+                    sycl::group_barrier(item.get_group());
+
+                    // 5. Cross-block H_32: 16 subgroups, each handles 8 columns across 32 blocks (lane & lane+16)
+                    float r0[8], r1[8];
+                    const std::size_t col_base = sg_id * 8u;
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float x0 = slm[lane * 128u + col_base + j];
+                        const float x1 = slm[(lane + 16u) * 128u + col_base + j];
+                        r0[j] = x0 + x1;
+                        r1[j] = x0 - x1;
+                    }
+                    #pragma unroll
+                    for (unsigned m = 1; m < 16; m <<= 1) {
+                        const bool hi = (lane & m) != 0;
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const float p0 = sycl::permute_group_by_xor(sg, r0[j], m);
+                            const float p1 = sycl::permute_group_by_xor(sg, r1[j], m);
+                            r0[j] = hi ? (p0 - r0[j]) : (r0[j] + p0);
+                            r1[j] = hi ? (p1 - r1[j]) : (r1[j] + p1);
+                        }
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        r0[j] *= inv_sqrt;
+                        r1[j] *= inv_sqrt;
+                    }
+                    if constexpr (Mode == 0) {
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            dst_bf[base + lane * 128u + col_base + j] = Activation(r0[j]);
+                            dst_bf[base + (lane + 16u) * 128u + col_base + j] = Activation(r1[j]);
+                        }
+                    } else {
+                        float local_max = 0.0f;
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            local_max = sycl::fmax(local_max, sycl::fabs(r0[j]));
+                            local_max = sycl::fmax(local_max, sycl::fabs(r1[j]));
+                        }
+                        const float row_max = sycl::reduce_over_group(
+                            item.get_group(), local_max, sycl::maximum<float>());
+                        const float scale = (row_max > 0.0f) ? (row_max / 127.0f) : 0.0f;
+                        const float inv_scale = (row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
+                        if (lid == 0) out_scale[row] = scale;
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            out_q[base + lane * 128u + col_base + j] = static_cast<std::int8_t>(
+                                std::clamp(static_cast<int>(sycl::rint(r0[j] * inv_scale)), -127, 127));
+                            out_q[base + (lane + 16u) * 128u + col_base + j] = static_cast<std::int8_t>(
+                                std::clamp(static_cast<int>(sycl::rint(r1[j] * inv_scale)), -127, 127));
                         }
                     }
                 });
@@ -4469,6 +4762,688 @@ sycl::event multiply_indirect_pc_xve_mixed_dev(
                 }
             });
     });
+}
+
+namespace {
+
+template <unsigned B, std::size_t R, std::size_t KS>
+sycl::event submit_pc_xve_gemv(
+    sycl::queue& queue, std::size_t outputs, std::size_t inputs,
+    const Activation* a, const std::uint32_t* weights, float* c,
+    const std::vector<sycl::event>& deps) {
+    static_assert(B == 4 || B == 8);
+    static_assert(R >= 1 && R <= 4);
+    constexpr std::size_t per_word = 32u / B;
+    const std::size_t tiles = blocks(outputs, tile_n);
+    const std::size_t k_pad = blocks(inputs, 32) * 32;
+    const std::size_t k_words = k_pad / per_word;
+    const std::size_t tile_words = (1u + k_words) * tile_n;
+
+    if constexpr (KS == 1) {
+        constexpr std::size_t tiles_per_wg = 4u;
+        const std::size_t tile_wgs = blocks(tiles, tiles_per_wg);
+        return queue.submit([&](sycl::handler& handler) {
+            handler.depends_on(deps);
+            handler.parallel_for(
+                sycl::nd_range<1>({tile_wgs * tiles_per_wg * tile_n}, {tiles_per_wg * tile_n}),
+                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                    const std::size_t g0 = item.get_global_id(0);
+                    const std::size_t nt = g0 / tile_n;
+                    if (nt >= tiles) return;
+                    const std::size_t nl = g0 % tile_n;
+                    auto sg = item.get_sub_group();
+
+                    const std::uint32_t* w_tile = weights + nt * tile_words;
+                    const float ws = *reinterpret_cast<const float*>(w_tile + nl);
+                    const std::uint32_t* w_data = w_tile + tile_n;
+
+                    float acc[R];
+                    #pragma unroll
+                    for (std::size_t r = 0; r < R; ++r) acc[r] = 0.0f;
+
+                    if constexpr (B == 4) {
+                        const std::size_t k_chunks = k_words / 2u;
+                        for (std::size_t ch = 0; ch < k_chunks; ++ch) {
+                            const std::size_t kw = ch * 2u;
+                            const std::uint32_t w0 = w_data[kw * tile_n + nl];
+                            const std::uint32_t w1 = w_data[(kw + 1u) * tile_n + nl];
+                            const std::size_t k_idx = ch * 16u + nl;
+                            float av[R];
+                            #pragma unroll
+                            for (std::size_t r = 0; r < R; ++r) {
+                                av[r] = (k_idx < inputs) ? static_cast<float>(a[r * inputs + k_idx]) : 0.0f;
+                            }
+                            #pragma unroll
+                            for (unsigned p = 0; p < 8; ++p) {
+                                const float wf = static_cast<float>(static_cast<int>(w0 << (28u - p * 4u)) >> 28);
+                                #pragma unroll
+                                for (std::size_t r = 0; r < R; ++r) {
+                                    acc[r] += sycl::select_from_group(sg, av[r], p) * wf;
+                                }
+                            }
+                            #pragma unroll
+                            for (unsigned p = 0; p < 8; ++p) {
+                                const float wf = static_cast<float>(static_cast<int>(w1 << (28u - p * 4u)) >> 28);
+                                #pragma unroll
+                                for (std::size_t r = 0; r < R; ++r) {
+                                    acc[r] += sycl::select_from_group(sg, av[r], 8u + p) * wf;
+                                }
+                            }
+                        }
+                    } else {
+                        const std::size_t k_chunks = k_words / 4u;
+                        for (std::size_t ch = 0; ch < k_chunks; ++ch) {
+                            const std::size_t kw = ch * 4u;
+                            const std::size_t k_idx = ch * 16u + nl;
+                            float av[R];
+                            #pragma unroll
+                            for (std::size_t r = 0; r < R; ++r) {
+                                av[r] = (k_idx < inputs) ? static_cast<float>(a[r * inputs + k_idx]) : 0.0f;
+                            }
+                            #pragma unroll
+                            for (unsigned w = 0; w < 4; ++w) {
+                                const std::uint32_t ww = w_data[(kw + w) * tile_n + nl];
+                                #pragma unroll
+                                for (unsigned p = 0; p < 4; ++p) {
+                                    const float wf = static_cast<float>(static_cast<std::int8_t>((ww >> (p * 8u)) & 0xFFu));
+                                    #pragma unroll
+                                    for (std::size_t r = 0; r < R; ++r) {
+                                        acc[r] += sycl::select_from_group(sg, av[r], w * 4u + p) * wf;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    const std::size_t out_col = nt * tile_n + nl;
+                    if (out_col < outputs) {
+                        #pragma unroll
+                        for (std::size_t r = 0; r < R; ++r) {
+                            c[r * outputs + out_col] = acc[r] * ws;
+                        }
+                    }
+                });
+        });
+    } else {
+        return queue.submit([&](sycl::handler& handler) {
+            handler.depends_on(deps);
+            sycl::local_accessor<float, 2> slm(sycl::range<2>(KS, R * tile_n), handler);
+            handler.parallel_for(
+                sycl::nd_range<2>({tiles, KS * tile_n}, {1, KS * tile_n}),
+                [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+                    const std::size_t nt = item.get_global_id(0);
+                    const std::size_t lid = item.get_local_id(1);
+                    const std::size_t ks = lid / tile_n;
+                    const std::size_t nl = lid % tile_n;
+                    auto sg = item.get_sub_group();
+
+                    const std::uint32_t* w_tile = weights + nt * tile_words;
+                    const float ws = *reinterpret_cast<const float*>(w_tile + nl);
+                    const std::uint32_t* w_data = w_tile + tile_n;
+
+                    float acc[R];
+                    #pragma unroll
+                    for (std::size_t r = 0; r < R; ++r) acc[r] = 0.0f;
+
+                    if constexpr (B == 4) {
+                        const std::size_t k_chunks = k_words / 2u;
+                        const std::size_t slice = (k_chunks + KS - 1u) / KS;
+                        const std::size_t ch_begin = ks * slice;
+                        const std::size_t ch_end = sycl::min(ch_begin + slice, k_chunks);
+                        for (std::size_t ch = ch_begin; ch < ch_end; ++ch) {
+                            const std::size_t kw = ch * 2u;
+                            const std::uint32_t w0 = w_data[kw * tile_n + nl];
+                            const std::uint32_t w1 = w_data[(kw + 1u) * tile_n + nl];
+                            const std::size_t k_idx = ch * 16u + nl;
+                            float av[R];
+                            #pragma unroll
+                            for (std::size_t r = 0; r < R; ++r) {
+                                av[r] = (k_idx < inputs) ? static_cast<float>(a[r * inputs + k_idx]) : 0.0f;
+                            }
+                            #pragma unroll
+                            for (unsigned p = 0; p < 8; ++p) {
+                                const float wf = static_cast<float>(static_cast<int>(w0 << (28u - p * 4u)) >> 28);
+                                #pragma unroll
+                                for (std::size_t r = 0; r < R; ++r) {
+                                    acc[r] += sycl::select_from_group(sg, av[r], p) * wf;
+                                }
+                            }
+                            #pragma unroll
+                            for (unsigned p = 0; p < 8; ++p) {
+                                const float wf = static_cast<float>(static_cast<int>(w1 << (28u - p * 4u)) >> 28);
+                                #pragma unroll
+                                for (std::size_t r = 0; r < R; ++r) {
+                                    acc[r] += sycl::select_from_group(sg, av[r], 8u + p) * wf;
+                                }
+                            }
+                        }
+                    } else {
+                        const std::size_t k_chunks = k_words / 4u;
+                        const std::size_t slice = (k_chunks + KS - 1u) / KS;
+                        const std::size_t ch_begin = ks * slice;
+                        const std::size_t ch_end = sycl::min(ch_begin + slice, k_chunks);
+                        for (std::size_t ch = ch_begin; ch < ch_end; ++ch) {
+                            const std::size_t kw = ch * 4u;
+                            const std::size_t k_idx = ch * 16u + nl;
+                            float av[R];
+                            #pragma unroll
+                            for (std::size_t r = 0; r < R; ++r) {
+                                av[r] = (k_idx < inputs) ? static_cast<float>(a[r * inputs + k_idx]) : 0.0f;
+                            }
+                            #pragma unroll
+                            for (unsigned w = 0; w < 4; ++w) {
+                                const std::uint32_t ww = w_data[(kw + w) * tile_n + nl];
+                                #pragma unroll
+                                for (unsigned p = 0; p < 4; ++p) {
+                                    const float wf = static_cast<float>(static_cast<std::int8_t>((ww >> (p * 8u)) & 0xFFu));
+                                    #pragma unroll
+                                    for (std::size_t r = 0; r < R; ++r) {
+                                        acc[r] += sycl::select_from_group(sg, av[r], w * 4u + p) * wf;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    #pragma unroll
+                    for (std::size_t r = 0; r < R; ++r) {
+                        slm[ks][r * tile_n + nl] = acc[r] * ws;
+                    }
+                    sycl::group_barrier(item.get_group());
+
+                    if (ks == 0) {
+                        const std::size_t out_col = nt * tile_n + nl;
+                        if (out_col < outputs) {
+                            #pragma unroll
+                            for (std::size_t r = 0; r < R; ++r) {
+                                float sum = 0.0f;
+                                #pragma unroll
+                                for (std::size_t s = 0; s < KS; ++s) sum += slm[s][r * tile_n + nl];
+                                c[r * outputs + out_col] = sum;
+                            }
+                        }
+                    }
+                });
+        });
+    }
+}
+
+template <unsigned B, std::size_t R>
+sycl::event dispatch_pc_xve_gemv_ks(
+    sycl::queue& queue, std::size_t outputs, std::size_t inputs,
+    const Activation* a, const std::uint32_t* weights, float* c,
+    const std::vector<sycl::event>& deps) {
+    const std::size_t tiles = blocks(outputs, tile_n);
+    if (tiles >= 256) return submit_pc_xve_gemv<B, R, 1>(queue, outputs, inputs, a, weights, c, deps);
+    if (tiles >= 64)  return submit_pc_xve_gemv<B, R, 4>(queue, outputs, inputs, a, weights, c, deps);
+    return submit_pc_xve_gemv<B, R, 16>(queue, outputs, inputs, a, weights, c, deps);
+}
+
+template <unsigned B, std::size_t R, std::size_t KS = 4>
+sycl::event submit_fused_swiglu_pc_xve_single(
+    sycl::queue& queue, std::size_t intermediate, std::size_t inputs,
+    const Activation* a, const std::uint32_t* gate_weights, const std::uint32_t* up_weights,
+    Activation* mid_bf, const std::vector<sycl::event>& deps) {
+    static_assert(B == 4 || B == 8);
+    static_assert(R >= 1 && R <= 4);
+    constexpr std::size_t per_word = 32u / B;
+    const std::size_t tiles = blocks(intermediate, tile_n);
+    const std::size_t k_pad = blocks(inputs, 32) * 32;
+    const std::size_t k_words = k_pad / per_word;
+    const std::size_t tile_words = (1u + k_words) * tile_n;
+
+    return queue.submit([&](sycl::handler& handler) {
+        handler.depends_on(deps);
+        sycl::local_accessor<float, 2> slm(sycl::range<2>(KS, 2 * R * tile_n), handler);
+        handler.parallel_for(
+            sycl::nd_range<2>({tiles, KS * tile_n}, {1, KS * tile_n}),
+            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+                const std::size_t nt = item.get_global_id(0);
+                const std::size_t lid = item.get_local_id(1);
+                const std::size_t ks = lid / tile_n;
+                const std::size_t nl = lid % tile_n;
+                auto sg = item.get_sub_group();
+
+                const std::uint32_t* g_tile = gate_weights + nt * tile_words;
+                const std::uint32_t* u_tile = up_weights + nt * tile_words;
+                const float ws_g = *reinterpret_cast<const float*>(g_tile + nl);
+                const float ws_u = *reinterpret_cast<const float*>(u_tile + nl);
+                const std::uint32_t* g_data = g_tile + tile_n;
+                const std::uint32_t* u_data = u_tile + tile_n;
+
+                float gg[R], gu[R];
+                #pragma unroll
+                for (std::size_t r = 0; r < R; ++r) { gg[r] = 0.0f; gu[r] = 0.0f; }
+
+                if constexpr (B == 4) {
+                    const std::size_t k_chunks = k_words / 2u;
+                    const std::size_t slice = (k_chunks + KS - 1u) / KS;
+                    const std::size_t ch_begin = ks * slice;
+                    const std::size_t ch_end = sycl::min(ch_begin + slice, k_chunks);
+                    for (std::size_t ch = ch_begin; ch < ch_end; ++ch) {
+                        const std::size_t kw = ch * 2u;
+                        const std::uint32_t gw0 = g_data[kw * tile_n + nl];
+                        const std::uint32_t gw1 = g_data[(kw + 1u) * tile_n + nl];
+                        const std::uint32_t uw0 = u_data[kw * tile_n + nl];
+                        const std::uint32_t uw1 = u_data[(kw + 1u) * tile_n + nl];
+                        const std::size_t k_idx = ch * 16u + nl;
+                        float av[R];
+                        #pragma unroll
+                        for (std::size_t r = 0; r < R; ++r) {
+                            av[r] = (k_idx < inputs) ? static_cast<float>(a[r * inputs + k_idx]) : 0.0f;
+                        }
+                        #pragma unroll
+                        for (unsigned p = 0; p < 8; ++p) {
+                            const float wgf = static_cast<float>(static_cast<int>(gw0 << (28u - p * 4u)) >> 28);
+                            const float wuf = static_cast<float>(static_cast<int>(uw0 << (28u - p * 4u)) >> 28);
+                            #pragma unroll
+                            for (std::size_t r = 0; r < R; ++r) {
+                                const float a0 = sycl::select_from_group(sg, av[r], p);
+                                gg[r] += a0 * wgf;
+                                gu[r] += a0 * wuf;
+                            }
+                        }
+                        #pragma unroll
+                        for (unsigned p = 0; p < 8; ++p) {
+                            const float wgf = static_cast<float>(static_cast<int>(gw1 << (28u - p * 4u)) >> 28);
+                            const float wuf = static_cast<float>(static_cast<int>(uw1 << (28u - p * 4u)) >> 28);
+                            #pragma unroll
+                            for (std::size_t r = 0; r < R; ++r) {
+                                const float a1 = sycl::select_from_group(sg, av[r], 8u + p);
+                                gg[r] += a1 * wgf;
+                                gu[r] += a1 * wuf;
+                            }
+                        }
+                    }
+                } else {
+                    const std::size_t k_chunks = k_words / 4u;
+                    const std::size_t slice = (k_chunks + KS - 1u) / KS;
+                    const std::size_t ch_begin = ks * slice;
+                    const std::size_t ch_end = sycl::min(ch_begin + slice, k_chunks);
+                    for (std::size_t ch = ch_begin; ch < ch_end; ++ch) {
+                        const std::size_t kw = ch * 4u;
+                        const std::size_t k_idx = ch * 16u + nl;
+                        float av[R];
+                        #pragma unroll
+                        for (std::size_t r = 0; r < R; ++r) {
+                            av[r] = (k_idx < inputs) ? static_cast<float>(a[r * inputs + k_idx]) : 0.0f;
+                        }
+                        #pragma unroll
+                        for (unsigned w = 0; w < 4; ++w) {
+                            const std::uint32_t gw = g_data[(kw + w) * tile_n + nl];
+                            const std::uint32_t uw = u_data[(kw + w) * tile_n + nl];
+                            #pragma unroll
+                            for (unsigned p = 0; p < 4; ++p) {
+                                const float wgf = static_cast<float>(static_cast<std::int8_t>((gw >> (p * 8u)) & 0xFFu));
+                                const float wuf = static_cast<float>(static_cast<std::int8_t>((uw >> (p * 8u)) & 0xFFu));
+                                #pragma unroll
+                                for (std::size_t r = 0; r < R; ++r) {
+                                    const float a0 = sycl::select_from_group(sg, av[r], w * 4u + p);
+                                    gg[r] += a0 * wgf;
+                                    gu[r] += a0 * wuf;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                #pragma unroll
+                for (std::size_t r = 0; r < R; ++r) {
+                    slm[ks][(2 * r) * tile_n + nl] = gg[r] * ws_g;
+                    slm[ks][(2 * r + 1) * tile_n + nl] = gu[r] * ws_u;
+                }
+                sycl::group_barrier(item.get_group());
+
+                if (ks == 0) {
+                    const std::size_t out_col = nt * tile_n + nl;
+                    if (out_col < intermediate) {
+                        #pragma unroll
+                        for (std::size_t r = 0; r < R; ++r) {
+                            float sg_sum = 0.0f, su_sum = 0.0f;
+                            #pragma unroll
+                            for (std::size_t s = 0; s < KS; ++s) {
+                                sg_sum += slm[s][(2 * r) * tile_n + nl];
+                                su_sum += slm[s][(2 * r + 1) * tile_n + nl];
+                            }
+                            const float silu = sg_sum / (1.0f + sycl::exp(-sg_sum));
+                            float prod = silu * su_sum;
+                            if (!sycl::isfinite(prod)) prod = 0.0f;
+                            mid_bf[r * intermediate + out_col] = Activation(prod);
+                        }
+                    }
+                }
+            });
+    });
+}
+
+template <unsigned B, std::size_t KS = 4>
+sycl::event submit_fused_swiglu_pc_xve_multi_dev(
+    sycl::queue& queue, std::size_t intermediate, std::size_t inputs,
+    const XveMultiSwigluJob* jobs_dev, std::size_t job_count,
+    const Activation* a_slots, Activation* mid_bf_slots,
+    const std::vector<sycl::event>& deps) {
+    static_assert(B == 4 || B == 8);
+    constexpr std::size_t per_word = 32u / B;
+    const std::size_t tiles = blocks(intermediate, tile_n);
+    const std::size_t k_pad = blocks(inputs, 32) * 32;
+    const std::size_t k_words = k_pad / per_word;
+    const std::size_t tile_words = (1u + k_words) * tile_n;
+
+    return queue.submit([&](sycl::handler& handler) {
+        handler.depends_on(deps);
+        sycl::local_accessor<float, 2> slm(sycl::range<2>(KS, 8 * tile_n), handler);
+        handler.parallel_for(
+            sycl::nd_range<3>({job_count, tiles, KS * tile_n}, {1, 1, KS * tile_n}),
+            [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(16)]] {
+                const std::size_t ji = item.get_global_id(0);
+                const std::size_t nt = item.get_global_id(1);
+                const std::size_t lid = item.get_local_id(2);
+                const std::size_t ks = lid / tile_n;
+                const std::size_t nl = lid % tile_n;
+                auto sg = item.get_sub_group();
+
+                const auto job = jobs_dev[ji];
+                const unsigned cnt = job.count;
+                if (cnt == 0 || !job.gate_weights || !job.up_weights) return;
+
+                const std::uint32_t* g_tile = job.gate_weights + nt * tile_words;
+                const std::uint32_t* u_tile = job.up_weights + nt * tile_words;
+                const float ws_g = *reinterpret_cast<const float*>(g_tile + nl);
+                const float ws_u = *reinterpret_cast<const float*>(u_tile + nl);
+                const std::uint32_t* g_data = g_tile + tile_n;
+                const std::uint32_t* u_data = u_tile + tile_n;
+
+                auto run_cnt = [&]<unsigned R>() {
+                    float gg[R], gu[R];
+                    #pragma unroll
+                    for (unsigned r = 0; r < R; ++r) { gg[r] = 0.0f; gu[r] = 0.0f; }
+
+                    if constexpr (B == 4) {
+                        const std::size_t k_chunks = k_words / 2u;
+                        const std::size_t slice = (k_chunks + KS - 1u) / KS;
+                        const std::size_t ch_begin = ks * slice;
+                        const std::size_t ch_end = sycl::min(ch_begin + slice, k_chunks);
+                        for (std::size_t ch = ch_begin; ch < ch_end; ++ch) {
+                            const std::size_t kw = ch * 2u;
+                            const std::uint32_t gw0 = g_data[kw * tile_n + nl];
+                            const std::uint32_t gw1 = g_data[(kw + 1u) * tile_n + nl];
+                            const std::uint32_t uw0 = u_data[kw * tile_n + nl];
+                            const std::uint32_t uw1 = u_data[(kw + 1u) * tile_n + nl];
+                            const std::size_t k_idx = ch * 16u + nl;
+                            float av[R];
+                            #pragma unroll
+                            for (unsigned r = 0; r < R; ++r) {
+                                av[r] = (k_idx < inputs) ? static_cast<float>(a_slots[std::size_t(job.in_slot[r]) * inputs + k_idx]) : 0.0f;
+                            }
+                            #pragma unroll
+                            for (unsigned p = 0; p < 8; ++p) {
+                                const float wgf = static_cast<float>(static_cast<int>(gw0 << (28u - p * 4u)) >> 28);
+                                const float wuf = static_cast<float>(static_cast<int>(uw0 << (28u - p * 4u)) >> 28);
+                                #pragma unroll
+                                for (unsigned r = 0; r < R; ++r) {
+                                    const float a0 = sycl::select_from_group(sg, av[r], p);
+                                    gg[r] += a0 * wgf;
+                                    gu[r] += a0 * wuf;
+                                }
+                            }
+                            #pragma unroll
+                            for (unsigned p = 0; p < 8; ++p) {
+                                const float wgf = static_cast<float>(static_cast<int>(gw1 << (28u - p * 4u)) >> 28);
+                                const float wuf = static_cast<float>(static_cast<int>(uw1 << (28u - p * 4u)) >> 28);
+                                #pragma unroll
+                                for (unsigned r = 0; r < R; ++r) {
+                                    const float a1 = sycl::select_from_group(sg, av[r], 8u + p);
+                                    gg[r] += a1 * wgf;
+                                    gu[r] += a1 * wuf;
+                                }
+                            }
+                        }
+                    } else {
+                        const std::size_t k_chunks = k_words / 4u;
+                        const std::size_t slice = (k_chunks + KS - 1u) / KS;
+                        const std::size_t ch_begin = ks * slice;
+                        const std::size_t ch_end = sycl::min(ch_begin + slice, k_chunks);
+                        for (std::size_t ch = ch_begin; ch < ch_end; ++ch) {
+                            const std::size_t kw = ch * 4u;
+                            const std::size_t k_idx = ch * 16u + nl;
+                            float av[R];
+                            #pragma unroll
+                            for (unsigned r = 0; r < R; ++r) {
+                                av[r] = (k_idx < inputs) ? static_cast<float>(a_slots[std::size_t(job.in_slot[r]) * inputs + k_idx]) : 0.0f;
+                            }
+                            #pragma unroll
+                            for (unsigned w = 0; w < 4; ++w) {
+                                const std::uint32_t gw = g_data[(kw + w) * tile_n + nl];
+                                const std::uint32_t uw = u_data[(kw + w) * tile_n + nl];
+                                #pragma unroll
+                                for (unsigned p = 0; p < 4; ++p) {
+                                    const float wgf = static_cast<float>(static_cast<std::int8_t>((gw >> (p * 8u)) & 0xFFu));
+                                    const float wuf = static_cast<float>(static_cast<std::int8_t>((uw >> (p * 8u)) & 0xFFu));
+                                    #pragma unroll
+                                    for (unsigned r = 0; r < R; ++r) {
+                                        const float a0 = sycl::select_from_group(sg, av[r], w * 4u + p);
+                                        gg[r] += a0 * wgf;
+                                        gu[r] += a0 * wuf;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    #pragma unroll
+                    for (unsigned r = 0; r < R; ++r) {
+                        slm[ks][(2 * r) * tile_n + nl] = gg[r] * ws_g;
+                        slm[ks][(2 * r + 1) * tile_n + nl] = gu[r] * ws_u;
+                    }
+                    sycl::group_barrier(item.get_group());
+
+                    if (ks == 0) {
+                        const std::size_t out_col = nt * tile_n + nl;
+                        if (out_col < intermediate) {
+                            #pragma unroll
+                            for (unsigned r = 0; r < R; ++r) {
+                                float sg_sum = 0.0f, su_sum = 0.0f;
+                                #pragma unroll
+                                for (std::size_t s = 0; s < KS; ++s) {
+                                    sg_sum += slm[s][(2 * r) * tile_n + nl];
+                                    su_sum += slm[s][(2 * r + 1) * tile_n + nl];
+                                }
+                                const float silu = sg_sum / (1.0f + sycl::exp(-sg_sum));
+                                float prod = silu * su_sum;
+                                if (!sycl::isfinite(prod)) prod = 0.0f;
+                                mid_bf_slots[std::size_t(job.out_slot[r]) * intermediate + out_col] = Activation(prod);
+                            }
+                        }
+                    }
+                };
+                if (cnt == 1) run_cnt.template operator()<1>();
+                else if (cnt == 2) run_cnt.template operator()<2>();
+                else if (cnt == 3) run_cnt.template operator()<3>();
+                else run_cnt.template operator()<4>();
+            });
+    });
+}
+
+template <unsigned B>
+sycl::event submit_multiply_indirect_pc_xve_multi_dev(
+    sycl::queue& queue, std::size_t outputs, std::size_t inputs,
+    const XveMultiDownJob* jobs_dev, std::size_t job_count,
+    const Activation* mid_bf_slots, float* exp_out_base,
+    const std::vector<sycl::event>& deps) {
+    static_assert(B == 4 || B == 8);
+    constexpr std::size_t per_word = 32u / B;
+    const std::size_t tiles = blocks(outputs, tile_n);
+    const std::size_t k_pad = blocks(inputs, 32) * 32;
+    const std::size_t k_words = k_pad / per_word;
+    const std::size_t tile_words = (1u + k_words) * tile_n;
+    constexpr std::size_t tiles_per_wg = 8u;
+    const std::size_t tile_wgs = blocks(tiles, tiles_per_wg);
+
+    return queue.submit([&](sycl::handler& handler) {
+        handler.depends_on(deps);
+        handler.parallel_for(
+            sycl::nd_range<2>({job_count, tile_wgs * tiles_per_wg * tile_n}, {1, tiles_per_wg * tile_n}),
+            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+                const std::size_t ji = item.get_global_id(0);
+                const std::size_t g1 = item.get_global_id(1);
+                const std::size_t nt = g1 / tile_n;
+                if (nt >= tiles) return;
+                const std::size_t nl = g1 % tile_n;
+                auto sg = item.get_sub_group();
+
+                const auto job = jobs_dev[ji];
+                const unsigned cnt = job.count;
+                if (cnt == 0 || !job.down_weights) return;
+
+                const std::uint32_t* w_tile = job.down_weights + nt * tile_words;
+                const float ws = *reinterpret_cast<const float*>(w_tile + nl);
+                const std::uint32_t* w_data = w_tile + tile_n;
+
+                auto run_cnt = [&]<unsigned R>() {
+                    float gd[R];
+                    #pragma unroll
+                    for (unsigned r = 0; r < R; ++r) gd[r] = 0.0f;
+                    if constexpr (B == 4) {
+                        const std::size_t k_chunks = k_words / 2u;
+                        for (std::size_t ch = 0; ch < k_chunks; ++ch) {
+                            const std::size_t kw = ch * 2u;
+                            const std::uint32_t w0 = w_data[kw * tile_n + nl];
+                            const std::uint32_t w1 = w_data[(kw + 1u) * tile_n + nl];
+                            const std::size_t k_idx = ch * 16u + nl;
+                            float av[R];
+                            #pragma unroll
+                            for (unsigned r = 0; r < R; ++r) {
+                                av[r] = (k_idx < inputs) ? static_cast<float>(mid_bf_slots[std::size_t(job.in_slot[r]) * inputs + k_idx]) : 0.0f;
+                            }
+                            #pragma unroll
+                            for (unsigned p = 0; p < 8; ++p) {
+                                const float wf = static_cast<float>(static_cast<int>(w0 << (28u - p * 4u)) >> 28);
+                                #pragma unroll
+                                for (unsigned r = 0; r < R; ++r) {
+                                    gd[r] += sycl::select_from_group(sg, av[r], p) * wf;
+                                }
+                            }
+                            #pragma unroll
+                            for (unsigned p = 0; p < 8; ++p) {
+                                const float wf = static_cast<float>(static_cast<int>(w1 << (28u - p * 4u)) >> 28);
+                                #pragma unroll
+                                for (unsigned r = 0; r < R; ++r) {
+                                    gd[r] += sycl::select_from_group(sg, av[r], 8u + p) * wf;
+                                }
+                            }
+                        }
+                    } else {
+                        const std::size_t k_chunks = k_words / 4u;
+                        for (std::size_t ch = 0; ch < k_chunks; ++ch) {
+                            const std::size_t kw = ch * 4u;
+                            const std::size_t k_idx = ch * 16u + nl;
+                            float av[R];
+                            #pragma unroll
+                            for (unsigned r = 0; r < R; ++r) {
+                                av[r] = (k_idx < inputs) ? static_cast<float>(mid_bf_slots[std::size_t(job.in_slot[r]) * inputs + k_idx]) : 0.0f;
+                            }
+                            #pragma unroll
+                            for (unsigned w = 0; w < 4; ++w) {
+                                const std::uint32_t ww = w_data[(kw + w) * tile_n + nl];
+                                #pragma unroll
+                                for (unsigned p = 0; p < 4; ++p) {
+                                    const float wf = static_cast<float>(static_cast<std::int8_t>((ww >> (p * 8u)) & 0xFFu));
+                                    #pragma unroll
+                                    for (unsigned r = 0; r < R; ++r) {
+                                        gd[r] += sycl::select_from_group(sg, av[r], w * 4u + p) * wf;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    const std::size_t out_row = nt * tile_n + nl;
+                    if (out_row < outputs) {
+                        #pragma unroll
+                        for (unsigned r = 0; r < R; ++r) {
+                            exp_out_base[std::size_t(job.out_slot[r]) * outputs + out_row] = gd[r] * ws;
+                        }
+                    }
+                };
+                if (cnt == 1) run_cnt.template operator()<1>();
+                else if (cnt == 2) run_cnt.template operator()<2>();
+                else if (cnt == 3) run_cnt.template operator()<3>();
+                else run_cnt.template operator()<4>();
+            });
+    });
+}
+
+} // namespace
+
+sycl::event multiply_per_channel_xve_gemv(
+    sycl::queue& queue, Bits bits, std::size_t rows,
+    std::size_t outputs, std::size_t inputs,
+    const Activation* a, const std::uint32_t* weights, float* c,
+    const std::vector<sycl::event>& deps) {
+    if (!rows || rows > 4 || !outputs || !inputs || !a || !weights || !c) {
+        throw std::invalid_argument("invalid multiply_per_channel_xve_gemv arguments");
+    }
+    if (bits == Bits::i4) {
+        if (rows == 1) return dispatch_pc_xve_gemv_ks<4, 1>(queue, outputs, inputs, a, weights, c, deps);
+        if (rows == 2) return dispatch_pc_xve_gemv_ks<4, 2>(queue, outputs, inputs, a, weights, c, deps);
+        if (rows == 3) return dispatch_pc_xve_gemv_ks<4, 3>(queue, outputs, inputs, a, weights, c, deps);
+        return dispatch_pc_xve_gemv_ks<4, 4>(queue, outputs, inputs, a, weights, c, deps);
+    }
+    if (bits == Bits::i8) {
+        if (rows == 1) return dispatch_pc_xve_gemv_ks<8, 1>(queue, outputs, inputs, a, weights, c, deps);
+        if (rows == 2) return dispatch_pc_xve_gemv_ks<8, 2>(queue, outputs, inputs, a, weights, c, deps);
+        if (rows == 3) return dispatch_pc_xve_gemv_ks<8, 3>(queue, outputs, inputs, a, weights, c, deps);
+        return dispatch_pc_xve_gemv_ks<8, 4>(queue, outputs, inputs, a, weights, c, deps);
+    }
+    throw std::invalid_argument("multiply_per_channel_xve_gemv supports i4 and i8 only");
+}
+
+sycl::event fused_swiglu_pc_xve_gemv(
+    sycl::queue& queue, Bits bits, std::size_t rows,
+    std::size_t intermediate, std::size_t inputs,
+    const Activation* a, const std::uint32_t* gate_weights, const std::uint32_t* up_weights,
+    Activation* mid_bf, const std::vector<sycl::event>& deps) {
+    if (!rows || rows > 4 || !intermediate || !inputs || !a || !gate_weights || !up_weights || !mid_bf) {
+        throw std::invalid_argument("invalid fused_swiglu_pc_xve_gemv arguments");
+    }
+    if (bits == Bits::i4) {
+        if (rows == 1) return submit_fused_swiglu_pc_xve_single<4, 1>(queue, intermediate, inputs, a, gate_weights, up_weights, mid_bf, deps);
+        if (rows == 2) return submit_fused_swiglu_pc_xve_single<4, 2>(queue, intermediate, inputs, a, gate_weights, up_weights, mid_bf, deps);
+        if (rows == 3) return submit_fused_swiglu_pc_xve_single<4, 3>(queue, intermediate, inputs, a, gate_weights, up_weights, mid_bf, deps);
+        return submit_fused_swiglu_pc_xve_single<4, 4>(queue, intermediate, inputs, a, gate_weights, up_weights, mid_bf, deps);
+    }
+    if (bits == Bits::i8) {
+        if (rows == 1) return submit_fused_swiglu_pc_xve_single<8, 1>(queue, intermediate, inputs, a, gate_weights, up_weights, mid_bf, deps);
+        if (rows == 2) return submit_fused_swiglu_pc_xve_single<8, 2>(queue, intermediate, inputs, a, gate_weights, up_weights, mid_bf, deps);
+        if (rows == 3) return submit_fused_swiglu_pc_xve_single<8, 3>(queue, intermediate, inputs, a, gate_weights, up_weights, mid_bf, deps);
+        return submit_fused_swiglu_pc_xve_single<8, 4>(queue, intermediate, inputs, a, gate_weights, up_weights, mid_bf, deps);
+    }
+    throw std::invalid_argument("fused_swiglu_pc_xve_gemv supports i4 and i8 only");
+}
+
+sycl::event fused_swiglu_pc_xve_multi_dev(
+    sycl::queue& queue, Bits bits, std::size_t intermediate, std::size_t inputs,
+    const XveMultiSwigluJob* jobs_dev, std::size_t job_count,
+    const Activation* a_slots, Activation* mid_bf_slots,
+    const std::vector<sycl::event>& deps) {
+    if (!job_count || !intermediate || !inputs || !jobs_dev || !a_slots || !mid_bf_slots) {
+        throw std::invalid_argument("invalid fused_swiglu_pc_xve_multi_dev arguments");
+    }
+    if (bits == Bits::i4) return submit_fused_swiglu_pc_xve_multi_dev<4>(queue, intermediate, inputs, jobs_dev, job_count, a_slots, mid_bf_slots, deps);
+    if (bits == Bits::i8) return submit_fused_swiglu_pc_xve_multi_dev<8>(queue, intermediate, inputs, jobs_dev, job_count, a_slots, mid_bf_slots, deps);
+    throw std::invalid_argument("fused_swiglu_pc_xve_multi_dev supports i4 and i8 only");
+}
+
+sycl::event multiply_indirect_pc_xve_multi_dev(
+    sycl::queue& queue, Bits bits, std::size_t outputs, std::size_t inputs,
+    const XveMultiDownJob* jobs_dev, std::size_t job_count,
+    const Activation* mid_bf_slots, float* exp_out_base,
+    const std::vector<sycl::event>& deps) {
+    if (!job_count || !outputs || !inputs || !jobs_dev || !mid_bf_slots || !exp_out_base) {
+        throw std::invalid_argument("invalid multiply_indirect_pc_xve_multi_dev arguments");
+    }
+    if (bits == Bits::i4) return submit_multiply_indirect_pc_xve_multi_dev<4>(queue, outputs, inputs, jobs_dev, job_count, mid_bf_slots, exp_out_base, deps);
+    if (bits == Bits::i8) return submit_multiply_indirect_pc_xve_multi_dev<8>(queue, outputs, inputs, jobs_dev, job_count, mid_bf_slots, exp_out_base, deps);
+    throw std::invalid_argument("multiply_indirect_pc_xve_multi_dev supports i4 and i8 only");
 }
 
 } // namespace maya::xmx
