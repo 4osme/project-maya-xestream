@@ -760,8 +760,8 @@ struct Lane {
             pc_up = vram.alloc<float>(pool_rows * expert_intermediate);
             pc_mid_q = vram.alloc<std::int8_t>(pool_rows * expert_intermediate);
             pc_mid_sc = vram.alloc<float>(pool_rows);
-            pc_jobs_dev = vram.alloc<xmx::PcDpasJob>(job_slots * 3 * prefill_wave_cap);
-            pc_jobs_host = pinned.alloc<xmx::PcDpasJob>(job_slots * 3 * prefill_wave_cap);
+            pc_jobs_dev = vram.alloc<xmx::PcDpasJob>(job_slots * 3 * pc_wave_cap);
+            pc_jobs_host = pinned.alloc<xmx::PcDpasJob>(job_slots * 3 * pc_wave_cap);
             pc_tok_dev = vram.alloc<std::uint16_t>(route_slots * pool_rows);
             pc_tok_host = pinned.alloc<std::uint16_t>(route_slots * pool_rows);
             pc_dst_dev = vram.alloc<std::uint16_t>(route_slots * pool_rows);
@@ -782,6 +782,7 @@ struct Lane {
     float* prefill_q_scales{};
     static constexpr std::size_t wave_cap = 16;
     static constexpr std::size_t prefill_wave_cap = 64;
+    static constexpr std::size_t pc_wave_cap = expert_count;
     static constexpr std::size_t route_slots = 32;
     static constexpr std::size_t job_slots = 128;
     DeviceRoute* route_maps{};
@@ -1365,7 +1366,7 @@ struct Engine::Impl {
         std::uint16_t* dst_host = lane.pc_dst_host + rslot * lane.pc_pool_stride;
         std::uint16_t* dst_dev = lane.pc_dst_dev + rslot * lane.pc_pool_stride;
 
-        std::array<std::uint32_t, Lane::prefill_wave_cap> pool_offsets{};
+        std::array<std::uint32_t, Lane::pc_wave_cap> pool_offsets{};
         std::uint32_t local_cursor = 0;
         std::uint32_t global_cursor = zero_scatter ? *layer_pool_cursor : 0u;
         std::size_t max_wave_rows = 0;
@@ -1430,61 +1431,69 @@ struct Engine::Impl {
 
         const std::size_t jslot = lane.job_next++ % Lane::job_slots;
         if (lane.job_next > Lane::job_slots) lane.job_ready[jslot].wait_and_throw();
-        xmx::PcDpasJob* jh = lane.pc_jobs_host + jslot * 3 * Lane::prefill_wave_cap;
-        xmx::PcDpasJob* jd = lane.pc_jobs_dev + jslot * 3 * Lane::prefill_wave_cap;
+        auto* base_jh = lane.pc_jobs_host + jslot * 3 * Lane::pc_wave_cap;
+        auto* base_jd = lane.pc_jobs_dev + jslot * 3 * Lane::pc_wave_cap;
+        auto* sjh = reinterpret_cast<xmx::PcSwigluDpasJob*>(base_jh);
+        auto* sjd = reinterpret_cast<xmx::PcSwigluDpasJob*>(base_jd);
+        // Place down jobs in the third third of the slot (offset 2 * pc_wave_cap PcDpasJobs;
+        // sizeof(PcSwigluDpasJob)=40 <= 2 * sizeof(PcDpasJob)=64 so [0..2*cap) holds cap SwiGLU jobs).
+        xmx::PcDpasJob* djh = base_jh + 2 * Lane::pc_wave_cap;
+        xmx::PcDpasJob* djd = base_jd + 2 * Lane::pc_wave_cap;
 
         const std::size_t base_pool_off = zero_scatter ? (global_cursor - total_pool_rows) : 0u;
         float* pool_base = lane.expert_partial_pool + base_pool_off * hidden;
 
-        Events gu_deps = {gather_ev};
-        gu_deps.insert(gu_deps.end(), dma.begin(), dma.end());
-        Events gu_done;
-        std::array<std::size_t, 2> bit_counts{0, 0};
-        std::array<std::size_t, 2> bit_max_rows{0, 0};
+        // Bucket by (bits in {4, 8}, row_tier in {<=8, <=32, >32}) to avoid wasted work-groups.
+        auto row_tier = [](std::size_t r) -> std::size_t { return r <= 8 ? 0 : (r <= 32 ? 1 : 2); };
+        std::array<std::size_t, 6> b_start{}, b_count{}, b_max_rows{};
         const std::array<unsigned, 2> bit_vals{4u, 8u};
         const std::array<xmx::Bits, 2> bit_enums{xmx::Bits::i4, xmx::Bits::i8};
         std::size_t cur = 0;
-        std::array<std::size_t, 2> bit_start{0, 0};
         for (std::size_t bi = 0; bi < 2; ++bi) {
-            bit_start[bi] = cur;
-            for (std::size_t i = 0; i < count; ++i) {
-                const auto e = wave[i]->expert;
-                const auto& refs = schema.experts[e];
-                if (refs[0]->bits != bit_vals[bi]) continue;
-                const auto& ptrs = hot ? weights.experts[e] : staged[i];
-                const std::size_t r_off = pool_offsets[i];
-                const std::size_t live = wave[i]->count;
-                jh[cur] = {static_cast<const std::uint32_t*>(ptrs[0]), lane.pc_gate + r_off * expert_intermediate, r_off, live};
-                jh[Lane::prefill_wave_cap + cur] = {static_cast<const std::uint32_t*>(ptrs[1]), lane.pc_up + r_off * expert_intermediate, r_off, live};
-                jh[2 * Lane::prefill_wave_cap + cur] = {static_cast<const std::uint32_t*>(ptrs[2]), pool_base + r_off * hidden, r_off, live};
-                bit_max_rows[bi] = std::max(bit_max_rows[bi], live);
-                ++cur;
-                ++bit_counts[bi];
+            for (std::size_t ti = 0; ti < 3; ++ti) {
+                const std::size_t bk = bi * 3 + ti;
+                b_start[bk] = cur;
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto e = wave[i]->expert;
+                    const auto& refs = schema.experts[e];
+                    const std::size_t live = wave[i]->count;
+                    if (refs[0]->bits != bit_vals[bi] || row_tier(live) != ti) continue;
+                    const auto& ptrs = hot ? weights.experts[e] : staged[i];
+                    const std::size_t r_off = pool_offsets[i];
+                    sjh[cur] = {static_cast<const std::uint32_t*>(ptrs[0]),
+                                static_cast<const std::uint32_t*>(ptrs[1]),
+                                lane.pc_gate + r_off * expert_intermediate, r_off, live};
+                    djh[cur] = {static_cast<const std::uint32_t*>(ptrs[2]),
+                                pool_base + r_off * hidden, r_off, live};
+                    b_max_rows[bk] = std::max(b_max_rows[bk], live);
+                    ++cur;
+                    ++b_count[bk];
+                }
             }
         }
-        auto jcp = lane.compute.memcpy(jd, jh, 3 * Lane::prefill_wave_cap * sizeof(xmx::PcDpasJob));
-        gu_deps.push_back(jcp);
+        Events gu_deps = {gather_ev};
+        gu_deps.insert(gu_deps.end(), dma.begin(), dma.end());
+        auto sjcp = lane.compute.memcpy(sjd, sjh, cur * sizeof(xmx::PcSwigluDpasJob));
+        auto djcp = lane.compute.memcpy(djd, djh, cur * sizeof(xmx::PcDpasJob));
+        gu_deps.push_back(sjcp);
 
-        for (std::size_t bi = 0; bi < 2; ++bi) {
-            if (!bit_counts[bi]) continue;
-            auto ge = xmx::multiply_indirect_per_channel_dpas_dev(
-                lane.compute, bit_enums[bi], bit_max_rows[bi], expert_intermediate, hidden,
-                jd + bit_start[bi], bit_counts[bi], lane.pc_gather_q, lane.pc_gather_sc, gu_deps);
-            auto ue = xmx::multiply_indirect_per_channel_dpas_dev(
-                lane.compute, bit_enums[bi], bit_max_rows[bi], expert_intermediate, hidden,
-                jd + Lane::prefill_wave_cap + bit_start[bi], bit_counts[bi], lane.pc_gather_q, lane.pc_gather_sc, gu_deps);
+        Events gu_done;
+        for (std::size_t bk = 0; bk < 6; ++bk) {
+            if (!b_count[bk]) continue;
+            auto ge = xmx::fused_swiglu_indirect_pc_dpas_dev(
+                lane.compute, bit_enums[bk / 3], b_max_rows[bk], expert_intermediate, hidden,
+                sjd + b_start[bk], b_count[bk], lane.pc_gather_q, lane.pc_gather_sc, gu_deps);
             gu_done.push_back(ge);
-            gu_done.push_back(ue);
         }
-        auto sw_ev = xmx::swiglu_fwht_quantize_per_token(
+        auto sw_ev = xmx::fwht_quantize_per_token_f32(
             lane.compute, total_pool_rows, expert_intermediate,
-            lane.pc_gate, lane.pc_up, lane.pc_mid_q, lane.pc_mid_sc, gu_done);
+            lane.pc_gate, lane.pc_mid_q, lane.pc_mid_sc, gu_done);
         Events dn_done;
-        for (std::size_t bi = 0; bi < 2; ++bi) {
-            if (!bit_counts[bi]) continue;
+        for (std::size_t bk = 0; bk < 6; ++bk) {
+            if (!b_count[bk]) continue;
             auto de = xmx::multiply_indirect_per_channel_dpas_dev(
-                lane.compute, bit_enums[bi], bit_max_rows[bi], hidden, expert_intermediate,
-                jd + 2 * Lane::prefill_wave_cap + bit_start[bi], bit_counts[bi], lane.pc_mid_q, lane.pc_mid_sc, {sw_ev});
+                lane.compute, bit_enums[bk / 3], b_max_rows[bk], hidden, expert_intermediate,
+                djd + b_start[bk], b_count[bk], lane.pc_mid_q, lane.pc_mid_sc, {sw_ev, djcp});
             dn_done.push_back(de);
         }
         auto fin = dn_done.size() == 1 ? dn_done.front() : lane.compute.ext_oneapi_submit_barrier(dn_done);
@@ -1548,7 +1557,7 @@ struct Engine::Impl {
         const bool zero_scatter = usm_prefill && layer_pool_cursor && route_to_pool_host;
         const std::size_t map_stride = (rows > 2 && lane.dot == xmx::Dot::subbyte) ? Lane::prefill_wave_cap : Lane::wave_cap;
         const bool need_maps = (rows > 2) || (mtp_fast && has_live2);
-        std::array<std::uint32_t, Lane::prefill_wave_cap> pool_offsets{};
+        std::array<std::uint32_t, Lane::pc_wave_cap> pool_offsets{};
         std::uint32_t total_pool_rows = 0;
         std::uint16_t* flat_dst_dev = nullptr;
         if (need_maps) {
@@ -2281,63 +2290,12 @@ struct Engine::Impl {
                     const Selection* sel_ptr = lane.selection;
                     const GpuExpertEntry* tbl = w.gpu_experts_dev;
                     float* exp_out = lane.expert_out;
-                    if (expert_hadamard && rows == 1) {
-                        std::array<xmx::XveSwigluJob*, 3> xjobs{};
-                        std::array<xmx::XveDownJob*, 3> xdjobs{};
-                        for (std::size_t bi = 0; bi < n_bits; ++bi) {
-                            xjobs[bi] = reinterpret_cast<xmx::XveSwigluJob*>(fjobs[bi]);
-                            xdjobs[bi] = reinterpret_cast<xmx::XveDownJob*>(djobs[bi]);
-                        }
+                    if (expert_hadamard) {
+                        const std::size_t jslot = l % Lane::job_slots;
+                        auto* base_p = lane.pc_jobs_dev + jslot * 3 * Lane::pc_wave_cap;
+                        auto* xjobs = reinterpret_cast<xmx::XveMixedSwigluJob*>(base_p);
+                        auto* xdjobs = reinterpret_cast<xmx::XveMixedDownJob*>(base_p + 2 * Lane::pc_wave_cap);
                         auto build_xve = lane.compute.submit([&](sycl::handler& h) {
-                            h.depends_on(sel);
-                            h.parallel_for(sycl::range<1>(total_jobs), [=](sycl::id<1> idx_id) {
-                                const std::size_t idx = idx_id[0];
-                                const std::uint32_t e = sel_ptr[0].id[idx];
-                                const auto& ent = tbl[e];
-                                for (std::size_t bi = 0; bi < n_bits; ++bi) {
-                                    if (ent.bits == bit_codes[bi]) {
-                                        xjobs[bi][idx] = {ent.gate, ent.up, 0, idx};
-                                        xdjobs[bi][idx] = {ent.down, exp_out + idx * hidden, idx};
-                                    } else {
-                                        xjobs[bi][idx] = {nullptr, nullptr, 0, 0};
-                                        xdjobs[bi][idx] = {nullptr, nullptr, 0};
-                                    }
-                                }
-                            });
-                        });
-                        auto f0 = xmx::fwht_bf16(lane.compute, 1, hidden, lane.norm, lane.norm_rot, {prep_m});
-                        auto* mid_bf = reinterpret_cast<sycl::ext::oneapi::bfloat16*>(
-                            lane.scratch[Lane::wave_cap].gate);
-                        Events fe_list;
-                        for (std::size_t bi = 0; bi < n_bits; ++bi) {
-                            auto fe = xmx::fused_swiglu_pc_xve_gemv_dev(
-                                lane.compute, bit_list[bi], 1, expert_intermediate, hidden,
-                                xjobs[bi], total_jobs, lane.norm_rot, mid_bf, {build_xve, f0});
-                            fe_list.push_back(fe);
-                            if (cap_ptr) cap_ptr->ffn.swiglu.push_back(fe);
-                        }
-                        auto f1 = xmx::fwht_bf16(lane.compute, total_jobs, expert_intermediate, mid_bf, mid_bf, fe_list);
-                        for (std::size_t bi = 0; bi < n_bits; ++bi) {
-                            auto de = xmx::multiply_indirect_pc_xve_gemv_dev(
-                                lane.compute, bit_list[bi], 1, hidden, expert_intermediate,
-                                xdjobs[bi], total_jobs, mid_bf, {f1});
-                            ffn_done.push_back(de);
-                            if (cap_ptr) cap_ptr->ffn.down.push_back(de);
-                        }
-                    } else if (expert_hadamard && rows > 1) {
-                        auto f0 = xmx::fwht_quantize_per_token(
-                            lane.compute, rows, hidden, lane.norm, lane.pc_in_q, lane.pc_in_sc, {prep_m});
-                        std::array<xmx::PcDpasJob*, 3> gjobs{}, ujobs{}, djobs_pc{};
-                        for (std::size_t bi = 0; bi < n_bits; ++bi) {
-                            const std::size_t jslot = (l * 3 + bi) % Lane::job_slots;
-                            auto* base_p = lane.pc_jobs_dev + jslot * 3 * Lane::prefill_wave_cap;
-                            gjobs[bi] = base_p;
-                            ujobs[bi] = base_p + Lane::prefill_wave_cap;
-                            djobs_pc[bi] = base_p + 2 * Lane::prefill_wave_cap;
-                        }
-                        float* pc_g = lane.pc_gate;
-                        float* pc_u = lane.pc_up;
-                        auto build_pc = lane.compute.submit([&](sycl::handler& h) {
                             h.depends_on(sel);
                             h.parallel_for(sycl::range<1>(total_jobs), [=](sycl::id<1> idx_id) {
                                 const std::size_t idx = idx_id[0];
@@ -2345,38 +2303,24 @@ struct Engine::Impl {
                                 const std::size_t s = idx % routes;
                                 const std::uint32_t e = sel_ptr[r].id[s];
                                 const auto& ent = tbl[e];
-                                for (std::size_t bi = 0; bi < n_bits; ++bi) {
-                                    if (ent.bits == bit_codes[bi]) {
-                                        gjobs[bi][idx] = {ent.gate, pc_g + idx * expert_intermediate, r, 1};
-                                        ujobs[bi][idx] = {ent.up, pc_u + idx * expert_intermediate, r, 1};
-                                        djobs_pc[bi][idx] = {ent.down, exp_out + idx * hidden, idx, 1};
-                                    } else {
-                                        gjobs[bi][idx] = {nullptr, nullptr, 0, 0};
-                                        ujobs[bi][idx] = {nullptr, nullptr, 0, 0};
-                                        djobs_pc[bi][idx] = {nullptr, nullptr, 0, 0};
-                                    }
-                                }
+                                xjobs[idx] = {ent.gate, ent.up, r, idx, ent.bits};
+                                xdjobs[idx] = {ent.down, exp_out + idx * hidden, idx, ent.bits};
                             });
                         });
-                        Events gu_list;
-                        for (std::size_t bi = 0; bi < n_bits; ++bi) {
-                            auto ge = xmx::multiply_indirect_per_channel_dpas_dev(
-                                lane.compute, bit_list[bi], 1, expert_intermediate, hidden,
-                                gjobs[bi], total_jobs, lane.pc_in_q, lane.pc_in_sc, {build_pc, f0});
-                            auto ue = xmx::multiply_indirect_per_channel_dpas_dev(
-                                lane.compute, bit_list[bi], 1, expert_intermediate, hidden,
-                                ujobs[bi], total_jobs, lane.pc_in_q, lane.pc_in_sc, {build_pc, f0});
-                            gu_list.push_back(ge);
-                            gu_list.push_back(ue);
-                        }
-                        auto sw = xmx::swiglu_fwht_quantize_per_token(
-                            lane.compute, total_jobs, expert_intermediate,
-                            lane.pc_gate, lane.pc_up, lane.pc_mid_q, lane.pc_mid_sc, gu_list);
-                        for (std::size_t bi = 0; bi < n_bits; ++bi) {
-                            auto de = xmx::multiply_indirect_per_channel_dpas_dev(
-                                lane.compute, bit_list[bi], 1, hidden, expert_intermediate,
-                                djobs_pc[bi], total_jobs, lane.pc_mid_q, lane.pc_mid_sc, {sw});
-                            ffn_done.push_back(de);
+                        auto f0 = xmx::fwht_bf16(lane.compute, rows, hidden, lane.norm, lane.norm_rot, {prep_m});
+                        auto* mid_bf = reinterpret_cast<sycl::ext::oneapi::bfloat16*>(lane.pc_gate);
+                        auto fe = xmx::fused_swiglu_pc_xve_mixed_dev(
+                            lane.compute, expert_intermediate, hidden,
+                            xjobs, total_jobs, lane.norm_rot, mid_bf, {build_xve, f0});
+                        auto f1 = xmx::fwht_bf16(lane.compute, total_jobs, expert_intermediate, mid_bf, mid_bf, {fe});
+                        auto de = xmx::multiply_indirect_pc_xve_mixed_dev(
+                            lane.compute, hidden, expert_intermediate,
+                            xdjobs, total_jobs, mid_bf, {f1});
+                        ffn_done.push_back(de);
+                        if (cap_ptr) {
+                            cap_ptr->map.push_back(build_xve);
+                            cap_ptr->ffn.swiglu.push_back(fe);
+                            cap_ptr->ffn.down.push_back(de);
                         }
                     } else if (settings.xve_decode && rows == 1 && n_bits == 1 &&
                         (bit_list[0] == xmx::Bits::i4 || bit_list[0] == xmx::Bits::i8)) {
@@ -2517,8 +2461,9 @@ struct Engine::Impl {
                             return expert_row_tile(a_t->count) < expert_row_tile(b_t->count);
                         });
                     }
-                    const std::size_t wcap = (rows > 2 && hot && lane.dot == xmx::Dot::subbyte &&
-                                              lane.fused_jobs_dev && lane.expert_partial_pool)
+                    const std::size_t wcap = (expert_hadamard && hot) ? Lane::pc_wave_cap
+                        : (rows > 2 && hot && lane.dot == xmx::Dot::subbyte &&
+                           lane.fused_jobs_dev && lane.expert_partial_pool)
                         ? Lane::prefill_wave_cap : Lane::wave_cap;
                     for (std::size_t i = 0; i < ring.size(); i += wcap) {
                         auto wave = std::span(ring).subspan(i, std::min(wcap, ring.size() - i));

@@ -241,6 +241,11 @@ sycl::event swiglu_fwht_quantize_per_token(sycl::queue& queue, std::size_t rows,
                                            std::int8_t* out_q, float* out_scale,
                                            const std::vector<sycl::event>& deps = {});
 
+// Fused FWHT + Per-Token symmetric INT8 quantization from FP32 input (after fused SwiGLU DPAS).
+sycl::event fwht_quantize_per_token_f32(sycl::queue& queue, std::size_t rows, std::size_t width,
+                                        const float* src_f32, std::int8_t* out_q, float* out_scale,
+                                        const std::vector<sycl::event>& deps = {});
+
 // Group-less Per-Channel XMX integer DPAS (K-loop runs entirely in INT32, single epilogue scale).
 sycl::event multiply_per_channel_dpas(sycl::queue& queue, Bits bits, std::size_t rows,
                                       std::size_t outputs, std::size_t inputs,
@@ -255,9 +260,23 @@ struct PcDpasJob {
     std::size_t rows = 0;       // active rows for this job
 };
 
+struct PcSwigluDpasJob {
+    const std::uint32_t* gate_weights;
+    const std::uint32_t* up_weights;
+    float* output;              // FP32 SwiGLU output [rows, intermediate]
+    std::size_t row_offset = 0; // row offset into a_q / a_scale
+    std::size_t rows = 0;       // active rows for this job
+};
+
 sycl::event multiply_indirect_per_channel_dpas_dev(
     sycl::queue& queue, Bits bits, std::size_t max_rows, std::size_t outputs, std::size_t inputs,
     const PcDpasJob* jobs_dev, std::size_t job_count,
+    const std::int8_t* a_q, const float* a_scale,
+    const std::vector<sycl::event>& deps = {});
+
+sycl::event fused_swiglu_indirect_pc_dpas_dev(
+    sycl::queue& queue, Bits bits, std::size_t max_rows, std::size_t intermediate, std::size_t inputs,
+    const PcSwigluDpasJob* jobs_dev, std::size_t job_count,
     const std::int8_t* a_q, const float* a_scale,
     const std::vector<sycl::event>& deps = {});
 
@@ -271,6 +290,35 @@ sycl::event fused_swiglu_pc_xve_gemv_dev(
 sycl::event multiply_indirect_pc_xve_gemv_dev(
     sycl::queue& queue, Bits bits, std::size_t rows, std::size_t outputs,
     std::size_t inputs, const XveDownJob* jobs_dev, std::size_t job_count,
+    const Activation* mid_bf_slots,
+    const std::vector<sycl::event>& deps = {});
+
+// Mixed 4/8-bit single-dispatch Per-Channel XVE Grouped GEMV for Decode (M=1..4, MTP verify included).
+// Down kernel fuses 512-point SLM FWHT on mid_bf_slots before GEMV (zero extra FWHT kernel launch).
+struct XveMixedSwigluJob {
+    const std::uint32_t* gate_weights;
+    const std::uint32_t* up_weights;
+    std::size_t input_slot = 0;
+    std::size_t output_slot = 0;
+    std::uint8_t bits = 4; // 4 or 8
+};
+
+struct XveMixedDownJob {
+    const std::uint32_t* down_weights;
+    float* output;
+    std::size_t input_slot = 0;
+    std::uint8_t bits = 4; // 4 or 8
+};
+
+sycl::event fused_swiglu_pc_xve_mixed_dev(
+    sycl::queue& queue, std::size_t intermediate, std::size_t inputs,
+    const XveMixedSwigluJob* jobs_dev, std::size_t job_count,
+    const Activation* a_slots, Activation* mid_bf_slots,
+    const std::vector<sycl::event>& deps = {});
+
+sycl::event multiply_indirect_pc_xve_mixed_dev(
+    sycl::queue& queue, std::size_t outputs, std::size_t inputs,
+    const XveMixedDownJob* jobs_dev, std::size_t job_count,
     const Activation* mid_bf_slots,
     const std::vector<sycl::event>& deps = {});
 
