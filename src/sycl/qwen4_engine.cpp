@@ -760,8 +760,9 @@ struct Lane {
             pc_up = vram.alloc<float>(pool_rows * expert_intermediate);
             pc_mid_q = vram.alloc<std::int8_t>(pool_rows * expert_intermediate);
             pc_mid_sc = vram.alloc<float>(pool_rows);
-            pc_jobs_dev = vram.alloc<xmx::PcDpasJob>(job_slots * 3 * pc_wave_cap);
-            pc_jobs_host = pinned.alloc<xmx::PcDpasJob>(job_slots * 3 * pc_wave_cap);
+            pc_job_cap = expert_count + (pool_rows + 31) / 32;
+            pc_jobs_dev = vram.alloc<xmx::PcDpasJob>(job_slots * 3 * pc_job_cap);
+            pc_jobs_host = pinned.alloc<xmx::PcDpasJob>(job_slots * 3 * pc_job_cap);
             pc_tok_dev = vram.alloc<std::uint16_t>(route_slots * pool_rows);
             pc_tok_host = pinned.alloc<std::uint16_t>(route_slots * pool_rows);
             pc_dst_dev = vram.alloc<std::uint16_t>(route_slots * pool_rows);
@@ -783,7 +784,7 @@ struct Lane {
     static constexpr std::size_t wave_cap = 16;
     static constexpr std::size_t prefill_wave_cap = 64;
     static constexpr std::size_t pc_wave_cap = expert_count;
-    static constexpr std::size_t route_slots = 32;
+    static constexpr std::size_t route_slots = 48;
     static constexpr std::size_t job_slots = 128;
     DeviceRoute* route_maps{};
     DeviceRoute* route_staging{};
@@ -829,7 +830,7 @@ struct Lane {
     float *pc_in_sc{}, *pc_gather_sc{}, *pc_gate{}, *pc_up{}, *pc_mid_sc{};
     xmx::PcDpasJob *pc_jobs_dev{}, *pc_jobs_host{};
     std::uint16_t *pc_tok_dev{}, *pc_tok_host{}, *pc_dst_dev{}, *pc_dst_host{};
-    std::size_t pc_pool_stride = 0;
+    std::size_t pc_pool_stride = 0, pc_job_cap = 0;
 };
 
 const float* fp(const Layer& l, Ref t) { return static_cast<const float*>(l.fixed.at(t)); }
@@ -1309,13 +1310,18 @@ struct Engine::Impl {
                              lane.dot, use_quant ? &lane.integer : nullptr);
     }
 
+    struct HcProfileEvents {
+        sycl::event rmsnorm, down, act, up;
+    };
+
     // Fused HC path for quantized modes: 4 kernels instead of 6, zero hc_delta traffic,
     // zero second read of hc_fp for branch_scale, and skip dead BF16/FP32 output writes.
     sycl::event run_hc_fused(Lane& lane, std::size_t rows, const float* norm_w,
                              Projection down_p, Projection up_p, const float* inject_w,
                              const Events& deps, bool fuse_post = false,
                              bool need_layer_in = true, bool need_bf_out = false,
-                             xmx::IntegerScratch* out_override = nullptr) {
+                             xmx::IntegerScratch* out_override = nullptr,
+                             HcProfileEvents* hc_prof = nullptr) {
         auto n = rmsnorm_and_quantize(lane.compute, hc_width, lane.streams, norm_w,
                                       lane.hc_fp, nullptr, &lane.integer,
                                       rows, deps, true, hidden,
@@ -1336,6 +1342,12 @@ struct Engine::Impl {
                                             need_bf_out ? lane.norm : nullptr,
                                             lane.hc_mid_int, out_q, {act});
         lane.hc_mid_int.busy = mix;
+        if (hc_prof) {
+            hc_prof->rmsnorm = n;
+            hc_prof->down = down;
+            hc_prof->act = act;
+            hc_prof->up = mix;
+        }
         return mix;
     }
 
@@ -1376,9 +1388,10 @@ struct Engine::Impl {
             wave[i]->visit(rows, [&](std::size_t at, std::size_t token, std::size_t route_slot) {
                 const auto dst_entry = static_cast<std::uint16_t>(token * routes + route_slot);
                 tok_host[local_cursor + at] = static_cast<std::uint16_t>(token);
-                dst_host[local_cursor + at] = dst_entry;
                 if (zero_scatter) {
                     route_to_pool_host[dst_entry] = static_cast<std::uint16_t>(global_cursor + at);
+                } else {
+                    dst_host[local_cursor + at] = dst_entry;
                 }
             });
             local_cursor += wave[i]->count;
@@ -1431,43 +1444,77 @@ struct Engine::Impl {
 
         const std::size_t jslot = lane.job_next++ % Lane::job_slots;
         if (lane.job_next > Lane::job_slots) lane.job_ready[jslot].wait_and_throw();
-        auto* base_jh = lane.pc_jobs_host + jslot * 3 * Lane::pc_wave_cap;
-        auto* base_jd = lane.pc_jobs_dev + jslot * 3 * Lane::pc_wave_cap;
+        const std::size_t jcap = lane.pc_job_cap;
+        auto* base_jh = lane.pc_jobs_host + jslot * 3 * jcap;
+        auto* base_jd = lane.pc_jobs_dev + jslot * 3 * jcap;
         auto* sjh = reinterpret_cast<xmx::PcSwigluDpasJob*>(base_jh);
         auto* sjd = reinterpret_cast<xmx::PcSwigluDpasJob*>(base_jd);
-        // Place down jobs in the third third of the slot (offset 2 * pc_wave_cap PcDpasJobs;
-        // sizeof(PcSwigluDpasJob)=40 <= 2 * sizeof(PcDpasJob)=64 so [0..2*cap) holds cap SwiGLU jobs).
-        xmx::PcDpasJob* djh = base_jh + 2 * Lane::pc_wave_cap;
-        xmx::PcDpasJob* djd = base_jd + 2 * Lane::pc_wave_cap;
+        // Place down jobs in the third third of the slot (offset 2 * jcap PcDpasJobs;
+        // sizeof(PcSwigluDpasJob)=40 <= 2 * sizeof(PcDpasJob)=64 so [0..2*jcap) holds jcap SwiGLU jobs).
+        xmx::PcDpasJob* djh = base_jh + 2 * jcap;
+        xmx::PcDpasJob* djd = base_jd + 2 * jcap;
 
         const std::size_t base_pool_off = zero_scatter ? (global_cursor - total_pool_rows) : 0u;
+        const bool bf16_gate = false;
+        const bool bf16_pool = false;
+        auto* gate_bf_base = reinterpret_cast<xmx::Activation*>(lane.pc_gate);
+        auto* pool_bf_base = reinterpret_cast<xmx::Activation*>(lane.expert_partial_pool) + base_pool_off * hidden;
         float* pool_base = lane.expert_partial_pool + base_pool_off * hidden;
 
-        // Bucket by (bits in {4, 8}, row_tier in {<=8, <=32, >32}) to avoid wasted work-groups.
-        auto row_tier = [](std::size_t r) -> std::size_t { return r <= 8 ? 0 : (r <= 32 ? 1 : 2); };
+        // Flat M-tile slicing: split each expert into exact wg_rows chunks (64 for INT4, 32 for INT8)
+        // using at most 2 buckets for INT4 (<=32, >32) and 1 bucket for INT8 (<=32) when rows > 32.
+        const bool small_batch = (rows <= 32);
         std::array<std::size_t, 6> b_start{}, b_count{}, b_max_rows{};
         const std::array<unsigned, 2> bit_vals{4u, 8u};
         const std::array<xmx::Bits, 2> bit_enums{xmx::Bits::i4, xmx::Bits::i8};
         std::size_t cur = 0;
         for (std::size_t bi = 0; bi < 2; ++bi) {
+            const std::size_t max_tile = (bi == 0) ? 64u : 32u;
             for (std::size_t ti = 0; ti < 3; ++ti) {
+                if (bi == 1 && ti == 2) continue;
+                if (!small_batch && ti == 0) continue; // merge <=8 remainders into <=32 SLM bucket
                 const std::size_t bk = bi * 3 + ti;
                 b_start[bk] = cur;
                 for (std::size_t i = 0; i < count; ++i) {
                     const auto e = wave[i]->expert;
                     const auto& refs = schema.experts[e];
                     const std::size_t live = wave[i]->count;
-                    if (refs[0]->bits != bit_vals[bi] || row_tier(live) != ti) continue;
+                    if (refs[0]->bits != bit_vals[bi]) continue;
                     const auto& ptrs = hot ? weights.experts[e] : staged[i];
                     const std::size_t r_off = pool_offsets[i];
-                    sjh[cur] = {static_cast<const std::uint32_t*>(ptrs[0]),
-                                static_cast<const std::uint32_t*>(ptrs[1]),
-                                lane.pc_gate + r_off * expert_intermediate, r_off, live};
-                    djh[cur] = {static_cast<const std::uint32_t*>(ptrs[2]),
-                                pool_base + r_off * hidden, r_off, live};
-                    b_max_rows[bk] = std::max(b_max_rows[bk], live);
-                    ++cur;
-                    ++b_count[bk];
+                    std::size_t pos = 0;
+                    while (pos < live) {
+                        const std::size_t rem = live - pos;
+                        std::size_t slice = 0;
+                        std::size_t slice_ti = 0;
+                        if (bi == 0 && rem > 32) {
+                            slice = std::min<std::size_t>(rem, max_tile);
+                            slice_ti = 2;
+                        } else if (!small_batch || rem > 8) {
+                            slice = std::min<std::size_t>(rem, 32u);
+                            slice_ti = 1;
+                        } else {
+                            slice = rem;
+                            slice_ti = 0;
+                        }
+                        if (slice_ti == ti) {
+                            float* gate_out = bf16_gate
+                                ? reinterpret_cast<float*>(gate_bf_base + (r_off + pos) * expert_intermediate)
+                                : (lane.pc_gate + (r_off + pos) * expert_intermediate);
+                            float* down_out = bf16_pool
+                                ? reinterpret_cast<float*>(pool_bf_base + (r_off + pos) * hidden)
+                                : (pool_base + (r_off + pos) * hidden);
+                            sjh[cur] = {static_cast<const std::uint32_t*>(ptrs[0]),
+                                        static_cast<const std::uint32_t*>(ptrs[1]),
+                                        gate_out, r_off + pos, slice};
+                            djh[cur] = {static_cast<const std::uint32_t*>(ptrs[2]),
+                                        down_out, r_off + pos, slice};
+                            b_max_rows[bk] = std::max(b_max_rows[bk], slice);
+                            ++cur;
+                            ++b_count[bk];
+                        }
+                        pos += slice;
+                    }
                 }
             }
         }
@@ -1477,24 +1524,35 @@ struct Engine::Impl {
         auto djcp = lane.compute.memcpy(djd, djh, cur * sizeof(xmx::PcDpasJob));
         gu_deps.push_back(sjcp);
 
+        if (cap) ++cap->waves;
         Events gu_done;
         for (std::size_t bk = 0; bk < 6; ++bk) {
             if (!b_count[bk]) continue;
             auto ge = xmx::fused_swiglu_indirect_pc_dpas_dev(
                 lane.compute, bit_enums[bk / 3], b_max_rows[bk], expert_intermediate, hidden,
-                sjd + b_start[bk], b_count[bk], lane.pc_gather_q, lane.pc_gather_sc, gu_deps);
+                sjd + b_start[bk], b_count[bk], lane.pc_gather_q, lane.pc_gather_sc, gu_deps, bf16_gate);
             gu_done.push_back(ge);
+            if (cap) {
+                ++cap->buckets;
+                cap->ffn.swiglu.push_back(ge);
+            }
         }
-        auto sw_ev = xmx::fwht_quantize_per_token_f32(
-            lane.compute, total_pool_rows, expert_intermediate,
-            lane.pc_gate, lane.pc_mid_q, lane.pc_mid_sc, gu_done);
+        auto sw_ev = bf16_gate
+            ? xmx::fwht_quantize_per_token(
+                lane.compute, total_pool_rows, expert_intermediate,
+                gate_bf_base, lane.pc_mid_q, lane.pc_mid_sc, gu_done)
+            : xmx::fwht_quantize_per_token_f32(
+                lane.compute, total_pool_rows, expert_intermediate,
+                lane.pc_gate, lane.pc_mid_q, lane.pc_mid_sc, gu_done);
+        if (cap) cap->ffn.prep.push_back(sw_ev);
         Events dn_done;
         for (std::size_t bk = 0; bk < 6; ++bk) {
             if (!b_count[bk]) continue;
             auto de = xmx::multiply_indirect_per_channel_dpas_dev(
                 lane.compute, bit_enums[bk / 3], b_max_rows[bk], hidden, expert_intermediate,
-                djd + b_start[bk], b_count[bk], lane.pc_mid_q, lane.pc_mid_sc, {sw_ev, djcp});
+                djd + b_start[bk], b_count[bk], lane.pc_mid_q, lane.pc_mid_sc, {sw_ev, djcp}, bf16_pool);
             dn_done.push_back(de);
+            if (cap) cap->ffn.down.push_back(de);
         }
         auto fin = dn_done.size() == 1 ? dn_done.front() : lane.compute.ext_oneapi_submit_barrier(dn_done);
         lane.job_ready[jslot] = fin;
@@ -1877,6 +1935,7 @@ struct Engine::Impl {
         double mtp_prime_ms = 0, mtp_draft_ms = 0;
         double qsa_score_ms = 0, qsa_topk_ms = 0, qsa_attn_ms = 0;
         double gdn_conv_ms = 0, gdn_prep_ms = 0, gdn_wy_prep_ms = 0, gdn_rec_ms = 0, gdn_norm_ms = 0;
+        double hc_rms_ms = 0, hc_down_ms = 0, hc_act_ms = 0, hc_up_ms = 0;
         MoeBreakdown moe{};
     };
 
@@ -2049,12 +2108,14 @@ struct Engine::Impl {
 
                 const bool use_quant = lane.dot != xmx::Dot::bf16;
                 sycl::event prep_a;
+                HcProfileEvents hc_a_prof{};
                 if (use_quant && settings.fused_hc) {
                     prep_a = run_hc_fused(lane, rows, fp(w, m.hc_attn.norm),
                                           proj(m.hc_attn.down, w.fixed.at(m.hc_attn.down)),
                                           proj(m.hc_attn.up, w.fixed.at(m.hc_attn.up)),
                                           fp(w, m.hc_attn.inject), deps, pending_post,
-                                          /*need_layer_in=*/false, /*need_bf_out=*/false);
+                                          /*need_layer_in=*/false, /*need_bf_out=*/false,
+                                          nullptr, prof ? &hc_a_prof : nullptr);
                 } else {
                     auto hc_a_delta = run_hc_lowrank(lane, rows, fp(w, m.hc_attn.norm),
                                                      proj(m.hc_attn.down, w.fixed.at(m.hc_attn.down)),
@@ -2065,6 +2126,17 @@ struct Engine::Impl {
                 }
                 pending_post = false;
                 mark({prep_a}, pb.hc_attn_ms, t0);
+                if (prof && use_quant && settings.fused_hc) {
+                    auto ev_ms = [](const sycl::event& e) {
+                        const auto s = e.get_profiling_info<sycl::info::event_profiling::command_start>();
+                        const auto t = e.get_profiling_info<sycl::info::event_profiling::command_end>();
+                        return t >= s ? static_cast<double>(t - s) * 1e-6 : 0.0;
+                    };
+                    pb.hc_rms_ms += ev_ms(hc_a_prof.rmsnorm);
+                    pb.hc_down_ms += ev_ms(hc_a_prof.down);
+                    pb.hc_act_ms += ev_ms(hc_a_prof.act);
+                    pb.hc_up_ms += ev_ms(hc_a_prof.up);
+                }
 
                 auto proj_att = [&](Ref t, float* out, std::optional<sycl::event> extra_dep = std::nullopt) {
                     const auto p = proj(t, w.fixed.at(t));
@@ -2205,6 +2277,7 @@ struct Engine::Impl {
                 }
 
                 sycl::event prep_m;
+                HcProfileEvents hc_m_prof{};
                 if (use_quant && settings.fused_hc) {
                     const bool need_norm_bf = expert_hadamard || !(gpu_decode_moe || rows == 1 || direct_prefill_q) ||
                                               (gpu_decode_moe && settings.xve_decode && rows == 1);
@@ -2213,7 +2286,8 @@ struct Engine::Impl {
                                           proj(m.hc_mlp.up, w.fixed.at(m.hc_mlp.up)),
                                           fp(w, m.hc_mlp.inject), {o_done}, true,
                                           /*need_layer_in=*/true, /*need_bf_out=*/need_norm_bf,
-                                          direct_prefill_q ? &prefill_q_scratch : nullptr);
+                                          direct_prefill_q ? &prefill_q_scratch : nullptr,
+                                          prof ? &hc_m_prof : nullptr);
                 } else {
                     auto hc_m_delta = run_hc_lowrank(lane, rows, fp(w, m.hc_mlp.norm),
                                                      proj(m.hc_mlp.down, w.fixed.at(m.hc_mlp.down)),
@@ -2223,6 +2297,17 @@ struct Engine::Impl {
                                         lane.norm, use_quant ? &lane.integer : nullptr);
                 }
                 mark({prep_m}, pb.hc_mlp_ms, t0);
+                if (prof && use_quant && settings.fused_hc) {
+                    auto ev_ms = [](const sycl::event& e) {
+                        const auto s = e.get_profiling_info<sycl::info::event_profiling::command_start>();
+                        const auto t = e.get_profiling_info<sycl::info::event_profiling::command_end>();
+                        return t >= s ? static_cast<double>(t - s) * 1e-6 : 0.0;
+                    };
+                    pb.hc_rms_ms += ev_ms(hc_m_prof.rmsnorm);
+                    pb.hc_down_ms += ev_ms(hc_m_prof.down);
+                    pb.hc_act_ms += ev_ms(hc_m_prof.act);
+                    pb.hc_up_ms += ev_ms(hc_m_prof.up);
+                }
 
                 auto gate = router_logits(lane.compute, rows, hidden, lane.x, fp(w, m.router), lane.logits, {prep_m});
                 auto sel = select_experts(lane.compute, rows, lane.logits, lane.selection, {gate});
@@ -3050,6 +3135,15 @@ struct Engine::Impl {
                       << " mtp_prime=" << b.mtp_prime_ms * inv
                       << " mtp_draft=" << b.mtp_draft_ms * inv
                       << " ms/call\n";
+            if (b.hc_rms_ms > 0.0) {
+                std::cerr << "  [profile " << label << " hc] wall=" << (b.hc_attn_ms + b.hc_mlp_ms) * inv
+                          << " rms=" << b.hc_rms_ms * inv
+                          << " down=" << b.hc_down_ms * inv
+                          << " act=" << b.hc_act_ms * inv
+                          << " up=" << b.hc_up_ms * inv
+                          << " gpu_sum=" << (b.hc_rms_ms + b.hc_down_ms + b.hc_act_ms + b.hc_up_ms) * inv
+                          << " ms/call\n";
+            }
             if (b.qsa_ms > 0.0) {
                 std::cerr << "  [profile " << label << " qsa] wall=" << b.qsa_ms * inv
                           << " score=" << b.qsa_score_ms * inv

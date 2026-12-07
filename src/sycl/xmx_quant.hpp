@@ -189,6 +189,13 @@ sycl::event hc_up_pre_mix_quant(sycl::queue& queue, Bits bits, std::size_t rows,
                                 const IntegerScratch& in_scratch, IntegerScratch& out_scratch,
                                 const std::vector<sycl::event>& deps = {});
 
+sycl::event hc_up_pre_mix_quant(sycl::queue& queue, Bits bits, std::size_t rows,
+                                std::size_t hidden, std::size_t hc_streams, std::size_t inputs,
+                                const std::uint32_t* up_weights, const Activation* hc_normed,
+                                float* layer_in, Activation* bf_out,
+                                const IntegerScratch& in_scratch, IntegerScratch& out_scratch,
+                                const std::vector<sycl::event>& deps = {});
+
 // Decode-optimized XVE (SIMD16) bandwidth-bound W4A16 / W8A16 GEMV for small M (1..4).
 // Reads existing packed INT4/INT8 tiles directly with BF16 activations (skips DPAS & int8 quantization).
 sycl::event multiply_xve_gemv(sycl::queue& queue, Bits bits, std::size_t rows,
@@ -272,13 +279,15 @@ sycl::event multiply_indirect_per_channel_dpas_dev(
     sycl::queue& queue, Bits bits, std::size_t max_rows, std::size_t outputs, std::size_t inputs,
     const PcDpasJob* jobs_dev, std::size_t job_count,
     const std::int8_t* a_q, const float* a_scale,
-    const std::vector<sycl::event>& deps = {});
+    const std::vector<sycl::event>& deps = {},
+    bool bf16_out = false);
 
 sycl::event fused_swiglu_indirect_pc_dpas_dev(
     sycl::queue& queue, Bits bits, std::size_t max_rows, std::size_t intermediate, std::size_t inputs,
     const PcSwigluDpasJob* jobs_dev, std::size_t job_count,
     const std::int8_t* a_q, const float* a_scale,
-    const std::vector<sycl::event>& deps = {});
+    const std::vector<sycl::event>& deps = {},
+    bool bf16_out = false);
 
 // Group-less Per-Channel XVE Grouped GEMV (Decode M=1, no group boundaries).
 sycl::event fused_swiglu_pc_xve_gemv_dev(

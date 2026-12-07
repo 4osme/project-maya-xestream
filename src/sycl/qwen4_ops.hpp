@@ -353,4 +353,10 @@ sycl::event combine_experts(sycl::queue& queue, std::size_t tokens, std::size_t 
                             float* output, const Events& deps = {},
                             const std::uint16_t* route_to_pool = nullptr);
 
+sycl::event combine_experts(sycl::queue& queue, std::size_t tokens, std::size_t width,
+                            const Selection* selected, const xmx::Activation* routed,
+                            const float* shared, const float* shared_gate_logits,
+                            float* output, const Events& deps = {},
+                            const std::uint16_t* route_to_pool = nullptr);
+
 } // namespace maya::qwen4

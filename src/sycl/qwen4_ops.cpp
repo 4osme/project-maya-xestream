@@ -62,7 +62,7 @@ sycl::event rmsnorm_and_quantize(sycl::queue& queue, std::size_t width, const fl
                                  float* branch_partial) {
     const std::size_t slice = group_size ? group_size : width;
     if (!rows || !width || width % xmx::group_k != 0 || slice % xmx::group_k != 0 ||
-        width % slice != 0 || !x || !weights || !fp_out) {
+        width % slice != 0 || !x || !weights || (!fp_out && !bf_out)) {
         throw std::invalid_argument("invalid Qwen4 rmsnorm_and_quantize arguments");
     }
     const bool fuse_post = (post_streams && post_branch_out && post_branch_scale);
@@ -157,7 +157,7 @@ sycl::event rmsnorm_and_quantize(sycl::queue& queue, std::size_t width, const fl
                         const float w = zero_centered ? (1.0f + weights[col]) : weights[col];
                         const float xv = single_pass ? cached_x[t] : x[base + t * sg_width + lane];
                         const float z = xv * scale * w;
-                        fp_out[row * width + col] = z;
+                        if (fp_out) fp_out[row * width + col] = z;
                         if (fuse_inject) {
                             #pragma unroll
                             for (std::size_t s = 0; s < hc_streams; ++s) {
@@ -1388,38 +1388,70 @@ static sycl::event gdn_rows(sycl::queue& queue, GdnArgs args, std::size_t rows, 
     float* q_scales = args.q_scratch ? args.q_scratch->scales : nullptr;
     Events norm_deps{rec_done};
     if (args.q_scratch && args.q_scratch->busy) norm_deps.push_back(*args.q_scratch->busy);
+    // Barrier-free 1-subgroup (16 lanes x 8 elems = 128) per head GDN RMSNorm + SiLU gate + INT8 quantize.
+    constexpr std::size_t norm_sg_per_wg = 16; // 256 threads = 16 heads per WG
+    const std::size_t total_heads = padded * gdn_v_heads;
+    const std::size_t norm_global = ((total_heads + norm_sg_per_wg - 1) / norm_sg_per_wg) * (norm_sg_per_wg * sg_width);
     auto norm_done = queue.submit([&](sycl::handler& handler) {
         handler.depends_on(norm_deps);
-        handler.parallel_for(sycl::nd_range<1>(padded * gdn_v_width, gdn_head_dim),
+        handler.parallel_for(sycl::nd_range<1>(norm_global, norm_sg_per_wg * sg_width),
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(sg_width)]] {
-                const auto lane = item.get_local_linear_id();
-                const auto gid = item.get_group_linear_id();
-                const auto group = item.get_group();
-                const auto v_off = gid * gdn_head_dim + lane;
-                if (gid >= rows * gdn_v_heads) {
+                const auto sg = item.get_sub_group();
+                const auto lane = sg.get_local_linear_id();
+                const std::size_t head_id = item.get_group_linear_id() * norm_sg_per_wg + sg.get_group_linear_id();
+                if (head_id >= total_heads) return;
+                const std::size_t base = head_id * gdn_head_dim;
+                if (head_id >= rows * gdn_v_heads) {
                     if (q_vals) {
-                        q_vals[v_off] = 0;
-                        if (lane == 0) q_scales[gid] = 0.0f;
+                        #pragma unroll
+                        for (std::size_t t = 0; t < 8; ++t) {
+                            q_vals[base + t * sg_width + lane] = 0;
+                        }
+                        if (lane == 0) q_scales[head_id] = 0.0f;
                     }
                     return;
                 }
-                const float out = args.output[v_off];
-                const float sum2 = sycl::reduce_over_group(group, out * out, sycl::plus<float>());
-                const float out_val = out * sycl::rsqrt(sum2 / static_cast<float>(gdn_head_dim) + rms_eps) *
-                                      args.norm[lane] * sigmoid(args.z[v_off]);
+                float vals[8];
+                float sum2 = 0.0f;
+                #pragma unroll
+                for (std::size_t t = 0; t < 8; ++t) {
+                    const float v = args.output[base + t * sg_width + lane];
+                    vals[t] = v;
+                    sum2 = sycl::fma(v, v, sum2);
+                }
+                sum2 = sycl::reduce_over_group(sg, sum2, sycl::plus<float>());
+                const float rrms = sycl::rsqrt(sum2 / static_cast<float>(gdn_head_dim) + rms_eps);
                 if (q_vals) {
-                    const float bff = static_cast<float>(xmx::Activation(out_val));
-                    const bool bad = !sycl::isfinite(bff);
-                    const float peak = sycl::reduce_over_group(group, sycl::fabs(bff), sycl::maximum<float>());
-                    const bool invalid = sycl::any_of_group(group, bad);
+                    float qv[8];
+                    float peak = 0.0f;
+                    bool bad = false;
+                    #pragma unroll
+                    for (std::size_t t = 0; t < 8; ++t) {
+                        const std::size_t col = t * sg_width + lane;
+                        const float out_val = vals[t] * rrms * args.norm[col] * sigmoid(args.z[base + col]);
+                        const float bff = static_cast<float>(xmx::Activation(out_val));
+                        qv[t] = bff;
+                        bad |= !sycl::isfinite(bff);
+                        peak = sycl::fmax(peak, sycl::fabs(bff));
+                    }
+                    peak = sycl::reduce_over_group(sg, peak, sycl::maximum<float>());
+                    const bool invalid = sycl::any_of_group(sg, bad);
                     const float inv = (!invalid && peak > 0.0f) ? (127.0f / peak) : 0.0f;
-                    const int q = invalid ? 0 : static_cast<int>(sycl::clamp(sycl::rint(bff * inv), -127.0f, 127.0f));
-                    q_vals[v_off] = static_cast<std::int8_t>(q);
-                    if (lane == 0) q_scales[gid] = invalid ? 0.0f : (peak / 127.0f);
+                    #pragma unroll
+                    for (std::size_t t = 0; t < 8; ++t) {
+                        const int q = invalid ? 0 : static_cast<int>(sycl::clamp(sycl::rint(qv[t] * inv), -127.0f, 127.0f));
+                        q_vals[base + t * sg_width + lane] = static_cast<std::int8_t>(q);
+                    }
+                    if (lane == 0) q_scales[head_id] = invalid ? 0.0f : (peak / 127.0f);
                 } else {
-                    args.output[v_off] = out_val;
-                    if (args.bf_output) {
-                        args.bf_output[v_off] = xmx::Activation(out_val);
+                    #pragma unroll
+                    for (std::size_t t = 0; t < 8; ++t) {
+                        const std::size_t col = t * sg_width + lane;
+                        const float out_val = vals[t] * rrms * args.norm[col] * sigmoid(args.z[base + col]);
+                        args.output[base + col] = out_val;
+                        if (args.bf_output) {
+                            args.bf_output[base + col] = xmx::Activation(out_val);
+                        }
                     }
                 }
             });
@@ -2758,44 +2790,50 @@ sycl::event router_logits(sycl::queue& queue, std::size_t tokens, std::size_t in
     checked_mul(tokens, input_width);
     checked_mul(expert_count, input_width);
     if (tokens >= 16 && input_width % 16 == 0) {
-        // Battlemage Xe2 ESIMD XMX BF16 DPAS router: 4x4 WG (32 tokens x 64 experts) -> 16 WGs (256 threads)
-        // at batch=128 (4x Xe2 core occupancy vs 64x128), FP32 accumulation.
-        constexpr int M_DPAS = 8, WG_M = 4, WG_N = 4;
-        constexpr int wg_rows = WG_M * M_DPAS;   // 32 tokens/wg
+        // Double-buffered Battlemage Xe2 ESIMD XMX BF16 DPAS router:
+        // 4x4 WG (64 tokens x 64 experts, MR=2) -> 2x B reuse, 1 barrier per 16 K instead of 2.
+        constexpr int M_DPAS = 8, MR = 2, WG_M = 4, WG_N = 4;
+        constexpr int m_block = MR * M_DPAS;     // 16 tokens/thread
+        constexpr int wg_rows = WG_M * m_block;  // 64 tokens/wg
         constexpr int wg_ntiles = WG_N;          // 4 N-tiles (64 experts)/wg
         constexpr int wg_cols = wg_ntiles * 16;  // 64 experts/wg
-        constexpr std::uint32_t a_slm_bytes = wg_rows * 16u * sizeof(xmx::Activation);   // 1024 B
+        constexpr std::uint32_t a_slm_bytes = wg_rows * 16u * sizeof(xmx::Activation);   // 2048 B
         constexpr std::uint32_t b_slm_bytes = wg_ntiles * 128u * sizeof(std::uint32_t);  // 2048 B
+        constexpr std::uint32_t buf_stride = a_slm_bytes + b_slm_bytes;                  // 4096 B
         const auto m_wgs = (tokens + wg_rows - 1) / wg_rows;
         const auto n_wgs = expert_count / wg_cols; // 256 / 64 = 4
+        const auto k_steps = input_width / 16;
         return queue.submit([&](sycl::handler& handler) {
             handler.depends_on(deps);
             handler.parallel_for(
                 sycl::nd_range<2>({m_wgs * WG_M, n_wgs * WG_N}, {WG_M, WG_N}),
                 [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-                    es::slm_init<a_slm_bytes + b_slm_bytes>();
+                    es::slm_init<2u * buf_stride>();
                     const auto tm = item.get_local_id(0);
                     const auto tn = item.get_local_id(1);
                     const auto tid = tm * WG_N + tn;
                     const auto row_wg = item.get_group(0) * wg_rows;
                     const auto col_wg = item.get_group(1) * wg_cols;
-                    const auto row = row_wg + tm * M_DPAS;
+                    const auto row = row_wg + tm * m_block;
                     const bool active_row = row < tokens;
+                    const bool has_hi = row + M_DPAS < tokens;
 
-                    es::simd<float, M_DPAS * 16> acc(0.0f);
+                    es::simd<float, M_DPAS * 16> acc0(0.0f);
+                    es::simd<float, M_DPAS * 16> acc1(0.0f);
                     const es::simd<std::uint32_t, 8> kp_idx(0, 1);
 
-                    for (std::size_t k = 0; k < input_width; k += 16) {
+                    auto load_store = [&](std::size_t k, std::uint32_t buf_base) SYCL_ESIMD_FUNCTION {
                         #pragma unroll
-                        for (int ar = 0; ar < 2; ++ar) {
-                            const auto lr = tid * 2 + ar;
+                        for (int ar = 0; ar < 4; ++ar) {
+                            const auto lr = tid * 4 + ar;
                             const auto gr = row_wg + lr;
                             es::simd<xmx::Activation, 16> av(xmx::Activation(0.0f));
                             if (gr < tokens) {
                                 es::simd<float, 16> vf = es::block_load<float, 16>(input + gr * input_width + k);
                                 av = vf;
                             }
-                            es::slm_block_store<xmx::Activation, 16>(static_cast<std::uint32_t>(lr * 32u), av);
+                            es::slm_block_store<xmx::Activation, 16>(
+                                buf_base + static_cast<std::uint32_t>(lr * 32u), av);
                         }
                         #pragma unroll
                         for (int er = 0; er < 4; ++er) {
@@ -2806,33 +2844,59 @@ sycl::event router_logits(sycl::queue& queue, std::size_t tokens, std::size_t in
                             auto pairs = vb.template bit_cast_view<std::uint32_t>().read();
                             const std::uint32_t nt = static_cast<std::uint32_t>(lc / 16);
                             const std::uint32_t nl = static_cast<std::uint32_t>(lc % 16);
-                            const std::uint32_t base_b = a_slm_bytes + (nt * 128u + nl) * 4u;
+                            const std::uint32_t base_b = buf_base + a_slm_bytes + (nt * 128u + nl) * 4u;
                             es::slm_scatter<std::uint32_t, 8>(base_b + kp_idx * 64u, pairs);
                         }
-                        es::barrier();
+                    };
 
+                    load_store(0, 0u);
+                    es::barrier();
+
+                    for (std::size_t ks = 0; ks < k_steps; ++ks) {
+                        const std::uint32_t cur_base = static_cast<std::uint32_t>(ks & 1u) * buf_stride;
+                        const std::uint32_t next_base = static_cast<std::uint32_t>((ks + 1u) & 1u) * buf_stride;
                         if (active_row) {
-                            auto a_tile = es::slm_block_load<xmx::Activation, M_DPAS * 16>(
-                                static_cast<std::uint32_t>((tm * M_DPAS) * 32u));
-                            const std::uint32_t b_off = a_slm_bytes + static_cast<std::uint32_t>(tn * 512u);
+                            auto a0 = es::slm_block_load<xmx::Activation, M_DPAS * 16>(
+                                cur_base + static_cast<std::uint32_t>((tm * m_block) * 32u));
+                            const std::uint32_t b_off = cur_base + a_slm_bytes + static_cast<std::uint32_t>(tn * 512u);
                             es::simd<std::uint32_t, 128> bu;
                             bu.template select<64, 1>(0) = es::slm_block_load<std::uint32_t, 64>(b_off);
                             bu.template select<64, 1>(64) = es::slm_block_load<std::uint32_t, 64>(b_off + 256u);
                             auto bw = bu.template bit_cast_view<xmx::Activation>().read();
-                            acc = es::xmx::dpas<8, M_DPAS, float, float, xmx::Activation, xmx::Activation,
-                                                es::xmx::dpas_argument_type::bf16,
-                                                es::xmx::dpas_argument_type::bf16>(acc, bw, a_tile);
+                            acc0 = es::xmx::dpas<8, M_DPAS, float, float, xmx::Activation, xmx::Activation,
+                                                 es::xmx::dpas_argument_type::bf16,
+                                                 es::xmx::dpas_argument_type::bf16>(acc0, bw, a0);
+                            if (has_hi) {
+                                auto a1 = es::slm_block_load<xmx::Activation, M_DPAS * 16>(
+                                    cur_base + static_cast<std::uint32_t>((tm * m_block + M_DPAS) * 32u));
+                                acc1 = es::xmx::dpas<8, M_DPAS, float, float, xmx::Activation, xmx::Activation,
+                                                     es::xmx::dpas_argument_type::bf16,
+                                                     es::xmx::dpas_argument_type::bf16>(acc1, bw, a1);
+                            }
                         }
-                        es::barrier();
+                        if (ks + 1 < k_steps) {
+                            load_store((ks + 1) * 16, next_base);
+                            es::barrier();
+                        }
                     }
 
                     if (!active_row) return;
                     #pragma unroll
                     for (int r = 0; r < M_DPAS; ++r) {
                         if (row + r < tokens) {
-                            es::simd<float, 16> val = acc.template select<16, 1>(r * 16).read();
+                            es::simd<float, 16> val = acc0.template select<16, 1>(r * 16).read();
                             es::block_store<float, 16>(
                                 logits + (row + r) * expert_count + col_wg + tn * 16, val);
+                        }
+                    }
+                    if (has_hi) {
+                        #pragma unroll
+                        for (int r = 0; r < M_DPAS; ++r) {
+                            if (row + M_DPAS + r < tokens) {
+                                es::simd<float, 16> val = acc1.template select<16, 1>(r * 16).read();
+                                es::block_store<float, 16>(
+                                    logits + (row + M_DPAS + r) * expert_count + col_wg + tn * 16, val);
+                            }
                         }
                     }
                 });
@@ -3279,6 +3343,63 @@ sycl::event combine_experts(sycl::queue& queue, std::size_t tokens, std::size_t 
                     : (token * routes + slot);
                 value = sycl::fma(selected[token].weight[slot],
                                   routed[r_idx * width + col], value);
+            }
+            output[i] = value;
+        });
+    });
+}
+
+sycl::event combine_experts(sycl::queue& queue, std::size_t tokens, std::size_t width,
+                            const Selection* selected, const xmx::Activation* routed,
+                            const float* shared, const float* shared_gate_logits,
+                            float* output, const Events& deps,
+                            const std::uint16_t* route_to_pool) {
+    const auto vec_width = width / 4;
+    if (width % 4 == 0 && vec_width % wg_width == 0) {
+        return queue.submit([&](sycl::handler& handler) {
+            handler.depends_on(deps);
+            handler.parallel_for(
+                sycl::nd_range<2>({tokens, vec_width}, {1, wg_width}),
+                [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(sg_width)]] {
+                    const auto token = item.get_global_id(0);
+                    const auto col = item.get_global_id(1);
+                    const auto i = token * vec_width + col;
+                    const float sg = shared_gate_logits ? sigmoid(shared_gate_logits[token]) : 1.0f;
+                    const auto* r_u16 = reinterpret_cast<const sycl::vec<std::uint16_t, 4>*>(routed);
+                    sycl::float4 value = reinterpret_cast<const sycl::float4*>(shared)[i] * sg;
+                    const auto w = selected[token].weight;
+                    #pragma unroll
+                    for (std::size_t slot = 0; slot < routes; ++slot) {
+                        const std::size_t r_idx = route_to_pool
+                            ? static_cast<std::size_t>(route_to_pool[token * routes + slot])
+                            : (token * routes + slot);
+                        const auto b4 = r_u16[r_idx * vec_width + col];
+                        sycl::float4 rv(
+                            sycl::bit_cast<float>(static_cast<std::uint32_t>(b4[0]) << 16),
+                            sycl::bit_cast<float>(static_cast<std::uint32_t>(b4[1]) << 16),
+                            sycl::bit_cast<float>(static_cast<std::uint32_t>(b4[2]) << 16),
+                            sycl::bit_cast<float>(static_cast<std::uint32_t>(b4[3]) << 16));
+                        value = sycl::fma(sycl::float4(w[slot]), rv, value);
+                    }
+                    reinterpret_cast<sycl::float4*>(output)[i] = value;
+                });
+        });
+    }
+    const auto size = checked_mul(tokens, width);
+    return queue.submit([&](sycl::handler& handler) {
+        handler.depends_on(deps);
+        handler.parallel_for(sycl::range<1>(size), [=](sycl::id<1> idx) {
+            const auto i = idx[0];
+            const auto token = i / width;
+            const auto col = i % width;
+            const float sg = shared_gate_logits ? sigmoid(shared_gate_logits[token]) : 1.0f;
+            float value = shared[i] * sg;
+            for (std::size_t slot = 0; slot < routes; ++slot) {
+                const std::size_t r_idx = route_to_pool
+                    ? static_cast<std::size_t>(route_to_pool[token * routes + slot])
+                    : (token * routes + slot);
+                value = sycl::fma(selected[token].weight[slot],
+                                  static_cast<float>(routed[r_idx * width + col]), value);
             }
             output[i] = value;
         });

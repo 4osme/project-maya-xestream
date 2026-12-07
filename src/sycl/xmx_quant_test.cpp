@@ -657,6 +657,7 @@ int main(int argc, char** argv) {
                 sycl::free(swiglu_jobs, queue);
                 sycl::free(down_jobs, queue);
             }
+
             return 0;
         }
         if (subbyte) {
