@@ -41,12 +41,22 @@ PAT_STR = (
 )
 
 
+def _resolve_pack_file(pack_dir: Path, name: str) -> Path:
+    p = pack_dir / name
+    if p.is_file():
+        return p
+    parent_p = pack_dir.parent / name
+    if parent_p.is_file():
+        return parent_p
+    return p
+
+
 class Qwen4TiktokenAdapter:
     """Minimal TokenizerProtocol adapter for encoding_qwen4.Qwen4ChatEncoder (no xgrammar)."""
 
     def __init__(self, pack_dir: Path):
-        vocab_file = pack_dir / "tiktoken.model"
-        cfg = json.loads((pack_dir / "tokenizer_config.json").read_text())
+        vocab_file = _resolve_pack_file(pack_dir, "tiktoken.model")
+        cfg = json.loads(_resolve_pack_file(pack_dir, "tokenizer_config.json").read_text())
         added = cfg.get("added_tokens_decoder", {})
         known_specials = {int(k): v["content"] for k, v in added.items()}
         mergeable_ranks = load_tiktoken_bpe(str(vocab_file))
@@ -83,7 +93,7 @@ class Qwen4TiktokenAdapter:
 
 
 def load_encoding_module(pack_dir: Path):
-    mod_path = pack_dir / "encoding_qwen4.py"
+    mod_path = _resolve_pack_file(pack_dir, "encoding_qwen4.py")
     spec = importlib.util.spec_from_file_location("encoding_qwen4", str(mod_path))
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Could not load {mod_path}")
@@ -101,9 +111,12 @@ class EngineBackend:
         self.enc_mod = load_encoding_module(args.pack)
         self.chat_encoder = self.enc_mod.Qwen4ChatEncoder(self.tok)
 
+        pack_abs = os.path.abspath(str(args.pack))
+        pack_parent = os.path.dirname(pack_abs)
+        pack_in_container = f"/models/{os.path.basename(pack_abs)}" if args.podman_image else pack_abs
         sycl_args = [
             args.binary,
-            "--pack", "/pack" if args.podman_image else str(args.pack),
+            "--pack", pack_in_container,
             "--eval-stdin",
             "--context", str(args.context),
             "--prefill-batch", str(args.prefill_batch),
@@ -113,12 +126,18 @@ class EngineBackend:
         if args.podman_image:
             cmd = [
                 "podman", "run", "--rm", "-i",
+                "--entrypoint", "",
                 "--device", "/dev/dri",
                 "-e", f"ONEAPI_DEVICE_SELECTOR={args.device_selector}",
+                "-e", "SYCL_CACHE_PERSISTENT=1",
                 "-v", f"{args.work_dir}:/work",
-                "-v", f"{args.pack}:/pack:ro",
+                "-v", f"{pack_parent}:/models:ro",
+                "-v", "/tmp/sycl_cache:/root/.cache",
                 "-w", "/work",
                 args.podman_image,
+                "bash", "-c",
+                'if [ -f /opt/intel/oneapi/setvars.sh ]; then source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1; fi; exec "$@"',
+                "--",
                 *sycl_args,
             ]
         else:
@@ -154,7 +173,7 @@ class EngineBackend:
                 except Exception:
                     self.proc.kill()
 
-    def sample_stream(
+    def _sample_once(
         self,
         prompt_ids: list[int],
         max_tokens: int,
@@ -183,6 +202,56 @@ class EngineBackend:
             else:
                 raise RuntimeError(f"Unexpected backend line: {line!r}")
 
+    def sample_stream(
+        self,
+        prompt_ids: list[int],
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        seed: int,
+        stop_ids: list[int],
+        thinking_temperature: float | None = None,
+        thinking_on: bool = False,
+    ):
+        tc_id = self.tok.think_close_id
+        if (
+            thinking_on
+            and thinking_temperature is not None
+            and abs(thinking_temperature - temperature) > 1e-6
+            and tc_id is not None
+        ):
+            stage1_stops = [tc_id] + [s for s in stop_ids if s != tc_id]
+            stage1_ids: list[int] = []
+            s1_reason = "length"
+            for ev in self._sample_once(prompt_ids, max_tokens, thinking_temperature, top_p, top_k, seed, stage1_stops):
+                if ev[0] == "token":
+                    stage1_ids.append(ev[1])
+                    yield ev
+                elif ev[0] == "done":
+                    s1_reason = ev[3]
+            if s1_reason != "stop":
+                yield ("done", len(prompt_ids), len(stage1_ids), s1_reason)
+                return
+            rem = max_tokens - len(stage1_ids) - 1
+            yield ("token", tc_id)
+            if rem <= 0:
+                yield ("done", len(prompt_ids), len(stage1_ids) + 1, "length")
+                return
+            stage2_prompt = prompt_ids + stage1_ids + [tc_id]
+            s2_emitted = 0
+            s2_reason = "length"
+            for ev in self._sample_once(stage2_prompt, rem, temperature, top_p, top_k, seed + 1, stop_ids):
+                if ev[0] == "token":
+                    s2_emitted += 1
+                    yield ev
+                elif ev[0] == "done":
+                    s2_reason = ev[3]
+            yield ("done", len(prompt_ids), len(stage1_ids) + 1 + s2_emitted, s2_reason)
+            return
+
+        yield from self._sample_once(prompt_ids, max_tokens, temperature, top_p, top_k, seed, stop_ids)
+
     def split_reasoning(self, token_ids: list[int], thinking_on: bool) -> tuple[str | None, str]:
         if not thinking_on:
             return None, self.tok.decode(token_ids, skip_special_tokens=True)
@@ -200,7 +269,7 @@ class EngineBackend:
         return raw.strip() or None, ""
 
 
-def make_handler(backend: EngineBackend, model_name: str, default_effort: str):
+def make_handler(backend: EngineBackend, model_name: str, default_effort: str, default_thinking_temp: float | None = None):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -252,6 +321,8 @@ def make_handler(backend: EngineBackend, model_name: str, default_effort: str):
             n = max(1, int(body.get("n", 1)))
             max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
             temperature = float(body.get("temperature", 1.0))
+            raw_tt = body.get("thinking_temperature", default_thinking_temp)
+            thinking_temperature = float(raw_tt) if raw_tt is not None else None
             top_p = float(body.get("top_p", 1.0))
             top_k = int(body.get("top_k", 0))
             stream = bool(body.get("stream", False))
@@ -293,7 +364,7 @@ def make_handler(backend: EngineBackend, model_name: str, default_effort: str):
                 in_think = thinking_on
                 tc_id = backend.tok.think_close_id
                 with backend.lock:
-                    for ev in backend.sample_stream(prompt_ids, max_tokens, temperature, top_p, top_k, base_seed, stop_ids):
+                    for ev in backend.sample_stream(prompt_ids, max_tokens, temperature, top_p, top_k, base_seed, stop_ids, thinking_temperature=thinking_temperature, thinking_on=thinking_on):
                         if ev[0] == "token":
                             tid = ev[1]
                             if in_think and tc_id is not None and tid == tc_id:
@@ -333,7 +404,7 @@ def make_handler(backend: EngineBackend, model_name: str, default_effort: str):
                     gen_ids: list[int] = []
                     finish_reason = "length"
                     seed_i = base_seed + ci * 1000003
-                    for ev in backend.sample_stream(prompt_ids, max_tokens, temperature, top_p, top_k, seed_i, stop_ids):
+                    for ev in backend.sample_stream(prompt_ids, max_tokens, temperature, top_p, top_k, seed_i, stop_ids, thinking_temperature=thinking_temperature, thinking_on=thinking_on):
                         if ev[0] == "token":
                             gen_ids.append(ev[1])
                         elif ev[0] == "done":
@@ -419,6 +490,7 @@ def main():
     ap.add_argument("--context", type=int, default=65536)
     ap.add_argument("--prefill-batch", type=int, default=2048)
     ap.add_argument("--default-reasoning-effort", choices=["xhigh", "high", "low", "off"], default="xhigh")
+    ap.add_argument("--thinking-temperature", type=float, default=None, help="Optional separate temperature during <think> phase (uses request temperature after </think>)")
     ap.add_argument("--device-selector", default="level_zero:gpu")
     ap.add_argument("--binary", default="./build-sycl/maya-qwen4-sycl")
     ap.add_argument("--podman-image", default="", help="Optional Podman image (e.g. localhost/ds4-arc:latest)")
@@ -427,7 +499,7 @@ def main():
     args = ap.parse_args()
 
     backend = EngineBackend(args)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(backend, args.model_name, args.default_reasoning_effort))
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(backend, args.model_name, args.default_reasoning_effort, args.thinking_temperature))
 
     def shutdown_handler(_signum, _frame):
         threading.Thread(target=server.shutdown, daemon=True).start()

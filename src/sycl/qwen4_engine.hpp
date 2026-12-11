@@ -47,6 +47,7 @@ struct Settings {
     bool gdn_xmx_prefill = true;              // false: FP32 scalar prefill GDN for A/B validation
     bool fused_hc = true;                     // false: unfused hc_up + hc_pre_mix for A/B validation
     bool enable_vision = true;               // load vision_bf16.{bin,json} sidecar on GPU 0 if present
+    std::filesystem::path capture_calibration; // optional dir to dump Hadamard-space prefill activations for GPTQ
 };
 
 struct Counters {

@@ -38,8 +38,11 @@ PLE_WIDTH = 8192
 PLE_CONV_TAPS = 4
 
 
-def specs(expert_bits=4, hot_bits=4, hot=frozenset(), proj_bits=8, include_norm=False, non_routed_w4=False):
+def specs(expert_bits=4, hot_bits=4, hot=frozenset(), proj_bits=8, include_norm=False, non_routed_w4=False, selective_nr_w4=False, keep_gdn_o_w8=False):
     large_nr_bits = 4 if non_routed_w4 else proj_bits
+    gdn_nr_bits = 4 if (non_routed_w4 or selective_nr_w4) else proj_bits
+    gdn_o_bits = proj_bits if keep_gdn_o_w8 else gdn_nr_bits
+    shared_nr_bits = 4 if (non_routed_w4 or selective_nr_w4) else proj_bits
     yield Spec("emb", ("model.language_model.embed_tokens.weight",), VOCAB, HIDDEN, 8)
     yield Spec("head", ("lm_head.weight",), VOCAB, HIDDEN, 8)
     if include_norm:
@@ -77,13 +80,13 @@ def specs(expert_bits=4, hot_bits=4, hot=frozenset(), proj_bits=8, include_norm=
             yield weight("attn.idx_q_norm", "self_attn.indexer.q_layernorm.weight", 1, QSA_IDX_DIM, 0)
             yield weight("attn.idx_k_norm", "self_attn.indexer.k_layernorm.weight", 1, QSA_IDX_DIM, 0)
         else:
-            yield weight("attn.qkv", "linear_attn.in_proj_qkv.weight", GDN_QKV_WIDTH, HIDDEN, large_nr_bits)
-            yield weight("attn.z", "linear_attn.in_proj_z.weight", GDN_V_WIDTH, HIDDEN, large_nr_bits)
+            yield weight("attn.qkv", "linear_attn.in_proj_qkv.weight", GDN_QKV_WIDTH, HIDDEN, gdn_nr_bits)
+            yield weight("attn.z", "linear_attn.in_proj_z.weight", GDN_V_WIDTH, HIDDEN, gdn_nr_bits)
             yield weight("attn.a", "linear_attn.in_proj_a.weight", GDN_V_HEADS, HIDDEN, proj_bits)
             yield weight("attn.b", "linear_attn.in_proj_b.weight", GDN_V_HEADS, HIDDEN, proj_bits)
             yield weight("attn.conv", "linear_attn.conv1d.weight", GDN_QKV_WIDTH, CONV_TAPS, 0, transform="squeeze_conv")
             yield weight("attn.norm", "linear_attn.norm.weight", 1, GDN_DIM, 0)
-            yield weight("attn.o", "linear_attn.out_proj.weight", HIDDEN, GDN_V_WIDTH, large_nr_bits)
+            yield weight("attn.o", "linear_attn.out_proj.weight", HIDDEN, GDN_V_WIDTH, gdn_o_bits)
             yield weight("attn.a_log", "linear_attn.A_log", 1, GDN_V_HEADS, 0)
             yield weight("attn.dt_bias", "linear_attn.dt_bias", 1, GDN_V_HEADS, 0)
 
@@ -104,9 +107,9 @@ def specs(expert_bits=4, hot_bits=4, hot=frozenset(), proj_bits=8, include_norm=
                          1, PLE_WIDTH, 0, transform="first_present")
 
         yield weight("router", "mlp.gate.weight", EXPERTS, HIDDEN, 0)
-        yield weight("ff.g", "mlp.shared_expert.gate_proj.weight", SHARED_INTER, HIDDEN, large_nr_bits)
-        yield weight("ff.u", "mlp.shared_expert.up_proj.weight", SHARED_INTER, HIDDEN, large_nr_bits)
-        yield weight("ff.d", "mlp.shared_expert.down_proj.weight", HIDDEN, SHARED_INTER, large_nr_bits)
+        yield weight("ff.g", "mlp.shared_expert.gate_proj.weight", SHARED_INTER, HIDDEN, shared_nr_bits)
+        yield weight("ff.u", "mlp.shared_expert.up_proj.weight", SHARED_INTER, HIDDEN, shared_nr_bits)
+        yield weight("ff.d", "mlp.shared_expert.down_proj.weight", HIDDEN, SHARED_INTER, shared_nr_bits)
         yield weight("ff.gate", "mlp.shared_expert_gate.weight", 1, HIDDEN, 0)
 
         for expert in range(EXPERTS):
@@ -350,30 +353,30 @@ def byte_count_per_channel(s: Spec) -> int:
     return s.matrices * tiles * (1 + k_pad * s.bits // 32) * TILE * 4
 
 
-def pack_matrix_per_channel(w: np.ndarray, bits: int, mse_clip: bool = False) -> np.ndarray:
+def gptq_per_channel(w: np.ndarray, bits: int, inverse_cholesky: np.ndarray,
+                     mse_clip: bool = False, block_size: int = 128) -> tuple[np.ndarray, np.ndarray]:
+    """Per-channel GPTQ in Hadamard space; inverse_cholesky is the upper Cholesky factor of H^-1."""
     rows, cols = w.shape
+    if inverse_cholesky.shape != (cols, cols) or not np.isfinite(inverse_cholesky).all() or \
+            np.any(np.diag(inverse_cholesky) <= 0):
+        raise ValueError(f"invalid inverse Hessian Cholesky factor shape {inverse_cholesky.shape} for cols={cols}")
     if not np.isfinite(w).all():
-        raise ValueError("non-finite source weights")
-    tiles = (rows + TILE - 1) // TILE
-    k_pad = ((cols + 31) // 32) * 32
-    per_word = 32 // bits
+        raise ValueError("non-finite GPTQ source weights")
+
+    work = w.astype(np.float32, copy=True)
     qmin, qmax = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
-
-    padded = np.zeros((tiles * TILE, k_pad), dtype=np.float32)
-    padded[:rows, :cols] = w
-
-    max_scale = np.maximum(np.minimum(padded.min(axis=1), 0) / qmin,
-                           np.maximum(padded.max(axis=1), 0) / qmax)
-    if mse_clip and bits == 4:
-        alphas = np.linspace(0.55, 1.00, 19, dtype=np.float32)
-        best_err = np.full(tiles * TILE, np.inf, dtype=np.float32)
+    max_scale = np.maximum(np.minimum(work.min(axis=1), 0) / qmin,
+                           np.maximum(work.max(axis=1), 0) / qmax)
+    if mse_clip and bits in (2, 4):
+        alphas = (np.linspace(0.20, 0.95, 16, dtype=np.float32) if bits == 2 else
+                  np.linspace(0.55, 1.00, 19, dtype=np.float32))
+        best_err = np.full(rows, np.inf, dtype=np.float32)
         best_scale = max_scale.copy()
-        active = padded[:, :cols]
         for a in alphas:
             sc = max_scale * a
-            safe = np.where(sc > 0, sc, np.float32(1.0))
-            q = np.clip(np.rint(active / safe[:, None]), qmin, qmax)
-            err = np.sum((active - q * sc[:, None]) ** 2, axis=1)
+            safe_sc = np.where(sc > 0, sc, np.float32(1.0))
+            q = np.clip(np.rint(work / safe_sc[:, None]), qmin, qmax)
+            err = np.sum((work - q * sc[:, None]) ** 2, axis=1)
             better = err < best_err
             best_err = np.where(better, err, best_err)
             best_scale = np.where(better, sc, best_scale)
@@ -382,8 +385,66 @@ def pack_matrix_per_channel(w: np.ndarray, bits: int, mse_clip: bool = False) ->
         scales = max_scale
 
     safe = np.where(scales > 0, scales, np.float32(1.0))
-    scaled = padded / safe[:, None]
-    codes = np.clip(np.copysign(np.floor(np.abs(scaled) + 0.5), scaled), qmin, qmax).astype(np.int8)
+    codes = np.zeros((rows, cols), dtype=np.int8)
+    for begin in range(0, cols, block_size):
+        end = min(begin + block_size, cols)
+        errors = np.zeros((rows, end - begin), dtype=np.float32)
+        for k in range(begin, end):
+            code = np.clip(np.rint(work[:, k] / safe), qmin, qmax)
+            codes[:, k] = code
+            error = (work[:, k] - code * scales) / inverse_cholesky[k, k]
+            errors[:, k - begin] = error
+            if k + 1 < end:
+                work[:, k + 1:end] -= error[:, None] * inverse_cholesky[k, k + 1:end]
+        if end < cols:
+            work[:, end:] -= errors @ inverse_cholesky[begin:end, end:]
+    if not np.isfinite(work).all():
+        raise ValueError("non-finite weight after per-channel GPTQ correction")
+    return codes, scales
+
+
+def pack_matrix_per_channel(w: np.ndarray, bits: int, mse_clip: bool = False,
+                            inverse_cholesky: np.ndarray | None = None) -> np.ndarray:
+    rows, cols = w.shape
+    if not np.isfinite(w).all():
+        raise ValueError("non-finite source weights")
+    tiles = (rows + TILE - 1) // TILE
+    k_pad = ((cols + 31) // 32) * 32
+    per_word = 32 // bits
+    qmin, qmax = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+
+    codes = np.zeros((tiles * TILE, k_pad), dtype=np.int8)
+    scales = np.zeros(tiles * TILE, dtype=np.float32)
+    if inverse_cholesky is not None:
+        q, sc = gptq_per_channel(w, bits, inverse_cholesky, mse_clip=mse_clip)
+        codes[:rows, :cols] = q
+        scales[:rows] = sc
+    else:
+        padded = np.zeros((tiles * TILE, k_pad), dtype=np.float32)
+        padded[:rows, :cols] = w
+
+        max_scale = np.maximum(np.minimum(padded.min(axis=1), 0) / qmin,
+                               np.maximum(padded.max(axis=1), 0) / qmax)
+        if mse_clip and bits == 4:
+            alphas = np.linspace(0.55, 1.00, 19, dtype=np.float32)
+            best_err = np.full(tiles * TILE, np.inf, dtype=np.float32)
+            best_scale = max_scale.copy()
+            active = padded[:, :cols]
+            for a in alphas:
+                sc = max_scale * a
+                safe = np.where(sc > 0, sc, np.float32(1.0))
+                q = np.clip(np.rint(active / safe[:, None]), qmin, qmax)
+                err = np.sum((active - q * sc[:, None]) ** 2, axis=1)
+                better = err < best_err
+                best_err = np.where(better, err, best_err)
+                best_scale = np.where(better, sc, best_scale)
+            scales = best_scale
+        else:
+            scales = max_scale
+
+        safe = np.where(scales > 0, scales, np.float32(1.0))
+        scaled = padded / safe[:, None]
+        codes = np.clip(np.copysign(np.floor(np.abs(scaled) + 0.5), scaled), qmin, qmax).astype(np.int8)
 
     shape = (tiles, TILE, k_pad // per_word, per_word)
     mask = (1 << bits) - 1
@@ -397,13 +458,13 @@ def pack_matrix_per_channel(w: np.ndarray, bits: int, mse_clip: bool = False) ->
 
 def _expert_payload(s: Spec, factor_path: Path | None, mse_clip: bool, hadamard: bool = False):
     arr = _worker_ckpt.get(s)
+    factor = load_factor(factor_path) if factor_path is not None else None
     if hadamard:
         chunks = []
         for m in range(s.matrices):
             w_rot = fwht_rows(arr[m])
-            chunks.append(pack_matrix_per_channel(w_rot, s.bits, mse_clip=mse_clip).tobytes())
+            chunks.append(pack_matrix_per_channel(w_rot, s.bits, mse_clip=mse_clip, inverse_cholesky=factor).tobytes())
         return b"".join(chunks)
-    factor = load_factor(factor_path) if factor_path is not None else None
     return b"".join(quantized_chunks(s, arr, factor, mse_clip=mse_clip))
 
 
@@ -459,7 +520,8 @@ def convert(args):
             ".attn.o", ".ff.g", ".ff.u", ".ff.d",
         )
         for s in specs(args.expert_bits, args.hot_bits, hot, args.proj_bits,
-                       include_norm=include_norm, non_routed_w4=args.non_routed_w4):
+                       include_norm=include_norm, non_routed_w4=args.non_routed_w4,
+                       selective_nr_w4=args.selective_nr_w4, keep_gdn_o_w8=args.keep_gdn_o_w8):
             layer = s.name.partition(".")[2].partition(".")[0] if s.name.startswith("l.") else s.name
             if last_layer != layer:
                 print(f"packing {s.name} ...", flush=True)
@@ -468,16 +530,16 @@ def convert(args):
             is_expert = ".e." in s.name
             is_non_routed_pc = s.name.endswith(NON_ROUTED_PC_SUFFIXES)
             use_hadamard = bool(args.hadamard and (is_expert or (args.non_routed_hadamard and is_non_routed_pc)))
-            if is_expert and s.bits in (2, 4) and not use_hadamard:
+            if (is_expert or is_non_routed_pc) and s.bits in (2, 4):
                 if args.hessian_dir:
                     cand = args.hessian_dir / (s.name + ".npy")
-                    if not cand.is_file():
+                    if not cand.is_file() and is_expert:
                         layer_name, _, proj = s.name.partition(".e.")
                         cand = args.hessian_dir / f"{layer_name}.{proj.rsplit('.', 1)[-1]}.npy"
                     if cand.is_file():
                         factor_path = cand
                         calibrated += 1
-                if factor_path is None and (args.require_gptq or (s.bits == 2 and not args.allow_uncalibrated_int2)):
+                if is_expert and factor_path is None and (args.require_gptq or (s.bits == 2 and not args.allow_uncalibrated_int2)):
                     raise ValueError(f"missing GPTQ factor for {s.name}")
             if pool is not None and is_expert:
                 expected = byte_count_per_channel(s) if use_hadamard else byte_count(s)
@@ -487,15 +549,15 @@ def convert(args):
             else:
                 while pending:
                     flush_one()
+                factor = load_factor(factor_path) if factor_path is not None else None
                 if use_hadamard:
                     arr = ckpt.get(s)
                     payload = b"".join(
-                        pack_matrix_per_channel(fwht_rows(arr[m]), s.bits, mse_clip=args.mse_clip).tobytes()
+                        pack_matrix_per_channel(fwht_rows(arr[m]), s.bits, mse_clip=args.mse_clip, inverse_cholesky=factor).tobytes()
                         for m in range(s.matrices)
                     )
                     write_raw_payload(s, payload, byte_count_per_channel(s))
                 else:
-                    factor = load_factor(factor_path) if factor_path is not None else None
                     writer.write(s, ckpt.get(s), factor, mse_clip=args.mse_clip)
         while pending:
             flush_one()
@@ -534,6 +596,10 @@ def main():
                      help="also apply Per-Channel Hadamard quantization to att_proj/o_proj/shared_expert (xmx-hadamard-v2)")
     cli.add_argument("--non-routed-w4", action="store_true",
                      help="quantize large non-routed projections (qkv/z/q_gate/o_proj/shared) to INT4 for W4 speed tier")
+    cli.add_argument("--selective-nr-w4", action="store_true",
+                     help="quantize tolerant GDN (qkv/z/o_proj) and shared FFN to INT4 while keeping QSA/HC/head INT8")
+    cli.add_argument("--keep-gdn-o-w8", action="store_true",
+                     help="keep GDN out_proj (attn.o) at INT8 for maximum accuracy with --selective-nr-w4")
     cli.add_argument("--hessian-dir", type=Path, help="precomputed inverse-Hessian upper Cholesky factors (.npy)")
     cli.add_argument("--require-gptq", action="store_true")
     cli.add_argument("--mse-clip", action="store_true")

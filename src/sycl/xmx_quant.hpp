@@ -215,6 +215,14 @@ sycl::event multiply_xve_gemv_argmax(sycl::queue& queue, Bits bits, std::size_t 
                                      float* scratch_vals, std::uint32_t* scratch_ids,
                                      const std::vector<sycl::event>& deps = {});
 
+// ESIMD native dp4a (256B LSC loads) GEMV for Group-128 INT8 weights using pre-quantized
+// IntegerScratch (e.g. hc_down 8192->256 during Decode rows=1..4).
+sycl::event multiply_g128_dp4a_gemv(sycl::queue& queue, std::size_t rows,
+                                    std::size_t outputs, std::size_t inputs,
+                                    const std::uint32_t* weights, float* c,
+                                    const IntegerScratch& scratch,
+                                    const std::vector<sycl::event>& deps = {});
+
 // On-GPU Group-128 INT8 -> Group-128 INT4 re-quantizer (used to build a 2x faster
 // INT4 lm_head copy for MTP draft proposals without touching Target INT8 lm_head).
 sycl::event requantize_i8_to_i4(sycl::queue& queue, std::size_t outputs, std::size_t inputs,
@@ -361,6 +369,7 @@ struct PcXveProj {
     const std::uint32_t* weights{};
     float* out{};
     std::size_t outputs{};
+    Bits bits = Bits::i8;
 };
 
 // Fused 4-way per-channel XVE GEMV sharing a single BF16 input (e.g. QSA q_gate/k/v/idx_qk
@@ -371,13 +380,13 @@ sycl::event multiply_per_channel_xve_gemv_multi4(
     const PcXveProj& p2, const PcXveProj& p3,
     const std::vector<sycl::event>& deps = {});
 
-// ESIMD native dp4a (s8 x s8 -> s32) Per-Channel GEMV for INT8 weights (rows=1..4):
+// ESIMD native dp4a (s8 x s8/s4 -> s32) Per-Channel GEMV for INT8/INT4 weights (rows=1..4):
 // 256-byte LSC block loads + 4-MAC/instruction dp4a, zero shuffles, zero K-loop dequant.
 sycl::event multiply_per_channel_dp4a_gemv(
     sycl::queue& queue, std::size_t rows, std::size_t outputs, std::size_t inputs,
     const std::int8_t* a_q, const float* a_scale,
     const std::uint32_t* weights, float* c,
-    const std::vector<sycl::event>& deps = {});
+    const std::vector<sycl::event>& deps = {}, Bits bits = Bits::i8);
 
 sycl::event multiply_per_channel_dp4a_gemv_multi4(
     sycl::queue& queue, std::size_t rows, std::size_t inputs,
@@ -385,6 +394,14 @@ sycl::event multiply_per_channel_dp4a_gemv_multi4(
     const PcXveProj& p0, const PcXveProj& p1,
     const PcXveProj& p2, const PcXveProj& p3,
     const std::vector<sycl::event>& deps = {});
+
+// Multi-row (rows=1..4) Fused Gate+Up+SwiGLU Per-Channel ESIMD dp4a GEMV (i4/i8) for shared_expert Decode.
+sycl::event fused_swiglu_pc_dp4a_gemv(
+    sycl::queue& queue, Bits bits, std::size_t rows,
+    std::size_t intermediate, std::size_t inputs,
+    const std::int8_t* a_q, const float* a_scale,
+    const std::uint32_t* gate_weights, const std::uint32_t* up_weights,
+    Activation* mid_bf, const std::vector<sycl::event>& deps = {});
 
 // Multi-row (rows=1..4) Fused Gate+Up+SwiGLU Per-Channel XVE GEMV for shared_expert Decode & MTP verify.
 sycl::event fused_swiglu_pc_xve_gemv(

@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -181,6 +182,8 @@ def main():
     ]
     if args.ple_path is not None:
         cmd += ["-v", f"{args.ple_path}:/ple:ro"]
+    if os.environ.get("MAYA_NO_BF16_STREAMS"):
+        cmd += ["-e", "MAYA_NO_BF16_STREAMS=1"]
     cmd += [
         "-w", "/work",
         args.podman_image,

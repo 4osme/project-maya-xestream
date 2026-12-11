@@ -124,7 +124,7 @@ struct VisionEncoder::Impl {
     Impl(sycl::queue& comp, sycl::queue& cp, const std::filesystem::path& pack_dir)
         : compute(comp), copy(cp) {
         Bf16Sidecar sc;
-        if (!sc.open(pack_dir, "vision_bf16")) {
+        if (!sc.open(pack_dir, "vision_bf16") && !sc.open(pack_dir.parent_path(), "vision_bf16")) {
             return;
         }
         const std::string p = "model.visual.";

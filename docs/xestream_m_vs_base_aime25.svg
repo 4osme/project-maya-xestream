@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="420" viewBox="0 0 960 420">
+  <rect width="960" height="420" fill="#ffffff" rx="8"/>
+  <text x="480" y="36" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="18" font-weight="700" fill="#0f172a">Qwen4-35B-A3B — AIME25 Quality Retention (avg@10, xhigh, ISTA-DASLab Protocol)</text>
+  <text x="480" y="56" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="12" fill="#64748b">temperature=1.0, top_p=1.0, max_new_tokens=128000 | XeStream-M matches Base BF16 at 17.86 GiB</text>
+
+  <!-- Gridlines: x from 300 (86%) to 860 (100%) => 40px per 1% -->
+  <g stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4,4">
+    <line x1="300" y1="76" x2="300" y2="360"/>
+    <line x1="380" y1="76" x2="380" y2="360"/>
+    <line x1="460" y1="76" x2="460" y2="360"/>
+    <line x1="540" y1="76" x2="540" y2="360"/>
+    <line x1="620" y1="76" x2="620" y2="360"/>
+    <line x1="700" y1="76" x2="700" y2="360"/>
+    <line x1="780" y1="76" x2="780" y2="360"/>
+    <line x1="860" y1="76" x2="860" y2="360"/>
+  </g>
+  <!-- Base reference line at 95.33% => x = 300 + (95.33-86)*40 = 673.2 -->
+  <line x1="673.2" y1="76" x2="673.2" y2="360" stroke="#475569" stroke-width="1.5" stroke-dasharray="3,3" opacity="0.65"/>
+
+  <!-- Bars -->
+  <g font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="13" font-weight="600">
+    <!-- Base BF16: 95.33% -> w=373.2 -->
+    <text x="288" y="106" text-anchor="end" fill="#1e293b">Base BF16 (69.06 GB)</text>
+    <rect x="300" y="88" width="373.2" height="28" rx="4" fill="#475569"/>
+    <text x="683" y="107" fill="#1e293b" font-weight="700">95.33% (Base)</text>
+
+    <!-- XeStream-M: 95.33% -> w=373.2 -->
+    <text x="288" y="152" text-anchor="end" fill="#0369a1" font-weight="700">XeStream-M (17.86 GiB, W4W8)</text>
+    <rect x="300" y="134" width="373.2" height="28" rx="4" fill="#0ea5e9"/>
+    <text x="683" y="153" fill="#0369a1" font-weight="700">95.33% (100.0% of Base)</text>
+
+    <!-- GSQ-RCO IQ3_XXS: 95.00% -> w=360 -->
+    <text x="288" y="198" text-anchor="end" fill="#475569">GSQ-RCO IQ3_XXS (15.54 GB)</text>
+    <rect x="300" y="180" width="360.0" height="28" rx="4" fill="#cbd5e1"/>
+    <text x="670" y="199" fill="#475569">95.00% (99.7%)</text>
+
+    <!-- GSQ-RCO Q2_K_XL: 92.67% -> w=266.8 -->
+    <text x="288" y="244" text-anchor="end" fill="#475569">GSQ-RCO Q2_K_XL (14.46 GB)</text>
+    <rect x="300" y="226" width="266.8" height="28" rx="4" fill="#cbd5e1"/>
+    <text x="577" y="245" fill="#475569">92.67% (97.2%)</text>
+
+    <!-- GSQ-RCO IQ2_S: 92.33% -> w=253.2 -->
+    <text x="288" y="290" text-anchor="end" fill="#475569">GSQ-RCO IQ2_S (13.39 GB)</text>
+    <rect x="300" y="272" width="253.2" height="28" rx="4" fill="#cbd5e1"/>
+    <text x="563" y="291" fill="#475569">92.33% (96.9%)</text>
+
+    <!-- XeStream-S: 91.00% -> w=200 -->
+    <text x="288" y="336" text-anchor="end" fill="#64748b">XeStream-S (17.33 GiB, uncal.)</text>
+    <rect x="300" y="318" width="200.0" height="28" rx="4" fill="#94a3b8"/>
+    <text x="510" y="337" fill="#64748b">91.00% (95.5%)</text>
+  </g>
+
+  <!-- X-axis -->
+  <line x1="300" y1="360" x2="860" y2="360" stroke="#94a3b8" stroke-width="1.2"/>
+  <g font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="11" fill="#64748b" text-anchor="middle">
+    <text x="300" y="378">86%</text>
+    <text x="380" y="378">88%</text>
+    <text x="460" y="378">90%</text>
+    <text x="540" y="378">92%</text>
+    <text x="620" y="378">94%</text>
+    <text x="700" y="378">96%</text>
+    <text x="780" y="378">98%</text>
+    <text x="860" y="378">100%</text>
+    <text x="580" y="402" font-size="12" font-weight="600" fill="#334155">AIME25 avg@10 Score (%)</text>
+  </g>
+</svg>

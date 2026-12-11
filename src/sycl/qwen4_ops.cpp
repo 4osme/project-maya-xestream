@@ -59,7 +59,8 @@ sycl::event rmsnorm_and_quantize(sycl::queue& queue, std::size_t width, const fl
                                  const float* post_branch_out,
                                  const float* post_branch_scale,
                                  const float* inject_w,
-                                 float* branch_partial) {
+                                 float* branch_partial,
+                                 xmx::Activation* streams_bf) {
     const std::size_t slice = group_size ? group_size : width;
     if (!rows || !width || width % xmx::group_k != 0 || slice % xmx::group_k != 0 ||
         width % slice != 0 || !x || !weights || (!fp_out && !bf_out)) {
@@ -86,6 +87,149 @@ sycl::event rmsnorm_and_quantize(sycl::queue& queue, std::size_t width, const fl
     if (scratch && scratch->busy) all_deps.push_back(*scratch->busy);
     std::int8_t* q_vals = scratch ? scratch->values : nullptr;
     float* q_scales = scratch ? scratch->scales : nullptr;
+
+    // Fast ESIMD 256-byte LSC block-load/store path for Hyper-Connection RMSNorm + Group-128 INT8 quantize.
+    if (width == hc_width && slice == hidden && ((fp_out != nullptr) != (bf_out != nullptr)) &&
+        q_vals != nullptr && zero_centered) {
+        const bool write_bf = (bf_out != nullptr);
+        const bool fuse_inject_flag = (inject_w != nullptr && branch_partial != nullptr);
+        auto done = queue.submit([&](sycl::handler& handler) {
+            handler.depends_on(all_deps);
+            handler.parallel_for(
+                sycl::nd_range<2>({padded * hc_streams, 16u}, {1u, 16u}),
+                [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+                    // SLM: [0..256) = 16 x float4 for sum_sq; [256..512) = 16 x float4 for inj_dot[4]
+                    es::slm_init<512u>();
+                    const std::size_t wg_id = item.get_group(0);
+                    const std::size_t row = wg_id / hc_streams;
+                    const std::size_t sl = wg_id % hc_streams;
+                    const std::size_t sg = item.get_local_id(1); // 0..15
+                    const std::size_t col0 = sl * hidden + sg * xmx::group_k;
+                    const std::size_t base = row * hc_width + col0;
+                    const std::size_t grp_idx = row * (hc_width / xmx::group_k) + sl * 16u + sg;
+
+                    if (row >= rows) {
+                        es::simd<std::uint32_t, 16> z16(0u);
+                        auto* qdst = reinterpret_cast<std::uint32_t*>(q_vals + grp_idx * xmx::group_k);
+                        es::block_store<std::uint32_t, 16>(qdst, z16);
+                        es::block_store<std::uint32_t, 16>(qdst + 16u, z16);
+                        q_scales[grp_idx] = 0.0f;
+                        return;
+                    }
+
+                    auto sum64 = [](es::simd<float, 64> v) SYCL_ESIMD_FUNCTION -> float {
+                        es::simd<float, 32> s32 = v.template select<32, 1>(0).read() + v.template select<32, 1>(32).read();
+                        es::simd<float, 16> s16 = s32.template select<16, 1>(0).read() + s32.template select<16, 1>(16).read();
+                        es::simd<float, 8>  s8  = s16.template select<8, 1>(0).read() + s16.template select<8, 1>(8).read();
+                        es::simd<float, 4>  s4  = s8.template select<4, 1>(0).read() + s8.template select<4, 1>(4).read();
+                        return (s4[0] + s4[1]) + (s4[2] + s4[3]);
+                    };
+
+                    es::simd<float, 64> x0, x1;
+                    if (streams_bf) {
+                        x0 = es::block_load<xmx::Activation, 64>(streams_bf + base);
+                        x1 = es::block_load<xmx::Activation, 64>(streams_bf + base + 64u);
+                        if (fuse_post) {
+                            const float bscale = post_branch_scale[row * hc_streams + sl];
+                            const std::size_t bbase = row * hidden + sg * xmx::group_k;
+                            x0 += bscale * es::block_load<float, 64>(post_branch_out + bbase);
+                            x1 += bscale * es::block_load<float, 64>(post_branch_out + bbase + 64u);
+                            es::block_store<xmx::Activation, 64>(streams_bf + base, es::simd<xmx::Activation, 64>(x0));
+                            es::block_store<xmx::Activation, 64>(streams_bf + base + 64u, es::simd<xmx::Activation, 64>(x1));
+                        }
+                    } else if (fuse_post) {
+                        const float bscale = post_branch_scale[row * hc_streams + sl];
+                        const std::size_t bbase = row * hidden + sg * xmx::group_k;
+                        x0 = es::block_load<float, 64>(post_streams + base) +
+                             bscale * es::block_load<float, 64>(post_branch_out + bbase);
+                        x1 = es::block_load<float, 64>(post_streams + base + 64u) +
+                             bscale * es::block_load<float, 64>(post_branch_out + bbase + 64u);
+                        es::block_store<float, 64>(post_streams + base, x0);
+                        es::block_store<float, 64>(post_streams + base + 64u, x1);
+                    } else {
+                        x0 = es::block_load<float, 64>(x + base);
+                        x1 = es::block_load<float, 64>(x + base + 64u);
+                    }
+
+                    const float lsum = sum64(x0 * x0 + x1 * x1);
+                    es::simd<float, 4> ps(0.0f);
+                    ps[0] = lsum;
+                    es::slm_block_store<float, 4>(static_cast<std::uint32_t>(sg * 16u), ps);
+                    es::barrier();
+
+                    float norm2 = 0.0f;
+                    #pragma unroll
+                    for (std::uint32_t i = 0; i < 16u; ++i) {
+                        norm2 += es::slm_block_load<float, 4>(i * 16u)[0];
+                    }
+                    const float scale = es::rsqrt(norm2 / static_cast<float>(hidden) + rms_eps);
+
+                    es::simd<float, 64> w0 = es::block_load<float, 64>(weights + col0);
+                    es::simd<float, 64> w1 = es::block_load<float, 64>(weights + col0 + 64u);
+                    es::simd<float, 64> z0 = x0 * (scale * (1.0f + w0));
+                    es::simd<float, 64> z1 = x1 * (scale * (1.0f + w1));
+                    if (write_bf) {
+                        es::block_store<xmx::Activation, 64>(bf_out + base, es::simd<xmx::Activation, 64>(z0));
+                        es::block_store<xmx::Activation, 64>(bf_out + base + 64u, es::simd<xmx::Activation, 64>(z1));
+                    } else {
+                        es::block_store<float, 64>(fp_out + base, z0);
+                        es::block_store<float, 64>(fp_out + base + 64u, z1);
+                    }
+
+                    if (fuse_inject_flag) {
+                        es::simd<float, 4> inj(0.0f);
+                        #pragma unroll
+                        for (std::size_t s = 0; s < hc_streams; ++s) {
+                            auto iw0 = es::block_load<float, 64>(inject_w + s * hc_width + col0);
+                            auto iw1 = es::block_load<float, 64>(inject_w + s * hc_width + col0 + 64u);
+                            inj[s] = sum64(z0 * iw0 + z1 * iw1);
+                        }
+                        es::slm_block_store<float, 4>(static_cast<std::uint32_t>(256u + sg * 16u), inj);
+                        es::barrier();
+                        if (sg == 0) {
+                            es::simd<float, 4> tot(0.0f);
+                            #pragma unroll
+                            for (std::uint32_t i = 0; i < 16u; ++i) {
+                                tot += es::slm_block_load<float, 4>(256u + i * 16u);
+                            }
+                            #pragma unroll
+                            for (std::size_t s = 0; s < hc_streams; ++s) {
+                                branch_partial[row * (hc_streams * hc_streams) + s * hc_streams + sl] = tot[s];
+                            }
+                        }
+                    }
+
+                    es::simd<xmx::Activation, 64> bf0 = z0;
+                    es::simd<xmx::Activation, 64> bf1 = z1;
+                    es::simd<float, 64> qf0 = bf0;
+                    es::simd<float, 64> qf1 = bf1;
+                    es::simd<float, 64> am = es::max(es::abs(qf0), es::abs(qf1));
+                    es::simd<float, 32> m32 = es::max(am.template select<32, 1>(0).read(), am.template select<32, 1>(32).read());
+                    es::simd<float, 16> m16 = es::max(m32.template select<16, 1>(0).read(), m32.template select<16, 1>(16).read());
+                    es::simd<float, 8>  m8  = es::max(m16.template select<8, 1>(0).read(), m16.template select<8, 1>(8).read());
+                    es::simd<float, 4>  m4  = es::max(m8.template select<4, 1>(0).read(), m8.template select<4, 1>(4).read());
+                    float peak = m4[0];
+                    if (m4[1] > peak) peak = m4[1];
+                    if (m4[2] > peak) peak = m4[2];
+                    if (m4[3] > peak) peak = m4[3];
+                    const bool valid_p = (peak > 0.0f) && (peak < 1e30f);
+                    es::simd<std::int8_t, 64> qi0(0), qi1(0);
+                    if (valid_p) {
+                        const float inv = 127.0f / peak;
+                        qi0 = es::rnde<float>(es::min(es::max(qf0 * inv, -127.0f), 127.0f));
+                        qi1 = es::rnde<float>(es::min(es::max(qf1 * inv, -127.0f), 127.0f));
+                    }
+                    auto* qdst = reinterpret_cast<std::uint32_t*>(q_vals + grp_idx * xmx::group_k);
+                    es::block_store<std::uint32_t, 16>(qdst, qi0.template bit_cast_view<std::uint32_t>().read());
+                    es::block_store<std::uint32_t, 16>(qdst + 16u, qi1.template bit_cast_view<std::uint32_t>().read());
+                    q_scales[grp_idx] = valid_p ? (peak / 127.0f)
+                        : ((peak == 0.0f) ? 0.0f : std::numeric_limits<float>::quiet_NaN());
+                });
+        });
+        scratch->prepared = done;
+        scratch->busy = done;
+        return done;
+    }
 
     auto done = queue.submit([&](sycl::handler& handler) {
         handler.depends_on(all_deps);
@@ -178,9 +322,10 @@ sycl::event rmsnorm_and_quantize(sycl::queue& queue, std::size_t width, const fl
                         const bool invalid = sycl::any_of_group(sg, bad);
                         const float inv = peak > 0.0f ? 127.0f / peak : 0.0f;
                         for (std::size_t t = 0; t < 8; ++t) {
-                            q_vals[grp_idx * xmx::group_k + t * sg_width + lane] =
-                                (peak > 0.0f && !invalid)
-                                    ? static_cast<std::int8_t>(sycl::rint(qv[t] * inv)) : 0;
+                            const auto off = t * sg_width + lane;
+                            q_vals[grp_idx * xmx::group_k + off] = (peak > 0.0f && !invalid)
+                                ? static_cast<std::int8_t>(sycl::rint(qv[t] * inv))
+                                : static_cast<std::int8_t>(0);
                         }
                         if (sg.leader()) {
                             q_scales[grp_idx] = invalid ? sycl::nan(0u) : peak / 127.0f;
@@ -543,10 +688,13 @@ static sycl::event gdn_rows(sycl::queue& queue, GdnArgs args, std::size_t rows, 
         conv_done = queue.submit([&](sycl::handler& handler) {
             handler.depends_on(halo_ev);
             handler.parallel_for(
-                sycl::nd_range<2>({conv_tiles, gdn_qkv_width}, {1, wg_width}),
-                [=](sycl::nd_item<2> item) {
+                sycl::nd_range<2>({conv_tiles, gdn_qkv_width}, {1, gdn_head_dim}),
+                [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(sg_width)]] {
                     const auto t = item.get_group(0);
                     const auto ch = item.get_global_id(1);
+                    const bool is_q = ch < gdn_k_width;
+                    const bool is_k = (ch >= gdn_k_width) && (ch < 2 * gdn_k_width);
+                    const bool do_norm = is_q || is_k;
                     const float* w = args.conv + ch * gdn_conv_taps;
                     const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
                     const float* h_src = (t == 0)
@@ -564,7 +712,15 @@ static sycl::event gdn_rows(sycl::queue& queue, GdnArgs args, std::size_t rows, 
                         h0 = h1;
                         h1 = h2;
                         h2 = x;
-                        args.qkv[off] = silu(val);
+                        float out_v = silu(val);
+                        if (do_norm) {
+                            const float sum2 = sycl::reduce_over_group(item.get_group(), out_v * out_v, sycl::plus<float>());
+                            const float inv = is_k
+                                ? sycl::rsqrt(sum2 + 1e-6f)
+                                : sycl::rsqrt((sum2 + 1e-6f) * static_cast<float>(gdn_head_dim));
+                            out_v *= inv;
+                        }
+                        args.qkv[off] = out_v;
                     }
                     if (t + 1 == conv_tiles) {
                         float* h_dst = args.history + ch;
@@ -623,27 +779,31 @@ static sycl::event gdn_rows(sycl::queue& queue, GdnArgs args, std::size_t rows, 
         const std::size_t num_chunks = GdnChunkScratch::chunks_for(rows);
         const bool use_wy_xmx = (rows >= gdn_wy_chunk && xmx_prefill && wy_scratch.valid() &&
                                  num_chunks <= wy_scratch.max_chunks && !out_history && !out_state);
-        // Stage 1.5a: Parallel Q/K L2-norm in-place on args.qkv (rows * 2 * 16 k_heads WGs)
-        auto norm_qk = queue.submit([&](sycl::handler& handler) {
-            handler.depends_on(conv_done);
-            handler.parallel_for(
-                sycl::nd_range<1>(rows * 2 * gdn_k_heads * gdn_head_dim, gdn_head_dim),
-                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(sg_width)]] {
-                    const auto gid = item.get_group_linear_id();
-                    const auto lane = item.get_local_linear_id();
-                    const auto row = gid / (2 * gdn_k_heads);
-                    const auto rem = gid % (2 * gdn_k_heads);
-                    const bool is_k = rem >= gdn_k_heads;
-                    const auto kh = is_k ? (rem - gdn_k_heads) : rem;
-                    float* ptr = args.qkv + row * gdn_qkv_width + (is_k ? gdn_k_width : 0) + kh * gdn_head_dim;
-                    const float x = ptr[lane];
-                    const float sum2 = sycl::reduce_over_group(item.get_group(), x * x, sycl::plus<float>());
-                    const float inv = is_k
-                        ? sycl::rsqrt(sum2 + 1e-6f)
-                        : sycl::rsqrt((sum2 + 1e-6f) * static_cast<float>(gdn_head_dim));
-                    ptr[lane] = x * inv;
-                });
-        });
+        // Stage 1.5a: Parallel Q/K L2-norm in-place on args.qkv (already fused into conv_done when use_2d_conv).
+        sycl::event norm_qk = conv_done;
+        if (!use_2d_conv) {
+            norm_qk = queue.submit([&](sycl::handler& handler) {
+                handler.depends_on(conv_done);
+                handler.parallel_for(
+                    sycl::nd_range<1>(rows * 2 * gdn_k_heads * gdn_head_dim, gdn_head_dim),
+                    [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(sg_width)]] {
+                        const auto gid = item.get_group_linear_id();
+                        const auto lane = item.get_local_linear_id();
+                        const auto row = gid / (2 * gdn_k_heads);
+                        const auto rem = gid % (2 * gdn_k_heads);
+                        const bool is_k = rem >= gdn_k_heads;
+                        const auto kh = is_k ? (rem - gdn_k_heads) : rem;
+                        float* ptr = args.qkv + row * gdn_qkv_width + (is_k ? gdn_k_width : 0) + kh * gdn_head_dim;
+                        const float x = ptr[lane];
+                        const float sum2 = sycl::reduce_over_group(item.get_group(), x * x, sycl::plus<float>());
+                        const float inv = is_k
+                            ? sycl::rsqrt(sum2 + 1e-6f)
+                            : sycl::rsqrt((sum2 + 1e-6f) * static_cast<float>(gdn_head_dim));
+                        ptr[lane] = x * inv;
+                    });
+            });
+            if (prof) prof->prep.push_back(norm_qk);
+        }
         // Stage 1.5b: Parallel log-decay (for WY) or linear-decay (for scalar FP32) + beta precompute
         auto prep_ab = queue.submit([&](sycl::handler& handler) {
             handler.depends_on(deps);
@@ -658,43 +818,50 @@ static sycl::event gdn_rows(sycl::queue& queue, GdnArgs args, std::size_t rows, 
         });
 
         if (prof) {
-            prof->prep.push_back(norm_qk);
             prof->prep.push_back(prep_ab);
         }
 
         if (use_wy_xmx) {
-            // Stage 2a: ESIMD XMX BF16 DPAS Chunked WY preparation across all (num_chunks * 32 v_heads) WGs.
-            // 8 ESIMD threads/WG (24.5 KiB SLM, grf_size<256>): XMX DPAS for KK, QK, W=T@K, U=T@V,
-            // and barrier-free 16-wide SIMD FP32 forward substitution for T_wy = (I + A)^{-1}.
-            static_assert(gdn_head_dim == 128 && gdn_wy_chunk == 32);
+            // Stage 2a: Paired K/Q-head ESIMD XMX BF16 DPAS Chunked WY preparation.
+            // Because gdn_v_heads (32) = 2 * gdn_k_heads (16), each WG processes 1 K-head paired with
+            // its 2 V-heads (vh0=2*kh, vh1=2*kh+1), sharing Q/K global loads and KK/QK XMX DPAS (2x fewer).
+            static_assert(gdn_head_dim == 128 && gdn_wy_chunk == 32 && gdn_v_heads == 2 * gdn_k_heads);
             const auto grf_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::intel::experimental::grf_size<256>};
             auto wy_prep = queue.submit([&](sycl::handler& handler) {
                 handler.depends_on({norm_qk, prep_ab});
                 handler.parallel_for(
-                    sycl::nd_range<2>({num_chunks * gdn_v_heads, 8}, {1, 8}), grf_props,
+                    sycl::nd_range<2>({num_chunks * gdn_k_heads, 8}, {1, 8}), grf_props,
                     [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-                        constexpr std::uint32_t OFF_G    = 0u;      // 32 f32  (128 B)
-                        constexpr std::uint32_t OFF_B    = 128u;    // 32 f32  (128 B)
-                        constexpr std::uint32_t OFF_EXPG = 256u;    // 32 f32  (128 B)
-                        constexpr std::uint32_t OFF_EXPT = 384u;    // 32 f32  (128 B)
-                        constexpr std::uint32_t OFF_KBF  = 512u;    // 32x128 bf16 (8192 B)
-                        constexpr std::uint32_t OFF_QBF  = 8704u;   // 32x128 bf16 (8192 B)
-                        constexpr std::uint32_t OFF_A    = 16896u;  // 32x32 f32 (4096 B)
-                        constexpr std::uint32_t OFF_T    = 20992u;  // 32x32 f32 (4096 B)
-                        es::slm_init<25088u>();
+                        // SLM: 2 v_heads x (G, B, EXPG, EXPT = 512B) = 1024B + KBF(8192) + QBF(8192) + A(4096) + T(4096)
+                        constexpr std::uint32_t OFF_G0    = 0u;
+                        constexpr std::uint32_t OFF_B0    = 128u;
+                        constexpr std::uint32_t OFF_EXPG0 = 256u;
+                        constexpr std::uint32_t OFF_EXPT0 = 384u;
+                        constexpr std::uint32_t OFF_G1    = 512u;
+                        constexpr std::uint32_t OFF_B1    = 640u;
+                        constexpr std::uint32_t OFF_EXPG1 = 768u;
+                        constexpr std::uint32_t OFF_EXPT1 = 896u;
+                        constexpr std::uint32_t OFF_KBF   = 1024u;   // 32x128 bf16 (8192 B)
+                        constexpr std::uint32_t OFF_QBF   = 9216u;   // 32x128 bf16 (8192 B)
+                        constexpr std::uint32_t OFF_A     = 17408u;  // 32x32 f32 (4096 B)
+                        constexpr std::uint32_t OFF_T     = 21504u;  // 32x32 f32 (4096 B)
+                        es::slm_init<25600u>();
 
-                        const auto gid = item.get_group(0);
+                        const auto pgid = item.get_group(0);
                         const auto tid = item.get_local_id(1); // 0..7
-                        const auto c = gid / gdn_v_heads;
-                        const auto vh = gid % gdn_v_heads;
-                        const auto kh = vh / (gdn_v_heads / gdn_k_heads);
+                        const auto c = pgid / gdn_k_heads;
+                        const auto kh = pgid % gdn_k_heads;
+                        const auto vh0 = kh * 2u;
                         const std::size_t r0 = c * gdn_wy_chunk;
                         const std::size_t L = std::min<std::size_t>(gdn_wy_chunk, rows - r0);
                         const std::size_t col = tid * 16;
 
-                        // Step 1: Prefix sum G, beta, exp(G), exp(G_end - G) once per WG.
-                        if (tid == 0) {
+                        // Step 1: Parallel prefix sum for both paired v_heads (tid 0 -> vh0, tid 1 -> vh1).
+                        if (tid < 2u) {
+                            const auto vh = vh0 + tid;
+                            const auto gid = c * gdn_v_heads + vh;
+                            const std::uint32_t base_off = static_cast<std::uint32_t>(tid) * 512u;
                             es::simd<float, 32> g_v(0.0f), b_v(0.0f);
                             float acc = 0.0f;
                             for (std::size_t i = 0; i < gdn_wy_chunk; ++i) {
@@ -709,22 +876,25 @@ static sycl::event gdn_rows(sycl::queue& queue, GdnArgs args, std::size_t rows, 
                             es::simd<float, 32> eg_v = es::exp(g_v);
                             es::simd<float, 32> et_v = es::exp(es::simd<float, 32>(acc) - g_v);
                             wy_scratch.g_last[gid] = static_cast<float>(eg_v[gdn_wy_chunk - 1]);
-                            es::slm_block_store<float, 32>(OFF_G, g_v);
-                            es::slm_block_store<float, 32>(OFF_B, b_v);
-                            es::slm_block_store<float, 32>(OFF_EXPG, eg_v);
-                            es::slm_block_store<float, 32>(OFF_EXPT, et_v);
+                            es::slm_block_store<float, 32>(base_off + 0u, g_v);
+                            es::slm_block_store<float, 32>(base_off + 128u, b_v);
+                            es::slm_block_store<float, 32>(base_off + 256u, eg_v);
+                            es::slm_block_store<float, 32>(base_off + 384u, et_v);
                         }
                         es::barrier();
 
-                        es::simd<float, 32> G_vec = es::slm_block_load<float, 32>(OFF_G);
-                        es::simd<float, 32> b_vec = es::slm_block_load<float, 32>(OFF_B);
-                        es::simd<float, 32> eg_vec = es::slm_block_load<float, 32>(OFF_EXPG);
-                        es::simd<float, 32> et_vec = es::slm_block_load<float, 32>(OFF_EXPT);
+                        es::simd<float, 32> eg0 = es::slm_block_load<float, 32>(OFF_EXPG0);
+                        es::simd<float, 32> et0 = es::slm_block_load<float, 32>(OFF_EXPT0);
+                        es::simd<float, 32> eg1 = es::slm_block_load<float, 32>(OFF_EXPG1);
+                        es::simd<float, 32> et1 = es::slm_block_load<float, 32>(OFF_EXPT1);
 
-                        // Step 2: Load K & Q (16 feature cols per thread) -> BF16 SLM, qg_bf, and coalesced kgt_bf.
-                        xmx::Activation* kgt_dst = wy_scratch.kgt_bf + gid * (gdn_head_dim * gdn_wy_chunk);
-                        xmx::Activation* qg_dst = wy_scratch.qg_bf + gid * (gdn_wy_chunk * gdn_head_dim);
-                        es::simd<std::uint16_t, 32> kgt_t[16];
+                        // Step 2: Load K & Q ONCE -> BF16 SLM, and write qg_bf / kgt_bf for both paired v_heads.
+                        const auto gid0 = c * gdn_v_heads + vh0;
+                        const auto gid1 = gid0 + 1u;
+                        xmx::Activation* kgt_dst0 = wy_scratch.kgt_bf + gid0 * (gdn_head_dim * gdn_wy_chunk);
+                        xmx::Activation* kgt_dst1 = wy_scratch.kgt_bf + gid1 * (gdn_head_dim * gdn_wy_chunk);
+                        xmx::Activation* qg_dst0 = wy_scratch.qg_bf + gid0 * (gdn_wy_chunk * gdn_head_dim);
+                        xmx::Activation* qg_dst1 = wy_scratch.qg_bf + gid1 * (gdn_wy_chunk * gdn_head_dim);
                         for (std::size_t i = 0; i < gdn_wy_chunk; ++i) {
                             es::simd<float, 16> qf(0.0f), kf(0.0f);
                             if (i < L) {
@@ -738,40 +908,46 @@ static sycl::event gdn_rows(sycl::queue& queue, GdnArgs args, std::size_t rows, 
                                 static_cast<std::uint32_t>(OFF_KBF + (i * gdn_head_dim + col) * 2), kb);
                             es::slm_block_store<xmx::Activation, 16>(
                                 static_cast<std::uint32_t>(OFF_QBF + (i * gdn_head_dim + col) * 2), qb);
-                            es::simd<xmx::Activation, 16> qg_b = qf * static_cast<float>(eg_vec[i]);
-                            es::block_store<xmx::Activation, 16>(qg_dst + i * gdn_head_dim + col, qg_b);
-
-                            es::simd<xmx::Activation, 16> kg_b = kf * static_cast<float>(et_vec[i]);
-                            auto kg_u16 = kg_b.template bit_cast_view<std::uint16_t>().read();
-                            #pragma unroll
-                            for (int d = 0; d < 16; ++d) {
-                                kgt_t[d][i] = static_cast<std::uint16_t>(kg_u16[d]);
-                            }
-                        }
-                        #pragma unroll
-                        for (int d = 0; d < 16; ++d) {
-                            es::block_store<xmx::Activation, 32>(
-                                kgt_dst + (col + static_cast<std::size_t>(d)) * gdn_wy_chunk,
-                                kgt_t[d].template bit_cast_view<xmx::Activation>().read());
+                            es::block_store<xmx::Activation, 16>(
+                                qg_dst0 + i * gdn_head_dim + col, es::simd<xmx::Activation, 16>(qf * static_cast<float>(eg0[i])));
+                            es::block_store<xmx::Activation, 16>(
+                                qg_dst1 + i * gdn_head_dim + col, es::simd<xmx::Activation, 16>(qf * static_cast<float>(eg1[i])));
                         }
                         es::barrier();
+                        {
+                            // Transpose K from OFF_KBF [32, 128] -> kgt_dst{0,1} [128, 32] without 2KB register spill.
+                            const es::simd<std::uint32_t, 16> row_off(OFF_KBF, static_cast<std::uint32_t>(gdn_head_dim * 2u));
+                            #pragma unroll
+                            for (std::size_t p = 0; p < 8u; ++p) {
+                                const std::uint32_t c_byte = static_cast<std::uint32_t>((col + 2u * p) * 2u);
+                                es::simd<std::uint32_t, 16> lo = es::slm_gather<std::uint32_t, 16>(row_off + c_byte);
+                                es::simd<std::uint32_t, 16> hi = es::slm_gather<std::uint32_t, 16>(row_off + (16u * gdn_head_dim * 2u + c_byte));
+                                es::simd<std::uint16_t, 32> c0_u16, c1_u16;
+                                auto lo16 = lo.template bit_cast_view<std::uint16_t>();
+                                auto hi16 = hi.template bit_cast_view<std::uint16_t>();
+                                c0_u16.template select<16, 1>(0)  = lo16.template select<16, 2>(0);
+                                c0_u16.template select<16, 1>(16) = hi16.template select<16, 2>(0);
+                                c1_u16.template select<16, 1>(0)  = lo16.template select<16, 2>(1);
+                                c1_u16.template select<16, 1>(16) = hi16.template select<16, 2>(1);
+                                es::simd<float, 32> c0_f = c0_u16.template bit_cast_view<xmx::Activation>().read();
+                                es::simd<float, 32> c1_f = c1_u16.template bit_cast_view<xmx::Activation>().read();
+                                es::block_store<xmx::Activation, 32>(
+                                    kgt_dst0 + (col + 2u * p) * gdn_wy_chunk, es::simd<xmx::Activation, 32>(c0_f * et0));
+                                es::block_store<xmx::Activation, 32>(
+                                    kgt_dst0 + (col + 2u * p + 1u) * gdn_wy_chunk, es::simd<xmx::Activation, 32>(c1_f * et0));
+                                es::block_store<xmx::Activation, 32>(
+                                    kgt_dst1 + (col + 2u * p) * gdn_wy_chunk, es::simd<xmx::Activation, 32>(c0_f * et1));
+                                es::block_store<xmx::Activation, 32>(
+                                    kgt_dst1 + (col + 2u * p + 1u) * gdn_wy_chunk, es::simd<xmx::Activation, 32>(c1_f * et1));
+                            }
+                        }
 
-                        // Step 3: XMX BF16 DPAS for KK = K @ K^T and QK = Q @ K^T (1 tile [8x16] per thread).
-                        xmx::Activation* m_dst = wy_scratch.m_bf + gid * (gdn_wy_chunk * gdn_wy_chunk);
+                        // Step 3: XMX BF16 DPAS for KK = K @ K^T and QK = Q @ K^T ONCE (shared by both v_heads!).
                         const std::size_t mt = tid / 2; // 0..3
                         const std::size_t nt = tid % 2; // 0..1
-                        if (nt * 16 > mt * 8 + 7) {
-                            es::simd<float, 16> zf(0.0f);
-                            es::simd<xmx::Activation, 16> zb(xmx::Activation(0.0f));
-                            #pragma unroll
-                            for (std::size_t r = 0; r < 8; ++r) {
-                                const std::size_t i = mt * 8 + r;
-                                es::slm_block_store<float, 16>(static_cast<std::uint32_t>(OFF_A + (i * 32 + nt * 16) * 4), zf);
-                                es::slm_block_store<float, 16>(static_cast<std::uint32_t>(OFF_T + (i * 32 + nt * 16) * 4), zf);
-                                es::block_store<xmx::Activation, 16>(m_dst + i * 32 + nt * 16, zb);
-                            }
-                        } else {
-                            es::simd<float, 128> kk_acc(0.0f), qk_acc(0.0f);
+                        const bool upper_empty = (nt * 16 > mt * 8 + 7);
+                        es::simd<float, 128> kk_acc(0.0f), qk_acc(0.0f);
+                        if (!upper_empty) {
                             for (std::size_t ks = 0; ks < 8; ++ks) {
                                 es::simd<std::uint32_t, 128> bk_u32;
                                 #pragma unroll
@@ -799,180 +975,233 @@ static sycl::event gdn_rows(sycl::queue& queue, GdnArgs args, std::size_t rows, 
                                                        es::xmx::dpas_argument_type::bf16,
                                                        es::xmx::dpas_argument_type::bf16>(qk_acc, b_tile, qa);
                             }
-
-                            es::simd<float, 16> g_j = G_vec.template select<16, 1>(nt * 16).read();
-                            es::simd<std::uint32_t, 16> j_idx(static_cast<std::uint32_t>(nt * 16), 1u);
-                            #pragma unroll
-                            for (std::size_t r = 0; r < 8; ++r) {
-                                const std::size_t i = mt * 8 + r;
-                                es::simd<float, 16> a_row(0.0f), t_row(0.0f), m_row(0.0f);
-                                if (i < L) {
-                                    const float gi = static_cast<float>(G_vec[i]);
-                                    const float bi = static_cast<float>(b_vec[i]);
-                                    es::simd<float, 16> dec = es::exp(es::simd<float, 16>(gi) - g_j);
-                                    const auto ui = static_cast<std::uint32_t>(i);
-                                    es::simd_mask<16> lt_m = (j_idx < ui);
-                                    es::simd_mask<16> le_m = (j_idx <= ui);
-                                    es::simd_mask<16> eq_m = (j_idx == ui);
-                                    a_row.merge(kk_acc.template select<16, 1>(r * 16).read() * (bi * dec), lt_m);
-                                    t_row.merge(es::simd<float, 16>(1.0f), eq_m);
-                                    m_row.merge(qk_acc.template select<16, 1>(r * 16).read() * dec, le_m);
-                                }
-                                es::slm_block_store<float, 16>(static_cast<std::uint32_t>(OFF_A + (i * 32 + nt * 16) * 4), a_row);
-                                es::slm_block_store<float, 16>(static_cast<std::uint32_t>(OFF_T + (i * 32 + nt * 16) * 4), t_row);
-                                es::block_store<xmx::Activation, 16>(m_dst + i * 32 + nt * 16, es::simd<xmx::Activation, 16>(m_row));
-                            }
                         }
-                        es::barrier();
 
-                        // Step 4: All-8-thread register-resident exact FP32 forward substitution T_wy = (I + A)^{-1}.
-                        // Each thread owns 4 columns (col4 = tid*4 .. tid*4+3) in 8 GRFs with zero inner SLM reads.
-                        {
-                            const std::size_t col4 = tid * 4;
-                            es::simd<float, 4> t_reg[gdn_wy_chunk];
-                            #pragma unroll
-                            for (std::size_t i = 0; i < gdn_wy_chunk; ++i) t_reg[i] = 0.0f;
-                            #pragma unroll
-                            for (std::size_t j = 0; j < 4; ++j) {
-                                const std::size_t r = col4 + j;
-                                if (r < L) t_reg[r][j] = 1.0f;
-                            }
-                            for (std::size_t i = col4 + 1; i < L; ++i) {
-                                es::simd<float, 32> a_row = es::slm_block_load<float, 32>(
-                                    static_cast<std::uint32_t>(OFF_A + (i * 32) * 4));
-                                es::simd<float, 4> acc(0.0f);
-                                for (std::size_t m = col4; m < i; ++m) {
-                                    acc -= static_cast<float>(a_row[m]) * t_reg[m];
-                                }
-                                if (i < col4 + 4) {
-                                    #pragma unroll
-                                    for (std::size_t j = 0; j < 4; ++j) {
-                                        if (col4 + j < i) t_reg[i][j] = static_cast<float>(acc[j]);
-                                    }
-                                } else {
-                                    t_reg[i] = acc;
-                                }
-                            }
-                            for (std::size_t i = col4; i < L; ++i) {
-                                es::slm_block_store<float, 4>(
-                                    static_cast<std::uint32_t>(OFF_T + (i * 32 + col4) * 4), t_reg[i]);
-                            }
-                        }
-                        es::barrier();
-
-                        // Step 5: XMX BF16 DPAS for W = T_wy @ (beta * exp(G) * K) and U = T_wy @ (beta * V).
-                        auto pack_pair_vnni = [](es::simd<float, 16>& r0,
-                                                 es::simd<float, 16>& r1) SYCL_ESIMD_FUNCTION {
-                            es::simd<xmx::Activation, 16> b0 = r0;
-                            es::simd<xmx::Activation, 16> b1 = r1;
+                        auto pack_pair_vnni = [](es::simd<float, 16>& r0_v,
+                                                 es::simd<float, 16>& r1_v) SYCL_ESIMD_FUNCTION {
+                            es::simd<xmx::Activation, 16> b0 = r0_v;
+                            es::simd<xmx::Activation, 16> b1 = r1_v;
                             es::simd<std::uint16_t, 32> pair_u16;
                             pair_u16.template select<16, 2>(0) = b0.template bit_cast_view<std::uint16_t>();
                             pair_u16.template select<16, 2>(1) = b1.template bit_cast_view<std::uint16_t>();
                             return pair_u16.template bit_cast_view<std::uint32_t>().read();
                         };
 
-                        es::simd<std::uint32_t, 128> bk0_u32, bk1_u32, bv0_u32, bv1_u32;
-                        #pragma unroll
-                        for (int p = 0; p < 8; ++p) {
-                            const std::size_t j0 = static_cast<std::size_t>(2 * p);
-                            const std::size_t j1 = j0 + 1;
-                            es::simd<float, 16> k0 = es::simd<float, 16>(
-                                es::slm_block_load<xmx::Activation, 16>(
-                                    static_cast<std::uint32_t>(OFF_KBF + (j0 * gdn_head_dim + col) * 2))) *
-                                (static_cast<float>(b_vec[j0]) * static_cast<float>(eg_vec[j0]));
-                            es::simd<float, 16> k1 = es::simd<float, 16>(
-                                es::slm_block_load<xmx::Activation, 16>(
-                                    static_cast<std::uint32_t>(OFF_KBF + (j1 * gdn_head_dim + col) * 2))) *
-                                (static_cast<float>(b_vec[j1]) * static_cast<float>(eg_vec[j1]));
-                            bk0_u32.template select<16, 1>(p * 16) = pack_pair_vnni(k0, k1);
+                        // Step 4 & 5: Per-v_head A, M, T_wy = (I+A)^{-1}, W = T@K, U = T@V reusing kk_acc & qk_acc.
+                        for (std::size_t pair_i = 0; pair_i < 2u; ++pair_i) {
+                            const auto vh = vh0 + pair_i;
+                            const auto gid = c * gdn_v_heads + vh;
+                            const std::uint32_t base_off = static_cast<std::uint32_t>(pair_i) * 512u;
+                            es::simd<float, 32> G_vec = es::slm_block_load<float, 32>(base_off + 0u);
+                            es::simd<float, 32> b_vec = es::slm_block_load<float, 32>(base_off + 128u);
+                            es::simd<float, 32> eg_vec = es::slm_block_load<float, 32>(base_off + 256u);
+                            xmx::Activation* m_dst = wy_scratch.m_bf + gid * (gdn_wy_chunk * gdn_wy_chunk);
 
-                            es::simd<float, 16> v0(0.0f), v1(0.0f);
-                            if (j0 < L) {
-                                v0 = es::block_load<float, 16>(
-                                    args.qkv + (r0 + j0) * gdn_qkv_width + 2 * gdn_k_width + vh * gdn_head_dim + col) *
-                                    static_cast<float>(b_vec[j0]);
+                            if (upper_empty) {
+                                es::simd<float, 16> zf(0.0f);
+                                es::simd<xmx::Activation, 16> zb(xmx::Activation(0.0f));
+                                #pragma unroll
+                                for (std::size_t r = 0; r < 8; ++r) {
+                                    const std::size_t i = mt * 8 + r;
+                                    es::slm_block_store<float, 16>(static_cast<std::uint32_t>(OFF_A + (i * 32 + nt * 16) * 4), zf);
+                                    es::slm_block_store<float, 16>(static_cast<std::uint32_t>(OFF_T + (i * 32 + nt * 16) * 4), zf);
+                                    es::block_store<xmx::Activation, 16>(m_dst + i * 32 + nt * 16, zb);
+                                }
+                            } else {
+                                es::simd<float, 16> g_j = G_vec.template select<16, 1>(nt * 16).read();
+                                es::simd<std::uint32_t, 16> j_idx(static_cast<std::uint32_t>(nt * 16), 1u);
+                                #pragma unroll
+                                for (std::size_t r = 0; r < 8; ++r) {
+                                    const std::size_t i = mt * 8 + r;
+                                    es::simd<float, 16> a_row(0.0f), t_row(0.0f), m_row(0.0f);
+                                    if (i < L) {
+                                        const float gi = static_cast<float>(G_vec[i]);
+                                        const float bi = static_cast<float>(b_vec[i]);
+                                        es::simd<float, 16> dec = es::exp(es::simd<float, 16>(gi) - g_j);
+                                        const auto ui = static_cast<std::uint32_t>(i);
+                                        es::simd_mask<16> lt_m = (j_idx < ui);
+                                        es::simd_mask<16> le_m = (j_idx <= ui);
+                                        es::simd_mask<16> eq_m = (j_idx == ui);
+                                        a_row.merge(kk_acc.template select<16, 1>(r * 16).read() * (bi * dec), lt_m);
+                                        t_row.merge(es::simd<float, 16>(1.0f), eq_m);
+                                        m_row.merge(qk_acc.template select<16, 1>(r * 16).read() * dec, le_m);
+                                    }
+                                    es::slm_block_store<float, 16>(static_cast<std::uint32_t>(OFF_A + (i * 32 + nt * 16) * 4), a_row);
+                                    es::slm_block_store<float, 16>(static_cast<std::uint32_t>(OFF_T + (i * 32 + nt * 16) * 4), t_row);
+                                    es::block_store<xmx::Activation, 16>(m_dst + i * 32 + nt * 16, es::simd<xmx::Activation, 16>(m_row));
+                                }
                             }
-                            if (j1 < L) {
-                                v1 = es::block_load<float, 16>(
-                                    args.qkv + (r0 + j1) * gdn_qkv_width + 2 * gdn_k_width + vh * gdn_head_dim + col) *
-                                    static_cast<float>(b_vec[j1]);
-                            }
-                            bv0_u32.template select<16, 1>(p * 16) = pack_pair_vnni(v0, v1);
-                        }
-                        #pragma unroll
-                        for (int p = 0; p < 8; ++p) {
-                            const std::size_t j0 = 16 + static_cast<std::size_t>(2 * p);
-                            const std::size_t j1 = j0 + 1;
-                            es::simd<float, 16> k0 = es::simd<float, 16>(
-                                es::slm_block_load<xmx::Activation, 16>(
-                                    static_cast<std::uint32_t>(OFF_KBF + (j0 * gdn_head_dim + col) * 2))) *
-                                (static_cast<float>(b_vec[j0]) * static_cast<float>(eg_vec[j0]));
-                            es::simd<float, 16> k1 = es::simd<float, 16>(
-                                es::slm_block_load<xmx::Activation, 16>(
-                                    static_cast<std::uint32_t>(OFF_KBF + (j1 * gdn_head_dim + col) * 2))) *
-                                (static_cast<float>(b_vec[j1]) * static_cast<float>(eg_vec[j1]));
-                            bk1_u32.template select<16, 1>(p * 16) = pack_pair_vnni(k0, k1);
+                            es::barrier();
 
-                            es::simd<float, 16> v0(0.0f), v1(0.0f);
-                            if (j0 < L) {
-                                v0 = es::block_load<float, 16>(
-                                    args.qkv + (r0 + j0) * gdn_qkv_width + 2 * gdn_k_width + vh * gdn_head_dim + col) *
-                                    static_cast<float>(b_vec[j0]);
+                            // Balanced 2x2 block 16x16 FP32 inversion T_wy = (I + A)^{-1} (zero register spill).
+                            {
+                                const std::size_t blk = tid / 4u;      // 0: T_00 (0..15), 1: T_11 (16..31)
+                                const std::size_t sub_tid = tid % 4u;  // 0..3 (4 cols each)
+                                const std::size_t r_base = blk * 16u;
+                                const std::size_t c_sub = sub_tid * 4u;
+                                const std::size_t c_off = r_base + c_sub;
+                                const std::size_t lim = (L > r_base) ? std::min<std::size_t>(16u, L - r_base) : 0u;
+                                for (std::size_t i = c_sub + 1u; i < lim; ++i) {
+                                    es::simd<float, 16> a_row = es::slm_block_load<float, 16>(
+                                        static_cast<std::uint32_t>(OFF_A + ((r_base + i) * 32u + r_base) * 4u));
+                                    es::simd<float, 4> acc(0.0f);
+                                    for (std::size_t m = c_sub; m < i; ++m) {
+                                        es::simd<float, 4> tm = es::slm_block_load<float, 4>(
+                                            static_cast<std::uint32_t>(OFF_T + ((r_base + m) * 32u + c_off) * 4u));
+                                        acc -= static_cast<float>(a_row[m]) * tm;
+                                    }
+                                    if (i < c_sub + 4u) {
+                                        acc[i - c_sub] = 1.0f;
+                                    }
+                                    es::slm_block_store<float, 4>(
+                                        static_cast<std::uint32_t>(OFF_T + ((r_base + i) * 32u + c_off) * 4u), acc);
+                                }
+                                es::barrier();
+                                // Bottom-left 16x16 block: T_10 = -T_11 @ (A_10 @ T_00), 2 rows per thread.
+                                if (L > 16u) {
+                                    #pragma unroll
+                                    for (std::size_t rr = 0; rr < 2u; ++rr) {
+                                        const std::size_t r = tid * 2u + rr;
+                                        if (16u + r < L) {
+                                            es::simd<float, 16> a10 = es::slm_block_load<float, 16>(
+                                                static_cast<std::uint32_t>(OFF_A + ((16u + r) * 32u) * 4u));
+                                            es::simd<float, 16> acc(0.0f);
+                                            #pragma unroll
+                                            for (std::size_t m = 0; m < 16u; ++m) {
+                                                es::simd<float, 16> t0m = es::slm_block_load<float, 16>(
+                                                    static_cast<std::uint32_t>(OFF_T + (m * 32u) * 4u));
+                                                acc -= static_cast<float>(a10[m]) * t0m;
+                                            }
+                                            es::slm_block_store<float, 16>(
+                                                static_cast<std::uint32_t>(OFF_A + ((16u + r) * 32u) * 4u), acc);
+                                        }
+                                    }
+                                    es::barrier();
+                                    #pragma unroll
+                                    for (std::size_t rr = 0; rr < 2u; ++rr) {
+                                        const std::size_t r = tid * 2u + rr;
+                                        if (16u + r < L) {
+                                            es::simd<float, 16> t11 = es::slm_block_load<float, 16>(
+                                                static_cast<std::uint32_t>(OFF_T + ((16u + r) * 32u + 16u) * 4u));
+                                            es::simd<float, 16> acc(0.0f);
+                                            for (std::size_t m = 0; m <= r; ++m) {
+                                                es::simd<float, 16> tm = es::slm_block_load<float, 16>(
+                                                    static_cast<std::uint32_t>(OFF_A + ((16u + m) * 32u) * 4u));
+                                                acc += static_cast<float>(t11[m]) * tm;
+                                            }
+                                            es::slm_block_store<float, 16>(
+                                                static_cast<std::uint32_t>(OFF_T + ((16u + r) * 32u) * 4u), acc);
+                                        }
+                                    }
+                                }
                             }
-                            if (j1 < L) {
-                                v1 = es::block_load<float, 16>(
-                                    args.qkv + (r0 + j1) * gdn_qkv_width + 2 * gdn_k_width + vh * gdn_head_dim + col) *
-                                    static_cast<float>(b_vec[j1]);
-                            }
-                            bv1_u32.template select<16, 1>(p * 16) = pack_pair_vnni(v0, v1);
-                        }
-                        auto bk0 = bk0_u32.template bit_cast_view<xmx::Activation>().read();
-                        auto bk1 = bk1_u32.template bit_cast_view<xmx::Activation>().read();
-                        auto bv0 = bv0_u32.template bit_cast_view<xmx::Activation>().read();
-                        auto bv1 = bv1_u32.template bit_cast_view<xmx::Activation>().read();
+                            es::barrier();
 
-                        xmx::Activation* w_dst = wy_scratch.w_bf + gid * (gdn_wy_chunk * gdn_head_dim);
-                        xmx::Activation* u_dst = wy_scratch.u_bf + gid * (gdn_wy_chunk * gdn_head_dim);
-                        for (std::size_t m = 0; m < 4; ++m) {
-                            es::simd<xmx::Activation, 128> t0;
+                            // W = T_wy @ (beta * exp(G) * K) and U = T_wy @ (beta * V).
+                            es::simd<std::uint32_t, 128> bk0_u32, bk1_u32, bv0_u32, bv1_u32;
                             #pragma unroll
-                            for (std::size_t r = 0; r < 8; ++r) {
-                                es::simd<float, 16> tf = es::slm_block_load<float, 16>(
-                                    static_cast<std::uint32_t>(OFF_T + ((m * 8 + r) * 32) * 4));
-                                t0.template select<16, 1>(r * 16) = tf;
+                            for (int p = 0; p < 8; ++p) {
+                                const std::size_t j0 = static_cast<std::size_t>(2 * p);
+                                const std::size_t j1 = j0 + 1;
+                                es::simd<float, 16> k0 = es::simd<float, 16>(
+                                    es::slm_block_load<xmx::Activation, 16>(
+                                        static_cast<std::uint32_t>(OFF_KBF + (j0 * gdn_head_dim + col) * 2))) *
+                                    (static_cast<float>(b_vec[j0]) * static_cast<float>(eg_vec[j0]));
+                                es::simd<float, 16> k1 = es::simd<float, 16>(
+                                    es::slm_block_load<xmx::Activation, 16>(
+                                        static_cast<std::uint32_t>(OFF_KBF + (j1 * gdn_head_dim + col) * 2))) *
+                                    (static_cast<float>(b_vec[j1]) * static_cast<float>(eg_vec[j1]));
+                                bk0_u32.template select<16, 1>(p * 16) = pack_pair_vnni(k0, k1);
+
+                                es::simd<float, 16> v0(0.0f), v1(0.0f);
+                                if (j0 < L) {
+                                    v0 = es::block_load<float, 16>(
+                                        args.qkv + (r0 + j0) * gdn_qkv_width + 2 * gdn_k_width + vh * gdn_head_dim + col) *
+                                        static_cast<float>(b_vec[j0]);
+                                }
+                                if (j1 < L) {
+                                    v1 = es::block_load<float, 16>(
+                                        args.qkv + (r0 + j1) * gdn_qkv_width + 2 * gdn_k_width + vh * gdn_head_dim + col) *
+                                        static_cast<float>(b_vec[j1]);
+                                }
+                                bv0_u32.template select<16, 1>(p * 16) = pack_pair_vnni(v0, v1);
                             }
-                            es::simd<float, 128> w_acc(0.0f), u_acc(0.0f);
-                            w_acc = es::xmx::dpas<8, 8, float, float, xmx::Activation, xmx::Activation,
-                                                  es::xmx::dpas_argument_type::bf16,
-                                                  es::xmx::dpas_argument_type::bf16>(w_acc, bk0, t0);
-                            u_acc = es::xmx::dpas<8, 8, float, float, xmx::Activation, xmx::Activation,
-                                                  es::xmx::dpas_argument_type::bf16,
-                                                  es::xmx::dpas_argument_type::bf16>(u_acc, bv0, t0);
-                            if (m >= 2) {
-                                es::simd<xmx::Activation, 128> t1;
+                            #pragma unroll
+                            for (int p = 0; p < 8; ++p) {
+                                const std::size_t j0 = 16 + static_cast<std::size_t>(2 * p);
+                                const std::size_t j1 = j0 + 1;
+                                es::simd<float, 16> k0 = es::simd<float, 16>(
+                                    es::slm_block_load<xmx::Activation, 16>(
+                                        static_cast<std::uint32_t>(OFF_KBF + (j0 * gdn_head_dim + col) * 2))) *
+                                    (static_cast<float>(b_vec[j0]) * static_cast<float>(eg_vec[j0]));
+                                es::simd<float, 16> k1 = es::simd<float, 16>(
+                                    es::slm_block_load<xmx::Activation, 16>(
+                                        static_cast<std::uint32_t>(OFF_KBF + (j1 * gdn_head_dim + col) * 2))) *
+                                    (static_cast<float>(b_vec[j1]) * static_cast<float>(eg_vec[j1]));
+                                bk1_u32.template select<16, 1>(p * 16) = pack_pair_vnni(k0, k1);
+
+                                es::simd<float, 16> v0(0.0f), v1(0.0f);
+                                if (j0 < L) {
+                                    v0 = es::block_load<float, 16>(
+                                        args.qkv + (r0 + j0) * gdn_qkv_width + 2 * gdn_k_width + vh * gdn_head_dim + col) *
+                                        static_cast<float>(b_vec[j0]);
+                                }
+                                if (j1 < L) {
+                                    v1 = es::block_load<float, 16>(
+                                        args.qkv + (r0 + j1) * gdn_qkv_width + 2 * gdn_k_width + vh * gdn_head_dim + col) *
+                                        static_cast<float>(b_vec[j1]);
+                                }
+                                bv1_u32.template select<16, 1>(p * 16) = pack_pair_vnni(v0, v1);
+                            }
+                            auto bk0 = bk0_u32.template bit_cast_view<xmx::Activation>().read();
+                            auto bk1 = bk1_u32.template bit_cast_view<xmx::Activation>().read();
+                            auto bv0 = bv0_u32.template bit_cast_view<xmx::Activation>().read();
+                            auto bv1 = bv1_u32.template bit_cast_view<xmx::Activation>().read();
+
+                            xmx::Activation* w_dst = wy_scratch.w_bf + gid * (gdn_wy_chunk * gdn_head_dim);
+                            xmx::Activation* u_dst = wy_scratch.u_bf + gid * (gdn_wy_chunk * gdn_head_dim);
+                            for (std::size_t m = 0; m < 4; ++m) {
+                                es::simd<xmx::Activation, 128> t0;
                                 #pragma unroll
                                 for (std::size_t r = 0; r < 8; ++r) {
                                     es::simd<float, 16> tf = es::slm_block_load<float, 16>(
-                                        static_cast<std::uint32_t>(OFF_T + ((m * 8 + r) * 32 + 16) * 4));
-                                    t1.template select<16, 1>(r * 16) = tf;
+                                        static_cast<std::uint32_t>(OFF_T + ((m * 8 + r) * 32) * 4));
+                                    t0.template select<16, 1>(r * 16) = tf;
                                 }
+                                es::simd<float, 128> w_acc(0.0f), u_acc(0.0f);
                                 w_acc = es::xmx::dpas<8, 8, float, float, xmx::Activation, xmx::Activation,
                                                       es::xmx::dpas_argument_type::bf16,
-                                                      es::xmx::dpas_argument_type::bf16>(w_acc, bk1, t1);
+                                                      es::xmx::dpas_argument_type::bf16>(w_acc, bk0, t0);
                                 u_acc = es::xmx::dpas<8, 8, float, float, xmx::Activation, xmx::Activation,
                                                       es::xmx::dpas_argument_type::bf16,
-                                                      es::xmx::dpas_argument_type::bf16>(u_acc, bv1, t1);
+                                                      es::xmx::dpas_argument_type::bf16>(u_acc, bv0, t0);
+                                if (m >= 2) {
+                                    es::simd<xmx::Activation, 128> t1;
+                                    #pragma unroll
+                                    for (std::size_t r = 0; r < 8; ++r) {
+                                        es::simd<float, 16> tf = es::slm_block_load<float, 16>(
+                                            static_cast<std::uint32_t>(OFF_T + ((m * 8 + r) * 32 + 16) * 4));
+                                        t1.template select<16, 1>(r * 16) = tf;
+                                    }
+                                    w_acc = es::xmx::dpas<8, 8, float, float, xmx::Activation, xmx::Activation,
+                                                          es::xmx::dpas_argument_type::bf16,
+                                                          es::xmx::dpas_argument_type::bf16>(w_acc, bk1, t1);
+                                    u_acc = es::xmx::dpas<8, 8, float, float, xmx::Activation, xmx::Activation,
+                                                          es::xmx::dpas_argument_type::bf16,
+                                                          es::xmx::dpas_argument_type::bf16>(u_acc, bv1, t1);
+                                }
+                                #pragma unroll
+                                for (std::size_t r = 0; r < 8; ++r) {
+                                    const std::size_t i = m * 8 + r;
+                                    es::block_store<xmx::Activation, 16>(
+                                        w_dst + i * gdn_head_dim + col,
+                                        es::simd<xmx::Activation, 16>(w_acc.template select<16, 1>(r * 16).read()));
+                                    es::block_store<xmx::Activation, 16>(
+                                        u_dst + i * gdn_head_dim + col,
+                                        es::simd<xmx::Activation, 16>(u_acc.template select<16, 1>(r * 16).read()));
+                                }
                             }
-                            #pragma unroll
-                            for (std::size_t r = 0; r < 8; ++r) {
-                                const std::size_t i = m * 8 + r;
-                                es::block_store<xmx::Activation, 16>(
-                                    w_dst + i * gdn_head_dim + col,
-                                    es::simd<xmx::Activation, 16>(w_acc.template select<16, 1>(r * 16).read()));
-                                es::block_store<xmx::Activation, 16>(
-                                    u_dst + i * gdn_head_dim + col,
-                                    es::simd<xmx::Activation, 16>(u_acc.template select<16, 1>(r * 16).read()));
-                            }
+                            if (pair_i == 0u) es::barrier();
                         }
                     });
             });
@@ -991,7 +1220,8 @@ static sycl::event gdn_rows(sycl::queue& queue, GdnArgs args, std::size_t rows, 
                         constexpr std::uint32_t OFF_QS  = 2048u;  // 32x16 f32  (2048 B)
                         constexpr std::uint32_t OFF_BV0 = 4096u;  // 16x16 bf16 (512 B)
                         constexpr std::uint32_t OFF_BV1 = 4608u;  // 16x16 bf16 (512 B)
-                        es::slm_init<5120u>();
+                        constexpr std::uint32_t OFF_SB  = 5120u;  // 2 threads x 4 ks x 16x16 bf16 (4096 B)
+                        es::slm_init<9216u>();
 
                         const auto gid = item.get_group(0);
                         const auto tid = item.get_local_id(1); // 0: rows 0..63, 1: rows 64..127
@@ -1064,6 +1294,10 @@ static sycl::event gdn_rows(sycl::queue& queue, GdnArgs args, std::size_t rows, 
                                 for (int m = 0; m < 4; ++m) ws[m] = 0.0f;
                                 for (int ks = 0; ks < 4; ++ks) {
                                     auto b_tile = pack_vnni_16x16(S_tile[2 * ks], S_tile[2 * ks + 1]);
+                                    const std::uint32_t sb_off = static_cast<std::uint32_t>(OFF_SB + tid * 2048u + ks * 512u);
+                                    auto bt_u = b_tile.template bit_cast_view<std::uint32_t>().read();
+                                    es::slm_block_store<std::uint32_t, 64>(sb_off, bt_u.template select<64, 1>(0).read());
+                                    es::slm_block_store<std::uint32_t, 64>(sb_off + 256u, bt_u.template select<64, 1>(64).read());
                                     const std::size_t k_col = (ks_off + static_cast<std::size_t>(ks)) * 16;
                                     #pragma unroll
                                     for (int m = 0; m < 4; ++m) {
@@ -1125,7 +1359,11 @@ static sycl::event gdn_rows(sycl::queue& queue, GdnArgs args, std::size_t rows, 
                                 #pragma unroll
                                 for (int m = 0; m < 4; ++m) qs[m] = 0.0f;
                                 for (int ks = 0; ks < 4; ++ks) {
-                                    auto b_tile = pack_vnni_16x16(S_tile[2 * ks], S_tile[2 * ks + 1]);
+                                    const std::uint32_t sb_off = static_cast<std::uint32_t>(OFF_SB + tid * 2048u + ks * 512u);
+                                    es::simd<std::uint32_t, 128> bt_u;
+                                    bt_u.template select<64, 1>(0) = es::slm_block_load<std::uint32_t, 64>(sb_off);
+                                    bt_u.template select<64, 1>(64) = es::slm_block_load<std::uint32_t, 64>(sb_off + 256u);
+                                    auto b_tile = bt_u.template bit_cast_view<xmx::Activation>().read();
                                     const std::size_t k_col = (ks_off + static_cast<std::size_t>(ks)) * 16;
                                     #pragma unroll
                                     for (int m = 0; m < 4; ++m) {
@@ -1154,13 +1392,15 @@ static sycl::event gdn_rows(sycl::queue& queue, GdnArgs args, std::size_t rows, 
                                         qs0.template select<64, 1>(64) = es::slm_block_load<float, 64>(static_cast<std::uint32_t>(OFF_QS + m * 512 + 256));
                                         qs[m] += qs0;
                                         auto m0 = load_a_8x16(m_ptr, static_cast<std::size_t>(m * 8), 0, gdn_wy_chunk);
-                                        auto m1 = load_a_8x16(m_ptr, static_cast<std::size_t>(m * 8), 16, gdn_wy_chunk);
                                         qs[m] = es::xmx::dpas<8, 8, float, float, xmx::Activation, xmx::Activation,
                                                               es::xmx::dpas_argument_type::bf16,
                                                               es::xmx::dpas_argument_type::bf16>(qs[m], bv0, m0);
-                                        qs[m] = es::xmx::dpas<8, 8, float, float, xmx::Activation, xmx::Activation,
-                                                              es::xmx::dpas_argument_type::bf16,
-                                                              es::xmx::dpas_argument_type::bf16>(qs[m], bv1, m1);
+                                        if (m >= 2) {
+                                            auto m1 = load_a_8x16(m_ptr, static_cast<std::size_t>(m * 8), 16, gdn_wy_chunk);
+                                            qs[m] = es::xmx::dpas<8, 8, float, float, xmx::Activation, xmx::Activation,
+                                                                  es::xmx::dpas_argument_type::bf16,
+                                                                  es::xmx::dpas_argument_type::bf16>(qs[m], bv1, m1);
+                                        }
                                         #pragma unroll
                                         for (int r = 0; r < 8; ++r) {
                                             const std::size_t gr = r0 + static_cast<std::size_t>(m * 8 + r);
@@ -2786,24 +3026,27 @@ sycl::event ple_fuse(sycl::queue& queue, std::size_t rows, float* streams,
 }
 
 sycl::event router_logits(sycl::queue& queue, std::size_t tokens, std::size_t input_width,
-                          const float* input, const float* weights, float* logits, const Events& deps) {
+                          const float* input, const float* weights, float* logits, const Events& deps,
+                          const float* shared_gate_w, float* shared_gate_out) {
     const auto total = checked_mul(tokens, expert_count);
     checked_mul(tokens, input_width);
     checked_mul(expert_count, input_width);
-    if (tokens >= 16 && input_width % 16 == 0) {
-        // Double-buffered Battlemage Xe2 ESIMD XMX BF16 DPAS router:
-        // 4x4 WG (64 tokens x 64 experts, MR=2) -> 2x B reuse, 1 barrier per 16 K instead of 2.
-        constexpr int M_DPAS = 8, MR = 2, WG_M = 4, WG_N = 4;
+    if (tokens >= 16 && input_width % 32 == 0) {
+        // Double-buffered Battlemage Xe2 ESIMD XMX BF16 DPAS router (K_STEP=32, 128B loads, 2x fewer barriers):
+        // 4x4 WG (64 tokens x 64 experts, MR=2) -> 2x B reuse, 1 barrier per 32 K.
+        constexpr int M_DPAS = 8, MR = 2, WG_M = 4, WG_N = 4, K_UNROLL = 2;
         constexpr int m_block = MR * M_DPAS;     // 16 tokens/thread
         constexpr int wg_rows = WG_M * m_block;  // 64 tokens/wg
         constexpr int wg_ntiles = WG_N;          // 4 N-tiles (64 experts)/wg
         constexpr int wg_cols = wg_ntiles * 16;  // 64 experts/wg
-        constexpr std::uint32_t a_slm_bytes = wg_rows * 16u * sizeof(xmx::Activation);   // 2048 B
-        constexpr std::uint32_t b_slm_bytes = wg_ntiles * 128u * sizeof(std::uint32_t);  // 2048 B
-        constexpr std::uint32_t buf_stride = a_slm_bytes + b_slm_bytes;                  // 4096 B
+        constexpr std::uint32_t a_step_bytes = wg_rows * 16u * sizeof(xmx::Activation);  // 2048 B
+        constexpr std::uint32_t b_step_bytes = wg_ntiles * 128u * sizeof(std::uint32_t); // 2048 B
+        constexpr std::uint32_t a_slm_bytes = K_UNROLL * a_step_bytes;                   // 4096 B
+        constexpr std::uint32_t b_slm_bytes = K_UNROLL * b_step_bytes;                   // 4096 B
+        constexpr std::uint32_t buf_stride = a_slm_bytes + b_slm_bytes;                  // 8192 B
         const auto m_wgs = (tokens + wg_rows - 1) / wg_rows;
         const auto n_wgs = expert_count / wg_cols; // 256 / 64 = 4
-        const auto k_steps = input_width / 16;
+        const auto k_blks = input_width / (16 * K_UNROLL);
         return queue.submit([&](sycl::handler& handler) {
             handler.depends_on(deps);
             handler.parallel_for(
@@ -2828,55 +3071,65 @@ sycl::event router_logits(sycl::queue& queue, std::size_t tokens, std::size_t in
                         for (int ar = 0; ar < 4; ++ar) {
                             const auto lr = tid * 4 + ar;
                             const auto gr = row_wg + lr;
-                            es::simd<xmx::Activation, 16> av(xmx::Activation(0.0f));
+                            es::simd<xmx::Activation, 32> av(xmx::Activation(0.0f));
                             if (gr < tokens) {
-                                es::simd<float, 16> vf = es::block_load<float, 16>(input + gr * input_width + k);
+                                es::simd<float, 32> vf = es::block_load<float, 32>(input + gr * input_width + k);
                                 av = vf;
                             }
                             es::slm_block_store<xmx::Activation, 16>(
-                                buf_base + static_cast<std::uint32_t>(lr * 32u), av);
+                                buf_base + static_cast<std::uint32_t>(lr * 32u),
+                                av.template select<16, 1>(0).read());
+                            es::slm_block_store<xmx::Activation, 16>(
+                                buf_base + a_step_bytes + static_cast<std::uint32_t>(lr * 32u),
+                                av.template select<16, 1>(16).read());
                         }
                         #pragma unroll
                         for (int er = 0; er < 4; ++er) {
                             const auto lc = tid * 4 + er;
                             const auto gc = col_wg + lc;
-                            es::simd<float, 16> vf = es::block_load<float, 16>(weights + gc * input_width + k);
-                            es::simd<xmx::Activation, 16> vb = vf;
+                            es::simd<float, 32> vf = es::block_load<float, 32>(weights + gc * input_width + k);
+                            es::simd<xmx::Activation, 32> vb = vf;
                             auto pairs = vb.template bit_cast_view<std::uint32_t>().read();
                             const std::uint32_t nt = static_cast<std::uint32_t>(lc / 16);
                             const std::uint32_t nl = static_cast<std::uint32_t>(lc % 16);
-                            const std::uint32_t base_b = buf_base + a_slm_bytes + (nt * 128u + nl) * 4u;
-                            es::slm_scatter<std::uint32_t, 8>(base_b + kp_idx * 64u, pairs);
+                            const std::uint32_t base_b0 = buf_base + a_slm_bytes + (nt * 128u + nl) * 4u;
+                            es::slm_scatter<std::uint32_t, 8>(base_b0 + kp_idx * 64u, pairs.template select<8, 1>(0).read());
+                            es::slm_scatter<std::uint32_t, 8>(base_b0 + b_step_bytes + kp_idx * 64u, pairs.template select<8, 1>(8).read());
                         }
                     };
 
                     load_store(0, 0u);
                     es::barrier();
 
-                    for (std::size_t ks = 0; ks < k_steps; ++ks) {
-                        const std::uint32_t cur_base = static_cast<std::uint32_t>(ks & 1u) * buf_stride;
-                        const std::uint32_t next_base = static_cast<std::uint32_t>((ks + 1u) & 1u) * buf_stride;
+                    for (std::size_t kb = 0; kb < k_blks; ++kb) {
+                        const std::uint32_t cur_base = static_cast<std::uint32_t>(kb & 1u) * buf_stride;
+                        const std::uint32_t next_base = static_cast<std::uint32_t>((kb + 1u) & 1u) * buf_stride;
                         if (active_row) {
-                            auto a0 = es::slm_block_load<xmx::Activation, M_DPAS * 16>(
-                                cur_base + static_cast<std::uint32_t>((tm * m_block) * 32u));
-                            const std::uint32_t b_off = cur_base + a_slm_bytes + static_cast<std::uint32_t>(tn * 512u);
-                            es::simd<std::uint32_t, 128> bu;
-                            bu.template select<64, 1>(0) = es::slm_block_load<std::uint32_t, 64>(b_off);
-                            bu.template select<64, 1>(64) = es::slm_block_load<std::uint32_t, 64>(b_off + 256u);
-                            auto bw = bu.template bit_cast_view<xmx::Activation>().read();
-                            acc0 = es::xmx::dpas<8, M_DPAS, float, float, xmx::Activation, xmx::Activation,
-                                                 es::xmx::dpas_argument_type::bf16,
-                                                 es::xmx::dpas_argument_type::bf16>(acc0, bw, a0);
-                            if (has_hi) {
-                                auto a1 = es::slm_block_load<xmx::Activation, M_DPAS * 16>(
-                                    cur_base + static_cast<std::uint32_t>((tm * m_block + M_DPAS) * 32u));
-                                acc1 = es::xmx::dpas<8, M_DPAS, float, float, xmx::Activation, xmx::Activation,
+                            #pragma unroll
+                            for (int ku = 0; ku < K_UNROLL; ++ku) {
+                                const std::uint32_t a_off = cur_base + static_cast<std::uint32_t>(ku) * a_step_bytes;
+                                const std::uint32_t b_off = cur_base + a_slm_bytes + static_cast<std::uint32_t>(ku) * b_step_bytes +
+                                                            static_cast<std::uint32_t>(tn * 512u);
+                                auto a0 = es::slm_block_load<xmx::Activation, M_DPAS * 16>(
+                                    a_off + static_cast<std::uint32_t>((tm * m_block) * 32u));
+                                es::simd<std::uint32_t, 128> bu;
+                                bu.template select<64, 1>(0) = es::slm_block_load<std::uint32_t, 64>(b_off);
+                                bu.template select<64, 1>(64) = es::slm_block_load<std::uint32_t, 64>(b_off + 256u);
+                                auto bw = bu.template bit_cast_view<xmx::Activation>().read();
+                                acc0 = es::xmx::dpas<8, M_DPAS, float, float, xmx::Activation, xmx::Activation,
                                                      es::xmx::dpas_argument_type::bf16,
-                                                     es::xmx::dpas_argument_type::bf16>(acc1, bw, a1);
+                                                     es::xmx::dpas_argument_type::bf16>(acc0, bw, a0);
+                                if (has_hi) {
+                                    auto a1 = es::slm_block_load<xmx::Activation, M_DPAS * 16>(
+                                        a_off + static_cast<std::uint32_t>((tm * m_block + M_DPAS) * 32u));
+                                    acc1 = es::xmx::dpas<8, M_DPAS, float, float, xmx::Activation, xmx::Activation,
+                                                         es::xmx::dpas_argument_type::bf16,
+                                                         es::xmx::dpas_argument_type::bf16>(acc1, bw, a1);
+                                }
                             }
                         }
-                        if (ks + 1 < k_steps) {
-                            load_store((ks + 1) * 16, next_base);
+                        if (kb + 1 < k_blks) {
+                            load_store((kb + 1) * (16 * K_UNROLL), next_base);
                             es::barrier();
                         }
                     }
@@ -2902,6 +3155,75 @@ sycl::event router_logits(sycl::queue& queue, std::size_t tokens, std::size_t in
                     }
                 });
         });
+    }
+    if (tokens >= 1 && tokens <= 4 && input_width % 64 == 0) {
+        // ESIMD 256-byte LSC block-load FP32 router GEMV (+ optional fused shared_gate_dot) for Decode/MTP (rows=1..4):
+        // 256 (+1) WGs x KS=8 K-split threads.
+        constexpr std::size_t KS = 8;
+        const std::size_t k_chunks = input_width / 64;
+        const bool fuse_sg = (shared_gate_w != nullptr && shared_gate_out != nullptr);
+        const std::size_t n_wgs = expert_count + (fuse_sg ? 1u : 0u);
+        auto run_esimd = [&]<std::size_t R>() {
+            return queue.submit([&](sycl::handler& handler) {
+                handler.depends_on(deps);
+                handler.parallel_for(
+                    sycl::nd_range<2>({n_wgs, KS}, {1, KS}),
+                    [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+                        es::slm_init<static_cast<std::uint32_t>(KS * 4u * sizeof(float))>();
+                        const std::size_t e = item.get_group(0);
+                        const std::size_t ks = item.get_local_id(1);
+                        const float* w_row = (e < expert_count) ? (weights + e * input_width) : shared_gate_w;
+
+                        es::simd<float, 64> acc[R];
+                        #pragma unroll
+                        for (std::size_t r = 0; r < R; ++r) acc[r] = 0.0f;
+
+                        for (std::size_t ch = ks; ch < k_chunks; ch += KS) {
+                            auto wv = es::block_load<float, 64>(w_row + ch * 64u);
+                            #pragma unroll
+                            for (std::size_t r = 0; r < R; ++r) {
+                                auto xv = es::block_load<float, 64>(input + r * input_width + ch * 64u);
+                                acc[r] += xv * wv;
+                            }
+                        }
+
+                        es::simd<float, 4> partial(0.0f);
+                        #pragma unroll
+                        for (std::size_t r = 0; r < R; ++r) {
+                            es::simd<float, 32> s32 = acc[r].template select<32, 1>(0).read() + acc[r].template select<32, 1>(32).read();
+                            es::simd<float, 16> s16 = s32.template select<16, 1>(0).read() + s32.template select<16, 1>(16).read();
+                            es::simd<float, 8>  s8  = s16.template select<8, 1>(0).read() + s16.template select<8, 1>(8).read();
+                            es::simd<float, 4>  s4  = s8.template select<4, 1>(0).read() + s8.template select<4, 1>(4).read();
+                            partial[r] = (s4[0] + s4[1]) + (s4[2] + s4[3]);
+                        }
+                        es::slm_block_store<float, 4>(static_cast<std::uint32_t>(ks * 16u), partial);
+                        es::barrier();
+
+                        if (ks == 0) {
+                            es::simd<float, 4> sum = partial;
+                            #pragma unroll
+                            for (std::size_t s = 1; s < KS; ++s) {
+                                sum += es::slm_block_load<float, 4>(static_cast<std::uint32_t>(s * 16u));
+                            }
+                            if (e < expert_count) {
+                                #pragma unroll
+                                for (std::size_t r = 0; r < R; ++r) {
+                                    logits[r * expert_count + e] = sum[r];
+                                }
+                            } else {
+                                #pragma unroll
+                                for (std::size_t r = 0; r < R; ++r) {
+                                    shared_gate_out[r] = sum[r];
+                                }
+                            }
+                        }
+                    });
+            });
+        };
+        if (tokens == 1) return run_esimd.template operator()<1>();
+        if (tokens == 2) return run_esimd.template operator()<2>();
+        if (tokens == 3) return run_esimd.template operator()<3>();
+        return run_esimd.template operator()<4>();
     }
     if (input_width % 4 == 0) {
         const auto width4 = input_width / 4;

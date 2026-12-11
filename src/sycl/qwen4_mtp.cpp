@@ -42,6 +42,13 @@ std::uint32_t* upload_vnni(sycl::queue& q, std::vector<void*>& owned, const std:
     return dst;
 }
 
+std::uint32_t* upload_g128_i8(sycl::queue& q, std::vector<void*>& owned,
+                              const std::vector<float>& src, std::size_t outputs, std::size_t inputs,
+                              std::size_t* bytes_out = nullptr) {
+    auto packed = xmx::pack_weights(src, outputs, inputs, xmx::Bits::i8);
+    return upload_vnni(q, owned, packed.words, bytes_out);
+}
+
 struct HcWeights {
     float* norm{};
     std::uint32_t* down{};
@@ -95,6 +102,8 @@ struct MtpModule::Impl {
     MtpGpuExpert* gpu_experts_dev{};
     xmx::IntegerScratch in_int_scratch{};
     xmx::IntegerScratch down_int_scratch{};
+    xmx::IntegerScratch nr_int_a{};
+    xmx::IntegerScratch nr_int_b{};
     xmx::FusedSwigluJob* fused_jobs_dev{};
     xmx::PreparedJob* down_jobs_dev{};
 
@@ -104,7 +113,7 @@ struct MtpModule::Impl {
     // Scratch buffers (single-token decode / step)
     float *emb_norm_fp{}, *hid_norm_fp{}, *emb_fc_out{}, *hid_fc_out{};
     xmx::Activation *emb_norm_bf{}, *hid_norm_bf{};
-    float *streams{}, *hc_fp{}, *hc_mid{}, *hc_delta{}, *branch_scale{}, *x{}, *branch_out{};
+    float *streams{}, *hc_fp{}, *hc_mid{}, *hc_delta{}, *branch_scale{}, *hc_branch_partial{}, *x{}, *branch_out{};
     xmx::Activation *hc_bf{}, *hc_mid_bf{}, *x_bf{};
     float *q_gate{}, *k{}, *v{}, *idx_qk_out{}, *att_out{};
     xmx::Activation* att_bf{};
@@ -121,7 +130,7 @@ struct MtpModule::Impl {
         Bf16Sidecar sc;
         std::string loaded_stem;
         auto try_open = [&](const std::string& stem) {
-            if (sc.open(pack_dir, stem)) {
+            if (sc.open(pack_dir, stem) || sc.open(pack_dir.parent_path(), stem)) {
                 loaded_stem = stem;
                 return true;
             }
@@ -145,8 +154,8 @@ struct MtpModule::Impl {
         auto load_hc = [&](const std::string& pfx, bool has_inject) {
             HcWeights w;
             w.norm = upload_f32(compute, owned, sc.decode_f32(pfx + ".hc_norm.weight", hc_width), &mem.weights);
-            w.down = upload_vnni(compute, owned, sc.pack_vnni_2d(pfx + ".input_mix_weight_down.weight", hc_lowrank, hc_width), &mem.weights);
-            w.up = upload_vnni(compute, owned, sc.pack_vnni_2d(pfx + ".input_mix_weight_up.weight", hc_width, hc_lowrank), &mem.weights);
+            w.down = upload_g128_i8(compute, owned, sc.decode_f32(pfx + ".input_mix_weight_down.weight", hc_lowrank * hc_width), hc_lowrank, hc_width, &mem.weights);
+            w.up = upload_g128_i8(compute, owned, sc.decode_f32(pfx + ".input_mix_weight_up.weight", hc_width * hc_lowrank), hc_width, hc_lowrank, &mem.weights);
             if (has_inject) {
                 const std::string inj = sc.has(pfx + ".block_inject_weight.weight")
                     ? (pfx + ".block_inject_weight.weight") : (pfx + ".block_inject_weight");
@@ -157,29 +166,29 @@ struct MtpModule::Impl {
 
         pre_fc_norm_emb = upload_f32(compute, owned, sc.decode_f32("mtp.pre_fc_norm_embedding.weight", hidden), &mem.weights);
         pre_fc_norm_hid = upload_f32(compute, owned, sc.decode_f32("mtp.pre_fc_norm_hidden.weight", hc_width), &mem.weights);
-        fc_emb = upload_vnni(compute, owned, sc.pack_vnni_2d("mtp.fc_embedding.weight", hidden, hidden), &mem.weights);
-        fc_hid = upload_vnni(compute, owned, sc.pack_vnni_2d("mtp.fc_hidden.weight", hidden, hidden), &mem.weights);
+        fc_emb = upload_g128_i8(compute, owned, sc.decode_f32("mtp.fc_embedding.weight", hidden * hidden), hidden, hidden, &mem.weights);
+        fc_hid = upload_g128_i8(compute, owned, sc.decode_f32("mtp.fc_hidden.weight", hidden * hidden), hidden, hidden, &mem.weights);
         hc_final = load_hc("mtp.hyper_connection_mixer", false);
 
         const std::string l0 = "mtp.layers.0.";
         hc_attn = load_hc(l0 + "attn_hyper_connection", true);
         hc_mlp = load_hc(l0 + "mlp_hyper_connection", true);
 
-        q_proj = upload_vnni(compute, owned, sc.pack_vnni_2d(l0 + "self_attn.q_proj.weight", qsa_q_gate_width, hidden), &mem.weights);
-        k_proj = upload_vnni(compute, owned, sc.pack_vnni_2d(l0 + "self_attn.k_proj.weight", qsa_kv_width, hidden), &mem.weights);
-        v_proj = upload_vnni(compute, owned, sc.pack_vnni_2d(l0 + "self_attn.v_proj.weight", qsa_kv_width, hidden), &mem.weights);
-        o_proj = upload_vnni(compute, owned, sc.pack_vnni_2d(l0 + "self_attn.o_proj.weight", hidden, qsa_q_width), &mem.weights);
+        q_proj = upload_g128_i8(compute, owned, sc.decode_f32(l0 + "self_attn.q_proj.weight", qsa_q_gate_width * hidden), qsa_q_gate_width, hidden, &mem.weights);
+        k_proj = upload_g128_i8(compute, owned, sc.decode_f32(l0 + "self_attn.k_proj.weight", qsa_kv_width * hidden), qsa_kv_width, hidden, &mem.weights);
+        v_proj = upload_g128_i8(compute, owned, sc.decode_f32(l0 + "self_attn.v_proj.weight", qsa_kv_width * hidden), qsa_kv_width, hidden, &mem.weights);
+        o_proj = upload_g128_i8(compute, owned, sc.decode_f32(l0 + "self_attn.o_proj.weight", hidden * qsa_q_width), hidden, qsa_q_width, &mem.weights);
         q_norm = upload_f32(compute, owned, sc.decode_f32(l0 + "self_attn.q_norm.weight", qsa_head_dim), &mem.weights);
         k_norm = upload_f32(compute, owned, sc.decode_f32(l0 + "self_attn.k_norm.weight", qsa_head_dim), &mem.weights);
-        idx_qk = upload_vnni(compute, owned, sc.pack_vnni_2d(l0 + "self_attn.indexer.index_qk_proj.weight", qsa_idx_qk_width, hidden), &mem.weights);
+        idx_qk = upload_g128_i8(compute, owned, sc.decode_f32(l0 + "self_attn.indexer.index_qk_proj.weight", qsa_idx_qk_width * hidden), qsa_idx_qk_width, hidden, &mem.weights);
         idx_q_norm = upload_f32(compute, owned, sc.decode_f32(l0 + "self_attn.indexer.q_layernorm.weight", qsa_idx_dim), &mem.weights);
         idx_k_norm = upload_f32(compute, owned, sc.decode_f32(l0 + "self_attn.indexer.k_layernorm.weight", qsa_idx_dim), &mem.weights);
 
         router = upload_f32(compute, owned, sc.decode_f32(l0 + "mlp.gate.weight", expert_count * hidden), &mem.weights);
         shared_gate = upload_f32(compute, owned, sc.decode_f32(l0 + "mlp.shared_expert_gate.weight", hidden), &mem.weights);
-        shared[0] = upload_vnni(compute, owned, sc.pack_vnni_2d(l0 + "mlp.shared_expert.gate_proj.weight", shared_intermediate, hidden), &mem.weights);
-        shared[1] = upload_vnni(compute, owned, sc.pack_vnni_2d(l0 + "mlp.shared_expert.up_proj.weight", shared_intermediate, hidden), &mem.weights);
-        shared[2] = upload_vnni(compute, owned, sc.pack_vnni_2d(l0 + "mlp.shared_expert.down_proj.weight", hidden, shared_intermediate), &mem.weights);
+        shared[0] = upload_g128_i8(compute, owned, sc.decode_f32(l0 + "mlp.shared_expert.gate_proj.weight", shared_intermediate * hidden), shared_intermediate, hidden, &mem.weights);
+        shared[1] = upload_g128_i8(compute, owned, sc.decode_f32(l0 + "mlp.shared_expert.up_proj.weight", shared_intermediate * hidden), shared_intermediate, hidden, &mem.weights);
+        shared[2] = upload_g128_i8(compute, owned, sc.decode_f32(l0 + "mlp.shared_expert.down_proj.weight", hidden * shared_intermediate), hidden, shared_intermediate, &mem.weights);
 
         const int qbits = sc.expert_bits();
         if (qbits == 4 || qbits == 8) {
@@ -239,6 +248,7 @@ struct MtpModule::Impl {
         hc_mid_bf = alloc_dev<xmx::Activation>(compute, owned, max_batch * hc_lowrank, &mem.scratch);
         hc_delta = alloc_dev<float>(compute, owned, max_batch * hc_width, &mem.scratch);
         branch_scale = alloc_dev<float>(compute, owned, max_batch * hc_streams, &mem.scratch);
+        hc_branch_partial = alloc_dev<float>(compute, owned, max_batch * hc_streams * hc_streams, &mem.scratch);
         x = alloc_dev<float>(compute, owned, max_batch * hidden, &mem.scratch);
         x_bf = alloc_dev<xmx::Activation>(compute, owned, max_batch * hidden, &mem.scratch);
         branch_out = alloc_dev<float>(compute, owned, hidden, &mem.scratch);
@@ -284,6 +294,14 @@ struct MtpModule::Impl {
             fused_jobs_dev = alloc_dev<xmx::FusedSwigluJob>(compute, owned, routes, &mem.scratch);
             down_jobs_dev = alloc_dev<xmx::PreparedJob>(compute, owned, routes, &mem.scratch);
         }
+        auto alloc_nr_scratch = [&](xmx::IntegerScratch& sc_int) {
+            const std::size_t nr_groups = 4u * (hc_width / xmx::group_k);
+            sc_int.values = alloc_dev<std::int8_t>(compute, owned, nr_groups * xmx::group_k, &mem.scratch);
+            sc_int.scales = alloc_dev<float>(compute, owned, nr_groups, &mem.scratch);
+            sc_int.groups = nr_groups;
+        };
+        alloc_nr_scratch(nr_int_a);
+        alloc_nr_scratch(nr_int_b);
         enabled = true;
         if (quant_experts) {
             std::cerr << "Qwen4 MTP XMX W" << qbits << " sidecar loaded (" << loaded_stem
@@ -299,15 +317,51 @@ struct MtpModule::Impl {
         for (void* p : owned) sycl::free(p, compute);
     }
 
+    sycl::event matmul_i8(std::size_t rows, std::size_t outputs, std::size_t inputs,
+                          const xmx::Activation* a_bf, const std::uint32_t* w_i8, float* out,
+                          const Events& deps, xmx::IntegerScratch& sc_int, bool prequantized = false) {
+        if (rows <= 4 && (inputs % xmx::group_k) == 0) {
+            if (!prequantized) {
+                auto prep = xmx::prepare_integer(compute, rows, inputs, a_bf, sc_int, deps);
+                return xmx::multiply_g128_dp4a_gemv(compute, rows, outputs, inputs,
+                                                    w_i8, out, sc_int, {prep});
+            }
+            return xmx::multiply_g128_dp4a_gemv(compute, rows, outputs, inputs,
+                                                w_i8, out, sc_int, deps);
+        }
+        return xmx::multiply(compute, xmx::Bits::i8, rows, outputs, inputs, a_bf, w_i8, out, deps, xmx::Dot::bf16, nullptr);
+    }
+
+    sycl::event run_hc_fused(const HcWeights& hc, std::size_t rows, const Events& deps,
+                             bool fuse_post, float* layer_in_out, xmx::Activation* bf_out) {
+        auto n = rmsnorm_and_quantize(compute, hc_width, streams, hc.norm, hc_fp,
+                                      nullptr, &nr_int_a, rows, deps, true, hidden,
+                                      fuse_post ? streams : nullptr,
+                                      fuse_post ? branch_out : nullptr,
+                                      fuse_post ? branch_scale : nullptr,
+                                      hc.inject, hc.inject ? hc_branch_partial : nullptr);
+        auto d = xmx::multiply_g128_dp4a_gemv(compute, rows, hc_lowrank, hc_width,
+                                              hc.down, hc_mid, nr_int_a, {n});
+        auto a = hc_silu_div_quant(compute, rows, hc_mid, nullptr, nr_int_b,
+                                   {d}, hc.inject ? hc_branch_partial : nullptr,
+                                   hc.inject ? branch_scale : nullptr);
+        return xmx::hc_up_pre_mix_quant(compute, xmx::Bits::i8, rows, hidden, hc_streams, hc_lowrank,
+                                        hc.up, hc_fp, layer_in_out, bf_out,
+                                        nr_int_b, nr_int_a, {a}, /*skip_quant=*/true);
+    }
+
     sycl::event run_hc(const HcWeights& hc, std::size_t rows, const Events& deps, bool fuse_post = false) {
-        auto n = rmsnorm_and_quantize(compute, hc_width, streams, hc.norm, hc_fp, hc_bf, nullptr, rows, deps,
+        const bool use_dp4a = (rows <= 4);
+        auto n = rmsnorm_and_quantize(compute, hc_width, streams, hc.norm, hc_fp,
+                                      use_dp4a ? nullptr : hc_bf,
+                                      use_dp4a ? &nr_int_a : nullptr, rows, deps,
                                       true, hidden,
                                       fuse_post ? streams : nullptr,
                                       fuse_post ? branch_out : nullptr,
                                       fuse_post ? branch_scale : nullptr);
-        auto d = xmx::multiply_bf16(compute, rows, hc_lowrank, hc_width, hc_bf, hc.down, hc_mid, {n});
+        auto d = matmul_i8(rows, hc_lowrank, hc_width, hc_bf, hc.down, hc_mid, {n}, nr_int_a, use_dp4a);
         auto c = hc_silu_div_bf16(compute, hc_mid, hc_mid_bf, rows * hc_lowrank, {d});
-        return xmx::multiply_bf16(compute, rows, hc_width, hc_lowrank, hc_mid_bf, hc.up, hc_delta, {c});
+        return matmul_i8(rows, hc_width, hc_lowrank, hc_mid_bf, hc.up, hc_delta, {c}, nr_int_a, false);
     }
 
     sycl::event append_qsa_batch(std::size_t sequence, std::size_t position, std::size_t rows,
@@ -316,14 +370,18 @@ struct MtpModule::Impl {
         if (!rows || rows > max_batch) {
             throw std::invalid_argument("MTP batch size exceeds allocated max_batch");
         }
+        const bool dp4a_emb = (rows <= 4);
+        const bool dp4a_hid = (rows * hc_streams <= 4);
         auto ne = rmsnorm_and_quantize(compute, hidden, token_embs_dev, pre_fc_norm_emb,
-                                       emb_norm_fp, emb_norm_bf, nullptr, rows, deps);
+                                       emb_norm_fp, dp4a_emb ? nullptr : emb_norm_bf,
+                                       dp4a_emb ? &nr_int_a : nullptr, rows, deps);
         // Qwen4ExpMTP: normalize 4-stream hidden [rows, hc_width] (per-stream group_size=hidden),
         // then project each of the 4 streams independently through fc_hidden [hidden, hidden].
         auto nh = rmsnorm_and_quantize(compute, hc_width, target_streams_dev, pre_fc_norm_hid,
-                                       hid_norm_fp, hid_norm_bf, nullptr, rows, deps, true, hidden);
-        auto fe = xmx::multiply_bf16(compute, rows, hidden, hidden, emb_norm_bf, fc_emb, emb_fc_out, {ne});
-        auto fh = xmx::multiply_bf16(compute, rows * hc_streams, hidden, hidden, hid_norm_bf, fc_hid, hid_fc_out, {nh});
+                                       hid_norm_fp, dp4a_hid ? nullptr : hid_norm_bf,
+                                       dp4a_hid ? &nr_int_b : nullptr, rows, deps, true, hidden);
+        auto fe = matmul_i8(rows, hidden, hidden, emb_norm_bf, fc_emb, emb_fc_out, {ne}, nr_int_a, dp4a_emb);
+        auto fh = matmul_i8(rows * hc_streams, hidden, hidden, hid_norm_bf, fc_hid, hid_fc_out, {nh}, nr_int_b, dp4a_hid);
 
         // Fuse projected token embedding [rows, hidden] + per-stream projected hidden [rows, 4, hidden] -> streams
         const float* ep = emb_fc_out;
@@ -340,14 +398,21 @@ struct MtpModule::Impl {
         });
 
         // MTP Layer 0 Attention Q/K/V + QSA KV cache append
-        auto hc_a = run_hc(hc_attn, rows, {init_streams});
-        auto pre_a = hc_pre_mix(compute, rows, hc_fp, hc_delta, hc_attn.inject, x, branch_scale, {hc_a}, x_bf);
-        auto pk = xmx::multiply_bf16(compute, rows, qsa_kv_width, hidden, x_bf, k_proj, k, {pre_a});
-        auto pv = xmx::multiply_bf16(compute, rows, qsa_kv_width, hidden, x_bf, v_proj, v, {pre_a});
-        auto pi = xmx::multiply_bf16(compute, rows, qsa_idx_qk_width, hidden, x_bf, idx_qk, idx_qk_out, {pre_a});
+        const bool dp4a_att = (rows <= 4);
+        sycl::event pre_a;
+        if (dp4a_att) {
+            pre_a = run_hc_fused(hc_attn, rows, {init_streams}, false, nullptr, x_bf);
+        } else {
+            auto hc_a = run_hc(hc_attn, rows, {init_streams});
+            pre_a = hc_pre_mix(compute, rows, hc_fp, hc_delta, hc_attn.inject, x, branch_scale, {hc_a}, x_bf);
+        }
+        auto att_in = dp4a_att ? xmx::prepare_integer(compute, rows, hidden, x_bf, nr_int_a, {pre_a}) : pre_a;
+        auto pk = matmul_i8(rows, qsa_kv_width, hidden, x_bf, k_proj, k, {att_in}, nr_int_a, dp4a_att);
+        auto pv = matmul_i8(rows, qsa_kv_width, hidden, x_bf, v_proj, v, {att_in}, nr_int_a, dp4a_att);
+        auto pi = matmul_i8(rows, qsa_idx_qk_width, hidden, x_bf, idx_qk, idx_qk_out, {att_in}, nr_int_a, dp4a_att);
         Events app_deps{pk, pv, pi};
         if (need_q) {
-            app_deps.push_back(xmx::multiply_bf16(compute, rows, qsa_q_gate_width, hidden, x_bf, q_proj, q_gate, {pre_a}));
+            app_deps.push_back(matmul_i8(rows, qsa_q_gate_width, hidden, x_bf, q_proj, q_gate, {att_in}, nr_int_a, dp4a_att));
         }
         return qsa_append_q8(compute, position, rows, need_q ? q_gate : nullptr, k, v, idx_qk_out,
                              q_norm, k_norm, idx_q_norm, idx_k_norm, caches[sequence], app_deps);
@@ -373,21 +438,33 @@ struct MtpModule::Impl {
         auto ctx = qsa_context_q8(compute, position + 1, 1, q_gate, caches[sequence],
                                   selected_blocks, sel_cnt, nullptr, att_bf, {sel_b},
                                   qsa_split_out, qsa_split_ms);
-        auto po = xmx::multiply_bf16(compute, 1, hidden, qsa_q_width, att_bf, o_proj, branch_out, {ctx});
+        auto po = matmul_i8(1, hidden, qsa_q_width, att_bf, o_proj, branch_out, {ctx}, nr_int_a, false);
 
-        // MTP Layer 0 MoE with fused hc_post_mix -> hc_mlp and hc_pre_mix -> x_bf
-        auto hc_m = run_hc(hc_mlp, 1, {po}, true);
-        auto pre_m = hc_pre_mix(compute, 1, hc_fp, hc_delta, hc_mlp.inject, x, branch_scale, {hc_m}, x_bf);
-        auto rlog = router_logits(compute, 1, hidden, x, router, logits, {pre_m});
+        // MTP Layer 0 MoE with fused hc_post_mix -> hc_mlp and hc_pre_mix -> x, x_bf
+        auto pre_m = run_hc_fused(hc_mlp, 1, {po}, true, x, x_bf);
+        auto rlog = router_logits(compute, 1, hidden, x, router, logits, {pre_m}, shared_gate, shared_gate_out);
         auto rsel = select_experts(compute, 1, logits, selection, {rlog});
-        auto sg = shared_gate_dot(compute, 1, hidden, x, shared_gate, shared_gate_out, {pre_m});
+        auto sg = rlog;
 
         auto bf16_exp = [](const std::array<std::uint32_t*, 3>& w) -> Expert {
             return {{xmx::Bits::bf16, w[0]}, {xmx::Bits::bf16, w[1]}, {xmx::Bits::bf16, w[2]}};
         };
         float* shared_out = expert_out + routes * hidden;
-        Events ffn_done{expert_ffn(compute, bf16_exp(shared), 1, hidden, shared_intermediate,
-                                   x_bf, exp_scratch[routes], shared_out, {pre_m}, xmx::Dot::bf16)};
+        auto sh_in = xmx::prepare_integer(compute, 1, hidden, x_bf, nr_int_a, {pre_m});
+        auto sh_g = matmul_i8(1, shared_intermediate, hidden, x_bf, shared[0], exp_scratch[routes].gate, {sh_in}, nr_int_a, true);
+        auto sh_u = matmul_i8(1, shared_intermediate, hidden, x_bf, shared[1], exp_scratch[routes].up, {sh_in}, nr_int_a, true);
+        const float* g_ptr = exp_scratch[routes].gate;
+        const float* u_ptr = exp_scratch[routes].up;
+        xmx::Activation* m_bf = exp_scratch[routes].inner;
+        auto sh_act = compute.submit([&](sycl::handler& h) {
+            h.depends_on({sh_g, sh_u});
+            h.parallel_for(sycl::range<1>(shared_intermediate), [=](sycl::id<1> idx) {
+                const auto i = idx[0];
+                const float gv = g_ptr[i];
+                m_bf[i] = xmx::Activation((gv / (1.0f + sycl::exp(-gv))) * u_ptr[i]);
+            });
+        });
+        Events ffn_done{matmul_i8(1, hidden, shared_intermediate, m_bf, shared[2], shared_out, {sh_act}, nr_int_b, false)};
 
         if (quant_experts) {
             const Selection* sel_ptr = selection;
@@ -426,8 +503,7 @@ struct MtpModule::Impl {
         ffn_done.push_back(sg);
         auto comb = combine_experts(compute, 1, hidden, selection, expert_out,
                                     shared_out, shared_gate_out, branch_out, ffn_done);
-        auto hc_f = run_hc(hc_final, 1, {comb}, true);
-        return hc_final_collapse(compute, 1, hc_fp, hc_delta, output_hidden_out, {hc_f});
+        return run_hc_fused(hc_final, 1, {comb}, true, output_hidden_out, nullptr);
     }
 };
 

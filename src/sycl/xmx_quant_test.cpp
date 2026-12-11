@@ -1082,6 +1082,39 @@ int main(int argc, char** argv) {
                 sycl::free(swiglu_jobs, queue);
                 sycl::free(down_jobs, queue);
             }
+            // Test & bench multiply_xve_gemv_argmax (ESIMD dp4a vs reference XVE GEMV)
+            for (auto bits : {xmx::Bits::i8, xmx::Bits::i4}) {
+                const std::size_t out_n = 4096, in_k = 2048, rows_m = 2;
+                std::vector<float> wf(out_n * in_k);
+                for (std::size_t i = 0; i < wf.size(); ++i) wf[i] = std::sin(static_cast<float>(i) * 0.013f);
+                auto packed = xmx::pack_weights(wf, out_n, in_k, bits);
+                auto* w_dev = sycl::aligned_alloc_device<std::uint32_t>(64, packed.words.size(), queue);
+                queue.memcpy(w_dev, packed.words.data(), packed.words.size() * sizeof(std::uint32_t)).wait_and_throw();
+                std::vector<xmx::Activation> ah(rows_m * in_k);
+                for (std::size_t i = 0; i < ah.size(); ++i) ah[i] = xmx::Activation(std::cos(static_cast<float>(i) * 0.007f));
+                auto* a_dev = sycl::aligned_alloc_device<xmx::Activation>(64, ah.size(), queue);
+                queue.memcpy(a_dev, ah.data(), ah.size() * sizeof(xmx::Activation)).wait_and_throw();
+                auto* ref_out = sycl::aligned_alloc_device<float>(64, rows_m * out_n, queue);
+                auto* out_ids = sycl::aligned_alloc_device<std::uint32_t>(64, rows_m, queue);
+                auto* scr_v = sycl::aligned_alloc_device<float>(64, rows_m * 4096, queue);
+                auto* scr_i = sycl::aligned_alloc_device<std::uint32_t>(64, rows_m * 4096, queue);
+                xmx::multiply_xve_gemv(queue, bits, rows_m, out_n, in_k, a_dev, w_dev, ref_out).wait_and_throw();
+                xmx::multiply_xve_gemv_argmax(queue, bits, rows_m, out_n, in_k, a_dev, w_dev, out_ids, scr_v, scr_i).wait_and_throw();
+                std::vector<float> ref_h(rows_m * out_n);
+                std::vector<std::uint32_t> ids_h(rows_m);
+                queue.memcpy(ref_h.data(), ref_out, ref_h.size() * sizeof(float)).wait_and_throw();
+                queue.memcpy(ids_h.data(), out_ids, ids_h.size() * sizeof(std::uint32_t)).wait_and_throw();
+                for (std::size_t r = 0; r < rows_m; ++r) {
+                    std::size_t best = 0;
+                    for (std::size_t j = 1; j < out_n; ++j) if (ref_h[r * out_n + j] > ref_h[r * out_n + best]) best = j;
+                    std::cout << "argmax bits=" << static_cast<unsigned>(bits) << " r=" << r
+                              << " got=" << ids_h[r] << " ref=" << best
+                              << " val_got=" << (ids_h[r] < out_n ? ref_h[r * out_n + ids_h[r]] : -999.0f)
+                              << " val_ref=" << ref_h[r * out_n + best] << '\n';
+                }
+                sycl::free(w_dev, queue); sycl::free(a_dev, queue); sycl::free(ref_out, queue);
+                sycl::free(out_ids, queue); sycl::free(scr_v, queue); sycl::free(scr_i, queue);
+            }
             return 0;
         }
         shared_integer_input(queue, xmx::Dot::integer);

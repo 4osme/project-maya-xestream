@@ -78,7 +78,8 @@ sycl::event rmsnorm_and_quantize(sycl::queue& queue, std::size_t width, const fl
                                  const float* post_branch_out = nullptr,
                                  const float* post_branch_scale = nullptr,
                                  const float* inject_w = nullptr,
-                                 float* branch_partial = nullptr);
+                                 float* branch_partial = nullptr,
+                                 xmx::Activation* streams_bf = nullptr);
 
 sycl::event cast_fp32_to_bf16(sycl::queue& queue, const float* src, xmx::Activation* dst,
                               std::size_t count, const Events& deps = {});
@@ -288,7 +289,9 @@ struct Selection {
 
 sycl::event router_logits(sycl::queue& queue, std::size_t tokens, std::size_t input_width,
                           const float* input, const float* weights, float* logits,
-                          const Events& deps = {});
+                          const Events& deps = {},
+                          const float* shared_gate_w = nullptr,
+                          float* shared_gate_out = nullptr);
 sycl::event select_experts(sycl::queue& queue, std::size_t tokens, const float* logits,
                            Selection* selection, const Events& deps = {});
 sycl::event shared_gate_dot(sycl::queue& queue, std::size_t tokens, std::size_t width,

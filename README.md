@@ -1,44 +1,54 @@
-# Project Maya — Intel Arc Battlemage Native XMX Fork (`intel-arc-xmx`)
+# Project Maya — Intel Arc Battlemage Native `XeStream` Fork (`intel-arc-xmx`)
 
-This repository is a specialized fork of [mw00/project-maya](https://github.com/mw00/project-maya) tuned specifically for **Intel Arc Battlemage (Xe2)** GPUs — **Arc Pro B70 (32GB, `bmg-g31`)** and **Arc B580 (12GB, `bmg-g21`)** — running **Qwen4-35B-A3B** (35B MoE, 3B active, 1M context, Vision + MTP + N-gram PLE) through a native **SYCL / ESIMD XMX integer DPAS** inference engine (`maya-qwen4-sycl`).
+This repository is a specialized fork of [mw00/project-maya](https://github.com/mw00/project-maya) tuned specifically for **Intel Arc Battlemage (Xe2)** GPUs — **Arc Pro B70 (32GB, `bmg-g31`)** and **Arc B580 (12GB, `bmg-g21`)** — running **Qwen4-35B-A3B** (35B MoE, 3B active, 1M context, Vision + MTP + N-gram PLE) through the native **`XeStream`** SYCL / ESIMD XMX integer DPAS + BF16 residual-stream inference engine (`maya-qwen4-sycl`).
 
 > **Upstream Documentation**: All upstream `project-maya` features (GGUF engine, WebUI, CUDA/HIP/Metal backends, and standard OpenAI server) are preserved unchanged on top of upstream v1.2.1. See [README_UPSTREAM.md](./README_UPSTREAM.md) for upstream documentation.
 
 ---
 
-## Pre-Packed HuggingFace Models (`4osme`)
+## `XeStream` Quantization Series (`LINGPACK 2` / `xmx-hadamard-v2`)
 
-Pre-packed native Xe2 XMX weight packs (including BF16 Vision, PLE N-gram table, calibrated `hot_experts.json`, and self-contained `mtp_bf16` / `mtp_w8` / `mtp_w4` sidecars):
+Native Xe2 Per-Channel Hadamard (`xmx-hadamard-v2`) weight packs (including BF16 Vision, PLE N-gram table, calibrated `hot_experts.json`, and self-contained `mtp_bf16` / `mtp_w8` / `mtp_w4` sidecars):
 
-| Model Pack | Quantization | Weight Size | 4-Bench Quality (vs W8A8) | Target Hardware | HuggingFace |
-| :--- | :--- | :---: | :---: | :--- | :--- |
-| **W8A8** | All 35B INT8 (Near-Lossless) | 34 GiB | **84.89%** (100% baseline) | 2GPU B70+B580 (128K ctx) / B70×2 (1M ctx) | [4osme/qwen4-35b-a3b-xmx-w8a8](https://huggingface.co/4osme/qwen4-35b-a3b-xmx-w8a8) |
-| **W4W8A8** | Top-25% Hot Experts INT8 / 75% INT4 / Non-Routed INT8 | 23 GiB | **84.07%** (**99.03%**) | 2GPU B70+B580 (**1M ctx**) / B580 12GB RAM offload | [4osme/qwen4-35b-a3b-xmx-w4w8a8](https://huggingface.co/4osme/qwen4-35b-a3b-xmx-w4w8a8) |
-| **W4A8** | All Routed Experts INT4 (MSE-clipped) / Non-Routed INT8 | 19 GiB | **83.50%** (**98.36%**) | Single B70 32GB (**512K ctx**) / Single B580 12GB RAM offload | [4osme/qwen4-35b-a3b-xmx-w4a8](https://huggingface.co/4osme/qwen4-35b-a3b-xmx-w4a8) |
+| Model Pack | Quantization | Weight Size (`weights.bin`) | AIME25 (`avg@10`) | 4-Bench (1,470Q) | Target Hardware |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **`XeStream-M`** *(Primary)* | All Routed INT4 / All Non-Routed INT8 (`--mse-clip`) | **17.86 GiB** | **95.33%** *(100.0% of Base)* | **84.42%** | **Recommended default** — Single B70 32GB, B580 12GB CPUMoE, 2GPU B70+B580 |
+| **`XeStream-S`** *(Tuning)* | All Routed INT4 + GDN `qkv/z/o` & Shared INT4 / QSA, HC, Head INT8 (`--selective-nr-w4 --mse-clip`) | **17.33 GiB** | **91.00%** *(uncalibrated)* | **83.50%** | Max throughput tier (Hadamard GPTQ calibration in progress) |
+| **`XeStream-L`** | Top-25% Hot Experts INT8 / 75% INT4 / All Non-Routed INT8 (`--hot-per-layer 64 --mse-clip`) | **21.61 GiB** | *TBD* | **84.04%** | 2GPU B70+B580 (**1M ctx**) / Single B70 32GB |
+
+*(Legacy `LINGPACK 1` packs — [w8a8](https://huggingface.co/4osme/qwen4-35b-a3b-xmx-w8a8), [w4w8a8](https://huggingface.co/4osme/qwen4-35b-a3b-xmx-w4w8a8), [w4a8](https://huggingface.co/4osme/qwen4-35b-a3b-xmx-w4a8) — remain 100% backward compatible.)*
+
+### AIME25 Quality Retention (ISTA-DASLab Protocol, `reasoning_effort=xhigh`, `avg@10`)
+
+![AIME25 Comparison](./docs/xestream_m_vs_base_aime25.svg)
+
+- **`XeStream-M` (`17.86 GiB`)** achieves **95.33% (`286/300`)** on AIME25 under the exact ISTA-DASLab protocol (`temperature=1.0`, `top_p=1.0`, `max_new_tokens=128000`, `xhigh`, with updated 1207 MTP `w4 s2`), matching the **Base BF16 (`69.06 GB`, `95.33%`)** score with **0/290** length cutoffs across 29 of 30 problems (only 4/10 cutoffs on the canonical hardest problem, AIME I #15).
+- **`XeStream-S` (`17.33 GiB`, uncalibrated RTN)** scores **91.00% (`273/300`)** due to longer thinking / 128K cutoffs (`12/300`) introduced by quantizing GDN and Shared Expert projections to INT4 without calibration; Hadamard-space GPTQ (`tools/qwen4_sycl_pack.py --hessian-dir`) is now implemented to calibrate `XeStream-S` without changing the runtime format.
 
 ---
 
-## Optimization Architecture (Why This Fork Is Fast on Battlemage)
+## `XeStream` Optimization Architecture (Why This Fork Is Fast on Battlemage)
 
-Unlike generic SYCL/GGUF paths that dequantize weights to FP16 in shared memory and use FP16 matrix instructions, `maya-qwen4-sycl` (`src/sycl/`) targets Xe2 hardware directly:
+Unlike generic SYCL/GGUF paths that dequantize weights to FP16 in shared memory and use FP16 matrix instructions, `maya-qwen4-sycl` (`src/sycl/`) adapts each execution path directly to Xe2 hardware:
 
-1. **Native Xe2 ESIMD XMX Subbyte Integer DPAS (`src/sycl/xmx_quant.cpp`)**
-   - Uses hardware `s8 × s4 → s32`, `s8 × s8 → s32` (and `s8 × s2 → s32`) DPAS instructions directly on packed tile layouts (`tile_n=16, group_k=128`) with 64×128 SLM cooperative tiling and auto-large-GRF mode (`-ze-intel-enable-auto-large-GRF-mode`).
-   - **AOT-compiled** via `intel-ocloc` directly for `bmg-g21` (B580) and `bmg-g31` (B70) during container build, eliminating JIT compilation overhead at startup.
-2. **Kernel Fusion Across the Qwen4-35B-A3B Graph (`src/sycl/qwen4_ops.cpp`)**
-   - **Fused Gate + Up + SwiGLU + Dynamic Int8 Quantization** for MoE experts, feeding directly into Down projection without intermediate FP32 VRAM round-trips.
-   - **Fused Hyper-Connection (HC) Epilogue**: merges `hc_up + pre_mix + int8 quantization` in a single kernel.
-   - **Chunked WY ESIMD XMX Gated DeltaNet (GDN)** for the 30 linear-attention layers, and **8-row SLM Cooperative ESIMD XMX QSA** + parallel GPU exact Top-512 block selection for 1M-context Sparse Attention (10 layers).
-3. **Zero-D2H GPU Routing & Multi-Step Quantized MTP (`src/sycl/qwen4_mtp.cpp`)**
-   - Decode-time MoE routing builds expert dispatch descriptors directly in GPU USM (zero host synchronization).
-   - Multi-step speculative decoding (`--mtp-steps 1..3`) with selectable BF16, **W8** (`-744 MiB`, identical acceptance), or **W4** (`-1,128 MiB`) MTP sidecars using zero-D2H GPU-routed XMX experts.
+1. **Per-Channel Hadamard + Native Xe2 ESIMD XMX Integer DPAS (`src/sycl/xmx_quant.cpp`)**
+   - Applies offline Walsh-Hadamard rotation (`H_512 / H_2048 / H_4096`) with group-less per-channel quantization (`LINGPACK 2`), allowing Prefill `s8 × s4 → s32` / `s8 × s8 → s32` XMX DPAS loops to run uninterrupted in INT32 across the full K dimension with 64×256 SLM cooperative tiling (`K_UNROLL=2`) and auto-large-GRF mode.
+   - Decode ($M \le 4$) switches to **ESIMD `dp4a` + 256B LSC block-load GEMV** (`multi4` single-launch attention projections, fused `shared_expert` Gate+Up+SwiGLU, fused `lm_head` argmax, and 4-stream parallel HC `dp4a`), saturating Battlemage GDDR6 bandwidth.
+   - **AOT-compiled** via `intel-ocloc` directly for `bmg-g21` (B580) and `bmg-g31` (B70), eliminating JIT compilation overhead at startup.
+2. **BF16 Residual Stream & Kernel Fusion (`src/sycl/qwen4_ops.cpp`, `src/sycl/qwen4_engine.cpp`)**
+   - **BF16 Residual Stream (`rows >= 64`)**: keeps the 4-stream Hyper-Connection residual state in native BF16 during single-GPU Prefill with FP32 accumulation inside RMSNorm/HC mix, halving HC residual DRAM traffic with zero accuracy loss on 1,470-question eval.
+   - **Fused Hyper-Connection (HC) Epilogue**: 2-N-tile (`NR=2`, 64B cache-line aligned) `hc_up + pre_mix` and 256B LSC `hc_post + rmsnorm + quantize`.
+   - **100% GPU-Side Prefill MoE Routing & Fused Decode MoE**: flat 64-row tile planning and 2-level SLM/global atomic scatter on GPU (zero D2H stall) for Prefill; fused `router + shared_gate_dot`, fused `select_experts + build_multi`, and merged routed+shared FWHT quantization for Decode.
+   - **Chunked WY ESIMD XMX Gated DeltaNet (GDN)** (paired K/Q-head `wy_prep` with 2×2 block 16×16 FP32 inversion + SLM `b_tile`-cached 2-thread recurrence) for the 30 linear-attention layers, and **8-row SLM Cooperative ESIMD XMX QSA** + parallel GPU exact Top-512 block selection for 1M-context Sparse Attention (10 layers).
+3. **Multi-Step Quantized MTP (`src/sycl/qwen4_mtp.cpp`)**
+   - Multi-step speculative decoding (`--mtp-steps 1..3`) with selectable BF16, **W8**, or **W4** (`620 MiB`) MTP sidecars using zero-D2H GPU-routed ESIMD `dp4a` experts, `run_hc_fused`, and draft-only on-GPU INT4 `lm_head` (target verification stays INT8 lossless).
 4. **Multi-GPU LayerSplit & BF16 Boundary Compression (`src/sycl/qwen4_engine.cpp`)**
-   - Contiguous layer splitting (`--layers-per-gpu 34,6` or `31,9`) across heterogeneous Battlemage GPUs (e.g., B70 32GB + B580 12GB) over Level Zero PCIe peer access, compressing prefill boundary activations FP32→BF16 (halving PCIe transfer bytes with zero extra VRAM).
+   - Contiguous layer splitting (`--layers-per-gpu 28,12` / `34,6`) across heterogeneous Battlemage GPUs (e.g., B70 32GB + B580 12GB) over Level Zero PCIe peer access, compressing prefill boundary activations FP32→BF16 (halving PCIe transfer bytes with zero extra VRAM).
 5. **N-gram PLE SSD Streaming & DRAM `mmap` (`--ple-ram`)**
    - Streams the 39 GB BF16 N-gram embedding table (`ple_ngram.bin`) on demand via multi-threaded `pread` from NVMe SSD, or maps it directly into host DRAM (`--ple-ram`, zero syscalls) on high-RAM hosts.
-6. **12GB GPU RAM Offload + CPU AVX-VNNI Auto Cost Model (`src/sycl/cpu_cold_moe.cpp`)**
+6. **12GB GPU RAM Offload + Hybrid CPU AVX-VNNI (`src/sycl/cpu_cold_moe.cpp`)**
    - Auto-loads `hot_experts.json` to pin hot experts in VRAM and automatically reserves VRAM headroom for Vision/MTP/runtime.
-   - On startup, `--cpu-cold-experts auto` benchmarks PCIe H2D bandwidth vs multi-threaded **CPU AVX-VNNI (`vpdpbusd`)** throughput on packed INT4/INT8 experts. On narrow-PCIe GPUs (e.g., B580 Gen4 x4), Decode cold experts execute concurrently on CPU AVX-VNNI (sending only 8 KB results to GPU, **3–4× faster**) while Prefill streams to GPU XMX; on fast PCIe (B70 Gen5 x16), it automatically selects GPU DMA.
+   - Supports **Per-Channel Hadamard AVX2 FWHT + AVX-VNNI (`vpdpbusd`)** for both **Decode** (3.5–3.9× speedup on narrow-PCIe B580 Gen4 x4) and **Hybrid Prefill** (4-row AVX-VNNI GEMM running light cold experts concurrently on CPU while GPU processes Hot + heavy Cold experts, cutting PCIe DMA by ~40% and lifting B580 Prefill by +32%).
 
 ---
 
@@ -70,7 +80,7 @@ Unlike generic SYCL/GGUF paths that dequantize weights to FP16 in shared memory 
 
 ### `serve/qwen4_sycl_server.py` (OpenAI-Compatible API Wrapper)
 
-Wraps `maya-qwen4-sycl --eval-stdin` with `/v1/models`, `/v1/chat/completions` (SSE streaming, `n>=1`, full Qwen4 `reasoning_effort`: `xhigh` / `high` / `low` / `off` + `<think>` separation into `reasoning_content`), and `/v1/completions`.
+Wraps `maya-qwen4-sycl --eval-stdin` with `/v1/models`, `/v1/chat/completions` (SSE streaming, `n>=1`, full Qwen4 `reasoning_effort`: `xhigh` / `high` / `low` / `off`, `<think>` separation into `reasoning_content`, and optional `--thinking-temperature` dual-temperature decoding), and `/v1/completions`.
 
 ---
 
@@ -83,15 +93,18 @@ Wraps `maya-qwen4-sycl --eval-stdin` with `/v1/models`, `/v1/chat/completions` (
 - **RAM**: DDR5 6800 MT/s 96GB
 - **Storage**: NVMe Gen4 SSD 1TB
 
-### Measured Throughput (Vision Encoder BF16 Enabled)
+### Measured Throughput (Vision Encoder BF16 Enabled, Full AOT `build-sycl`)
 
-| Configuration | Model | Context | MTP | Prefill (tok/s) | Decode (tok/s) |
-| :--- | :--- | :---: | :--- | :---: | :---: |
-| **B70 Single GPU** + `--ple-ram` | W4A8 | **512K** | `w8` (K=2) / `w4` (K=3) | **4,912.3** (4K) | **102.9** (4K) / **144.7** (Chat) |
-| **2GPU B70+B580 (`34,6`)** + `--ple-ram` | W4W8A8 | **1M** | `w4` (K=2 / K=3) | **4,103.9** (4K) | **118.9** (4K) / **137.1** (Chat) |
-| **2GPU B70+B580 (`31,9`)** + `--ple-ram` | W8A8 | **128K** | `w8` (K=2 / K=3) | **3,732.7** (4K) | **109.6** (4K) / **134.1** (Chat) |
-| **B580 12GB Single** + RAM offload (`auto` AVX-VNNI) | W4A8 | **32K** | `w4` (K=2) | **441.2** (256-tok) | **81.4** (Chat) / **56.6** (`--no-mtp`) |
-| **B580 12GB Single** + RAM offload (`auto` AVX-VNNI) | W4W8A8 | **32K** | `w4` (K=2) | **281.9** (256-tok) | **67.9** (Chat) / **48.3** (256-tok) |
+| Model Name | GPU Name | Option | Model Size (GiB) | 2K Prefill (tok/s) | 4K Prefill (tok/s) | Serial 0K Dec (tok/s) | Serial 8K Dec (tok/s) | MTP Dec (`w4` s1 / s2 / s3; `w8` s1 / s2 / s3) |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`XeStream-S`** | Arc Pro B70 32GB | `--gpus 0 --ple-ram` | **17.33** | **6,413.2** | **8,037.8** | **135.1** | **110.2** | `w4`: **202.5** / **220.8** / 181.7; `w8`: **202.2** / **229.7** / 46.6 |
+| **`XeStream-S`** | Arc B580 12GB (CPUMoE) | `--gpus 1 --allow-ram-offload --cpu-cold-experts auto` | **17.33** | **1,857.7** | **2,524.4** | **67.8** | **59.8** | `w4`: **96.2** / **103.0** / 11.1; `w8`: **93.7** / **94.6** / 12.7 |
+| **`XeStream-M`** | Arc Pro B70 32GB | `--gpus 0 --ple-ram` | **17.86** | **6,206.5** | **7,826.4** | **111.3** *(127.8 short)* | **105.9** | `w4`: **139.8** / **192.8** / 136.2; `w8`: **137.4** / **151.4** / **176.6** |
+| **`XeStream-M`** | Arc B580 12GB (CPUMoE) | `--gpus 1 --allow-ram-offload --cpu-cold-experts auto` | **17.86** | **1,436.3** | **1,991.5** | **59.8** | **51.5** | `w4`: **84.0** / **85.5** / 27.1; `w8`: **80.2** / **73.5** |
+| **`XeStream-L`** | Arc Pro B70 32GB | `--gpus 0 --ple-ram` | **21.61** | **5,981.6** | **7,491.2** | **120.2** | **100.3** | `w4`: **179.7** / **187.3** / 10.7; `w8`: **179.3** / **205.3** / 49.1 |
+| **`XeStream-L`** | Arc B580 12GB (CPUMoE) | `--gpus 1 --allow-ram-offload --cpu-cold-experts auto` | **21.61** | **1,401.5** | **2,001.9** | **53.2** | **47.9** | `w4`: **73.6** / **80.4** / 63.8; `w8`: **72.5** / 23.8 / 70.0 |
+
+*(Notes: Model Size is `weights.bin` on disk; Vision BF16 sidecar (`860.5 MiB`) is loaded in all runs. `4K Prefill` uses `--prefill-batch 4096` (8K prompt on B70, 4K prompt on B580). `--mtp-steps 2` is the recommended speculative setting across all packs and GPUs.)*
 
 ---
 
@@ -115,11 +128,11 @@ podman build \
 podman run --rm \
   --device /dev/dri \
   -e ONEAPI_DEVICE_SELECTOR=level_zero:gpu \
-  -v /models/qwen4-35b-a3b-xmx-w4w8a8:/pack:ro \
+  -v /models/qwen4-35b-xestream-m:/pack:ro \
   localhost/maya-arc-xmx:latest \
   /opt/maya/build/maya-qwen4-sycl \
-    --pack /pack --gpus 0,1 --layers-per-gpu 34,6 \
-    --context 1048576 --prefill-batch 2048 \
+    --pack /pack --gpus 0 --ple-ram \
+    --context 16384 --prefill-batch 4096 \
     --xmx-dot subbyte --mtp --mtp-quant w4 --mtp-steps 2 \
     --tokens 151644,872,198,3838,374,279,6722,315,7459,30,151645,198,151644,77091,198 \
     --generate 64
@@ -148,8 +161,8 @@ services:
       ONEAPI_DEVICE_SELECTOR: "level_zero:gpu"
       MAYA_PLE_THREADS: "16"
     volumes:
-      # Mount your chosen pack (w4a8 / w4w8a8 / w8a8) read-only
-      - /models/qwen4-35b-a3b-xmx-w4w8a8:/pack:ro
+      # Mount your chosen XeStream pack (xestream-s / xestream-m / xestream-l) read-only
+      - /models/qwen4-35b-xestream-l:/pack:ro
       - ./serve:/opt/maya/serve:ro
     # Example: run OpenAI-compatible server (requires python3 + tiktoken in container or host)
     command:
@@ -159,11 +172,11 @@ services:
       - --gpus
       - "0,1"
       - --layers-per-gpu
-      - "34,6"
+      - "28,12"
       - --context
       - "1048576"
       - --prefill-batch
-      - "2048"
+      - "4096"
       - --xmx-dot
       - subbyte
       - --mtp
@@ -178,13 +191,13 @@ services:
 To expose the OpenAI-compatible HTTP endpoint from the host (using your host Python environment with `tiktoken`) backed by the AOT container:
 ```bash
 python3 serve/qwen4_sycl_server.py \
-  --pack /models/qwen4-35b-a3b-xmx-w4w8a8 \
-  --model-name qwen4-35b-a3b-w4w8a8 \
+  --pack /models/qwen4-35b-xestream-m \
+  --model-name qwen4-35b-a3b-xestream-m \
   --host 0.0.0.0 --port 8080 \
-  --context 1048576 --prefill-batch 2048 \
+  --context 16384 --prefill-batch 4096 \
   --default-reasoning-effort xhigh \
-  --device-selector level_zero:gpu \
+  --device-selector level_zero:0 \
   --podman-image localhost/maya-arc-xmx:latest \
   --binary /opt/maya/build/maya-qwen4-sycl \
-  --extra-args "--gpus 0,1 --layers-per-gpu 34,6 --ple-ram --mtp --mtp-quant w4 --mtp-steps 2"
+  --extra-args "--gpus 0 --ple-ram --mtp --mtp-quant w4 --mtp-steps 2"
 ```

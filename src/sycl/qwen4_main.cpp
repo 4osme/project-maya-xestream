@@ -207,6 +207,7 @@ int main(int argc, char** argv) try {
             for (auto& v : settings.vram_bytes) v *= mib;
         }
         else if (arg == "--ple-path") settings.ple_path = val;
+        else if (arg == "--capture-calibration") settings.capture_calibration = val;
         else if (arg == "--host-mib") settings.host_bytes = number(val) * mib;
         else if (arg == "--hot-profile") settings.hot_profile = val;
         else if (arg == "--hot-per-layer") settings.hot_per_layer = number(val);
