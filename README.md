@@ -18,18 +18,18 @@ Native Xe2 Per-Channel Hadamard (`xmx-hadamard-v2`) weight packs (including BF16
 
 *(Legacy `LINGPACK 1` packs — [w8a8](https://huggingface.co/4osme/qwen4-35b-a3b-xmx-w8a8), [w4w8a8](https://huggingface.co/4osme/qwen4-35b-a3b-xmx-w4w8a8), [w4a8](https://huggingface.co/4osme/qwen4-35b-a3b-xmx-w4a8) — remain 100% backward compatible.)*
 
-### AIME25 Quality Retention (ISTA-DASLab Protocol, `reasoning_effort=xhigh`, `avg@10`)
+### AIME25 Quality Retention (`reasoning_effort=xhigh`, `avg@10`)
 
-![AIME25 Comparison](./docs/xestream_m_vs_base_aime25.svg)
+![AIME25 Quality Retention](./docs/xestream_m_vs_base_aime25.svg)
 
-- **`XeStream-M` (`17.86 GiB`)** achieves **95.33% (`286/300`)** on AIME25 under the exact ISTA-DASLab protocol (`temperature=1.0`, `top_p=1.0`, `max_new_tokens=128000`, `xhigh`, with updated 1207 MTP `w4 s2`), matching the **Base BF16 (`69.06 GB`, `95.33%`)** score with **0/290** length cutoffs across 29 of 30 problems (only 4/10 cutoffs on the canonical hardest problem, AIME I #15).
+- **`XeStream-M` (`17.86 GiB`)** achieves **95.33% (`286/300`)** on AIME25 (`temperature=1.0`, `top_p=1.0`, `max_new_tokens=128000`, `xhigh`, with updated 1207 MTP `w4 s2`), matching the **Base BF16 (`69.06 GB`, `95.33%`)** score with **0/290** length cutoffs across 29 of 30 problems (only 4/10 cutoffs on AIME I #15).
 - **`XeStream-S` (`17.33 GiB`, uncalibrated RTN)** scores **91.00% (`273/300`)** due to longer thinking / 128K cutoffs (`12/300`) introduced by quantizing GDN and Shared Expert projections to INT4 without calibration; Hadamard-space GPTQ (`tools/qwen4_sycl_pack.py --hessian-dir`) is now implemented to calibrate `XeStream-S` without changing the runtime format.
 
 ---
 
-## `XeStream` Optimization Architecture (Why This Fork Is Fast on Battlemage)
+## `XeStream` Optimization Architecture
 
-Unlike generic SYCL/GGUF paths that dequantize weights to FP16 in shared memory and use FP16 matrix instructions, `maya-qwen4-sycl` (`src/sycl/`) adapts each execution path directly to Xe2 hardware:
+`maya-qwen4-sycl` (`src/sycl/`) maps each execution path directly to Intel Arc Battlemage (Xe2) hardware:
 
 1. **Per-Channel Hadamard + Native Xe2 ESIMD XMX Integer DPAS (`src/sycl/xmx_quant.cpp`)**
    - Applies offline Walsh-Hadamard rotation (`H_512 / H_2048 / H_4096`) with group-less per-channel quantization (`LINGPACK 2`), allowing Prefill `s8 × s4 → s32` / `s8 × s8 → s32` XMX DPAS loops to run uninterrupted in INT32 across the full K dimension with 64×256 SLM cooperative tiling (`K_UNROLL=2`) and auto-large-GRF mode.
