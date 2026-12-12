@@ -19,7 +19,7 @@ public:
     MtpModule(sycl::queue& compute_q, sycl::queue& copy_q,
               const std::filesystem::path& pack_dir, std::size_t context,
               std::size_t sequences, std::size_t max_batch = 128,
-              const std::string& quant_mode = "bf16");
+              const std::string& quant_mode = "bf16", std::uint8_t kv_bits = 8);
     ~MtpModule();
     MtpModule(const MtpModule&) = delete;
     MtpModule& operator=(const MtpModule&) = delete;

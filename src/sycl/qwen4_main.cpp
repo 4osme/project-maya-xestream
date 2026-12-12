@@ -139,6 +139,8 @@ void help() {
         "  --mtp-steps N           MTP speculative draft steps per verify, 1-3 (default: 2)\n"
         "  --boundary-fp32         disable BF16 compression on multi-GPU prefill boundary transfers\n"
         "  --no-vision             disable loading vision_bf16 sidecar\n"
+        "  --kv-quant MODE         QSA KV cache precision: i8 (default) or i4 (50% KV VRAM)\n"
+        "  --emb-host              keep INT8 embedding table (~500 MiB) in host RAM\n"
         "  --qsa-fp32-prefill      use FP32 reference prefill QSA (decode unchanged)\n"
         "  --gdn-fp32-prefill      use FP32 scalar prefill GDN (decode unchanged)\n"
         "  --no-fused-hc           disable fused HC up + pre-mix epilogue (A/B validation)\n"
@@ -185,6 +187,7 @@ int main(int argc, char** argv) try {
         if (arg == "--trace-mtp") { settings.trace_mtp = true; continue; }
         if (arg == "--profile") { settings.profile = true; continue; }
         if (arg == "--no-vision") { settings.enable_vision = false; continue; }
+        if (arg == "--emb-host") { settings.emb_host = true; continue; }
         if (arg == "--mixed-projections") { settings.mixed_projections = true; continue; }
         if (arg == "--allow-ram-offload") { settings.allow_ram_offload = true; continue; }
         if (arg == "--no-ragged-experts") { settings.ragged_experts = false; continue; }
@@ -193,6 +196,11 @@ int main(int argc, char** argv) try {
         const std::string_view val(argv[++i]);
         if (arg == "--pack") pack = val;
         else if (arg == "--mtp-quant") settings.mtp_quant = std::string(val);
+        else if (arg == "--kv-quant") {
+            if (val == "i8" || val == "q8" || val == "8") settings.kv_bits = 8;
+            else if (val == "i4" || val == "q4" || val == "4") settings.kv_bits = 4;
+            else throw std::invalid_argument("--kv-quant must be i8 or i4");
+        }
         else if (arg == "--cpu-cold-experts") settings.cpu_cold_experts = std::string(val);
         else if (arg == "--mtp-steps") {
             const auto v = number(val);

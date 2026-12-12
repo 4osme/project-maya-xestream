@@ -188,12 +188,13 @@ sycl::event gdn_chunk(sycl::queue& queue, GdnArgs args, std::size_t rows, const 
 // QSA Q8_0 KV Cache + Indexer (1M context ~10.2GB VRAM across 10 QSA layers)
 struct QsaCache {
     std::int8_t* k_i8{};        // [context, 2, 256]
-    float* k_scale{};           // [context, 2]
+    sycl::half* k_scale{};      // [context, 2]
     std::int8_t* v_i8{};        // [context, 2, 256]
-    float* v_scale{};           // [context, 2]
+    sycl::half* v_scale{};      // [context, 2]
     std::int8_t* idx_k_i8{};    // [context / 4 + 1, 128] (4-token block compressed indexer key)
     float* idx_k_scale{};       // [context / 4 + 1]
     float* idx_k_accum{};       // [4, 128] (staging ring for current incomplete 4-token block)
+    std::uint8_t kv_bits = 8;   // 8 = Q8_0 (256 B/head), 4 = Q4_0 packed nibbles (128 B/head)
 };
 
 // Applies q_norm/k_norm + partial RoPE (64/256), quantizes K/V to Q8_0 cache,

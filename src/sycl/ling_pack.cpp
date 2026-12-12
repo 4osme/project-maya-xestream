@@ -71,6 +71,7 @@ Pack::Pack(const std::filesystem::path& root, Kind kind) {
             if (key == "format") format_name_ = val;
             else if (key == "expert_quant") expert_per_channel_ = (val == "per_channel");
             else if (key == "non_routed_quant") non_routed_per_channel_ = (val == "per_channel");
+            else if (key == "i2_grid") i2_odd_ = (val == "odd");
             else if (key == "hadamard_gate_up") hadamard_gate_up_ = std::stoull(val);
             else if (key == "hadamard_down") hadamard_down_ = std::stoull(val);
             else if (key == "hadamard_non_routed") hadamard_non_routed_ = std::stoull(val);

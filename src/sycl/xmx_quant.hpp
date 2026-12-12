@@ -284,7 +284,8 @@ sycl::event multiply_per_channel_dpas(sycl::queue& queue, Bits bits, std::size_t
                                       std::size_t outputs, std::size_t inputs,
                                       const std::int8_t* a_q, const float* a_scale,
                                       const std::uint32_t* weights, float* c,
-                                      const std::vector<sycl::event>& deps = {});
+                                      const std::vector<sycl::event>& deps = {},
+                                      bool i2_odd = false);
 
 struct PcDpasJob {
     const std::uint32_t* weights;
@@ -306,14 +307,14 @@ sycl::event multiply_indirect_per_channel_dpas_dev(
     const PcDpasJob* jobs_dev, std::size_t job_count,
     const std::int8_t* a_q, const float* a_scale,
     const std::vector<sycl::event>& deps = {},
-    bool bf16_out = false);
+    bool bf16_out = false, bool i2_odd = false);
 
 sycl::event fused_swiglu_indirect_pc_dpas_dev(
     sycl::queue& queue, Bits bits, std::size_t max_rows, std::size_t intermediate, std::size_t inputs,
     const PcSwigluDpasJob* jobs_dev, std::size_t job_count,
     const std::int8_t* a_q, const float* a_scale,
     const std::vector<sycl::event>& deps = {},
-    bool bf16_out = false);
+    bool bf16_out = false, bool i2_odd = false);
 
 // Group-less Per-Channel XVE Grouped GEMV (Decode M=1, no group boundaries).
 sycl::event fused_swiglu_pc_xve_gemv_dev(
@@ -445,13 +446,13 @@ sycl::event fused_swiglu_pc_dp4a_multi_dev(
     const XveMultiSwigluJob* jobs_dev, std::size_t job_count,
     const std::int8_t* a_q_slots, const float* a_scale_slots,
     Activation* mid_bf_slots,
-    const std::vector<sycl::event>& deps = {});
+    const std::vector<sycl::event>& deps = {}, bool i2_odd = false);
 
 sycl::event multiply_indirect_pc_dp4a_multi_dev(
     sycl::queue& queue, Bits bits, std::size_t outputs, std::size_t inputs,
     const XveMultiDownJob* jobs_dev, std::size_t job_count,
     const std::int8_t* mid_q_slots, const float* mid_scale_slots,
     float* exp_out_base,
-    const std::vector<sycl::event>& deps = {});
+    const std::vector<sycl::event>& deps = {}, bool i2_odd = false);
 
 } // namespace maya::xmx

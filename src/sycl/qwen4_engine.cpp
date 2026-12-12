@@ -625,7 +625,7 @@ struct Lane {
         if (dot != xmx::Dot::bf16) {
             constexpr auto pitch = (hc_width + xmx::group_k - 1) / xmx::group_k; // 64 groups
             const auto padded = (rows + 7) / 8 * 8;
-            const auto groups = xmx::max_jobs * padded * pitch;
+            const auto groups = (expert_hadamard ? std::size_t{1} : xmx::max_jobs) * padded * pitch;
             integer.values = vram.alloc<std::int8_t>(groups * xmx::group_k);
             integer.scales = vram.alloc<float>(groups);
             integer.groups = groups;
@@ -634,17 +634,21 @@ struct Lane {
                 8 * rows * hc_lowrank);
             integer.split_k = vram.alloc<float>(integer.split_k_floats);
 
-            const auto down_cap = (rows > 2 && dot == xmx::Dot::subbyte) ? prefill_wave_cap : xmx::max_jobs;
-            const auto down_groups = std::max<std::size_t>(down_cap * 4, pitch) * padded;
-            down_integer.values = vram.alloc<std::int8_t>(down_groups * xmx::group_k);
-            down_integer.scales = vram.alloc<float>(down_groups);
-            down_integer.groups = down_groups;
+            if (!(expert_hadamard && non_routed_hadamard)) {
+                const auto down_cap = (rows > 2 && dot == xmx::Dot::subbyte) ? prefill_wave_cap : xmx::max_jobs;
+                const auto down_groups = expert_hadamard
+                                             ? (padded * (shared_intermediate / xmx::group_k))
+                                             : (std::max<std::size_t>(down_cap * 4, pitch) * padded);
+                down_integer.values = vram.alloc<std::int8_t>(down_groups * xmx::group_k);
+                down_integer.scales = vram.alloc<float>(down_groups);
+                down_integer.groups = down_groups;
+            }
             const auto hc_mid_groups = xmx::row_pad(rows) * (hc_lowrank / xmx::group_k);
             hc_mid_int.values = vram.alloc<std::int8_t>(hc_mid_groups * xmx::group_k);
             hc_mid_int.scales = vram.alloc<float>(hc_mid_groups);
             hc_mid_int.groups = hc_mid_groups;
 
-            if (rows > 2) {
+            if (rows > 2 && !(expert_hadamard && non_routed_hadamard)) {
                 prefill_q_values = vram.alloc<std::int8_t>(padded * hidden);
                 prefill_q_scales = vram.alloc<float>(padded * (hidden / xmx::group_k));
             }
@@ -735,7 +739,9 @@ struct Lane {
             }
             if (i < wave_cap) {
                 if (rows > 1) {
-                    expert_in[i] = vram.alloc<xmx::Activation>(rows * hidden);
+                    if (!expert_hadamard) {
+                        expert_in[i] = vram.alloc<xmx::Activation>(rows * hidden);
+                    }
                     if (expert_partial_pool) {
                         // Reuse pool for MTP rows==2 live==2 temporary outputs (at most 2 rows/expert).
                         expert_partial[i] = expert_partial_pool + i * 2 * hidden;
@@ -916,6 +922,7 @@ struct Engine::Impl {
         final_norm = optional_tensor(pack, "norm", 1, hidden, f32);
         expert_hadamard = pack.expert_per_channel();
         non_routed_hadamard = pack.non_routed_per_channel();
+        i2_odd = pack.i2_odd();
         if (expert_hadamard || non_routed_hadamard) {
             std::cerr << "Qwen4 XMX-Hadamard mode enabled (format=" << pack.format_name()
                       << ", expert_quant=" << (expert_hadamard ? "per_channel" : "group128")
@@ -927,6 +934,7 @@ struct Engine::Impl {
                           << ", H_o=" << pack.hadamard_o_proj()
                           << ", H_sh=" << pack.hadamard_shared_down();
             }
+            if (i2_odd) std::cerr << ", i2_grid=odd";
             std::cerr << ")\n";
         }
         hc_final_norm = need(pack, "hc.final.norm", 1, hc_width, f32);
@@ -1023,10 +1031,12 @@ struct Engine::Impl {
                     if (qsa_layer(l)) {
                         const auto k0 = lane.vram.allocated();
                         const std::size_t blocks = s.context / qsa_block_tokens + 1;
-                        seq.qsa.k_i8 = lane.vram.alloc<std::int8_t>(s.context * qsa_kv_width);
-                        seq.qsa.k_scale = lane.vram.alloc<float>(s.context * qsa_kv_heads);
-                        seq.qsa.v_i8 = lane.vram.alloc<std::int8_t>(s.context * qsa_kv_width);
-                        seq.qsa.v_scale = lane.vram.alloc<float>(s.context * qsa_kv_heads);
+                        const std::size_t kv_stride = (s.kv_bits == 4) ? (qsa_kv_width / 2) : qsa_kv_width;
+                        seq.qsa.kv_bits = s.kv_bits;
+                        seq.qsa.k_i8 = lane.vram.alloc<std::int8_t>(s.context * kv_stride);
+                        seq.qsa.k_scale = lane.vram.alloc<sycl::half>(s.context * qsa_kv_heads);
+                        seq.qsa.v_i8 = lane.vram.alloc<std::int8_t>(s.context * kv_stride);
+                        seq.qsa.v_scale = lane.vram.alloc<sycl::half>(s.context * qsa_kv_heads);
                         seq.qsa.idx_k_i8 = lane.vram.alloc<std::int8_t>(blocks * qsa_idx_dim);
                         seq.qsa.idx_k_scale = lane.vram.alloc<float>(blocks);
                         seq.qsa.idx_k_accum = lane.vram.alloc<float>(qsa_block_tokens * qsa_idx_dim);
@@ -1092,13 +1102,14 @@ struct Engine::Impl {
                         mtp_w_est = mtp_file_bytes("mtp_bf16");
                     }
                     if (mtp_w_est > 0) {
-                        const std::size_t mtp_kv_est = s.context * (qsa_kv_width * 2 + qsa_kv_heads * 8) + 64 * mib;
+                        const std::size_t kv_elem_bytes = (s.kv_bits == 4) ? qsa_kv_width : (qsa_kv_width * 2);
+                        const std::size_t mtp_kv_est = s.context * (kv_elem_bytes + qsa_kv_heads * 8) + 64 * mib;
                         const std::size_t mtp_scr_est = s.prefill_batch * 320 * 1024 + 96 * mib;
                         sidecar_reserve += mtp_w_est + mtp_kv_est + mtp_scr_est;
                     }
                 }
                 const std::size_t runtime_headroom = s.vram_bytes.empty() ? (1024 * mib) : (256 * mib);
-                const std::size_t reserve = (d == 0 ? embed->bytes : 0) +
+                const std::size_t reserve = (d == 0 && !s.emb_host ? embed->bytes : 0) +
                     (d + 1 == devices.size() ? head->bytes + 128 * mib : 0) +
                     sidecar_reserve + runtime_headroom;
                 std::size_t left = budgets[d] > lane.vram.allocated() + reserve
@@ -1168,7 +1179,12 @@ struct Engine::Impl {
             lane.compute.wait_and_throw();
         }
 
-        {
+        if (s.emb_host) {
+            emb_host_words.resize(embed->bytes / sizeof(std::uint32_t));
+            std::memcpy(emb_host_words.data(), pack.data(*embed), embed->bytes);
+            emb_stage_host = lanes.front()->pinned.alloc<float>(s.prefill_batch * hidden);
+            std::cerr << "Qwen4 INT8 embedding kept in host RAM (" << (embed->bytes / (1024.0 * 1024.0)) << " MiB VRAM saved)\n";
+        } else {
             const auto e0 = lanes.front()->vram.allocated();
             embedding = proj(embed, lanes.front()->vram.weight(pack, embed));
             ledger.front().target_weights += lanes.front()->vram.allocated() - e0;
@@ -1200,14 +1216,15 @@ struct Engine::Impl {
         }
         if (s.enable_mtp) {
             auto& last = *lanes.back();
+            mtp_batch = std::min<std::size_t>(s.prefill_batch, 64u);
             mtp = std::make_unique<MtpModule>(last.compute, last.copy, root, s.context, s.sequences,
-                                              s.prefill_batch, s.mtp_quant);
+                                              mtp_batch, s.mtp_quant, s.kv_bits);
             if (mtp->active()) {
                 const auto ms0 = last.vram.allocated();
-                mtp_emb_dev = last.vram.alloc<float>(s.prefill_batch * hidden);
-                mtp_emb_host = lanes.front()->pinned.alloc<float>(s.prefill_batch * hidden);
+                mtp_emb_dev = last.vram.alloc<float>(mtp_batch * hidden);
+                mtp_emb_host = lanes.front()->pinned.alloc<float>(mtp_batch * hidden);
                 mtp_prefill_streams = last.vram.alloc<float>(s.prefill_batch * hc_width);
-                mtp_prime_streams = last.vram.alloc<float>(s.prefill_batch * hc_width);
+                mtp_prime_streams = last.vram.alloc<float>(mtp_batch * hc_width);
                 mtp_last_streams = last.vram.alloc<float>(hc_width);
                 mtp_out_hidden = last.vram.alloc<float>(hidden);
                 const auto ms = mtp->memory_stats();
@@ -1263,7 +1280,7 @@ struct Engine::Impl {
                 for (std::size_t e = 0; e < expert_count; ++e) {
                     if (!layer[l].hot[e]) {
                         const auto b0 = meta[l].experts[e][0]->bits;
-                        if (b0 == 4 || b0 == 8) { sample_l = l; sample_e = e; break; }
+                        if (b0 == 2 || b0 == 4 || b0 == 8) { sample_l = l; sample_e = e; break; }
                     }
                 }
             }
@@ -1551,17 +1568,17 @@ struct Engine::Impl {
         auto* pool_bf_base = reinterpret_cast<xmx::Activation*>(lane.expert_partial_pool) + base_pool_off * hidden;
         float* pool_base = lane.expert_partial_pool + base_pool_off * hidden;
 
-        // Flat M-tile slicing: split each expert into exact wg_rows chunks (64 for INT4, 32 for INT8)
-        // using at most 2 buckets for INT4 (<=32, >32) and 1 bucket for INT8 (<=32) when rows > 32.
+        // Flat M-tile slicing: split each expert into exact wg_rows chunks (64 for INT2/INT4, 32 for INT8)
+        // using at most 2 buckets for INT2/INT4 (<=32, >32) and 1 bucket for INT8 (<=32) when rows > 32.
         const bool small_batch = (rows <= 32);
-        std::array<std::size_t, 6> b_start{}, b_count{}, b_max_rows{};
-        const std::array<unsigned, 2> bit_vals{4u, 8u};
-        const std::array<xmx::Bits, 2> bit_enums{xmx::Bits::i4, xmx::Bits::i8};
+        std::array<std::size_t, 9> b_start{}, b_count{}, b_max_rows{};
+        const std::array<unsigned, 3> bit_vals{2u, 4u, 8u};
+        const std::array<xmx::Bits, 3> bit_enums{xmx::Bits::i2, xmx::Bits::i4, xmx::Bits::i8};
         std::size_t cur = 0;
-        for (std::size_t bi = 0; bi < 2; ++bi) {
-            const std::size_t max_tile = (bi == 0) ? 64u : 32u;
+        for (std::size_t bi = 0; bi < 3; ++bi) {
+            const std::size_t max_tile = (bi <= 1) ? 64u : 32u;
             for (std::size_t ti = 0; ti < 3; ++ti) {
-                if (bi == 1 && ti == 2) continue;
+                if (bi == 2 && ti == 2) continue;
                 if (!small_batch && ti == 0) continue; // merge <=8 remainders into <=32 SLM bucket
                 const std::size_t bk = bi * 3 + ti;
                 b_start[bk] = cur;
@@ -1577,7 +1594,7 @@ struct Engine::Impl {
                         const std::size_t rem = live - pos;
                         std::size_t slice = 0;
                         std::size_t slice_ti = 0;
-                        if (bi == 0 && rem > 32) {
+                        if (bi <= 1 && rem > 32) {
                             slice = std::min<std::size_t>(rem, max_tile);
                             slice_ti = 2;
                         } else if (!small_batch || rem > 8) {
@@ -1616,11 +1633,11 @@ struct Engine::Impl {
 
         if (cap) ++cap->waves;
         Events gu_done;
-        for (std::size_t bk = 0; bk < 6; ++bk) {
+        for (std::size_t bk = 0; bk < 9; ++bk) {
             if (!b_count[bk]) continue;
             auto ge = xmx::fused_swiglu_indirect_pc_dpas_dev(
                 lane.compute, bit_enums[bk / 3], b_max_rows[bk], expert_intermediate, hidden,
-                sjd + b_start[bk], b_count[bk], lane.pc_gather_q, lane.pc_gather_sc, gu_deps, bf16_gate);
+                sjd + b_start[bk], b_count[bk], lane.pc_gather_q, lane.pc_gather_sc, gu_deps, bf16_gate, i2_odd);
             gu_done.push_back(ge);
             if (cap) {
                 ++cap->buckets;
@@ -1641,11 +1658,11 @@ struct Engine::Impl {
                        lane.pc_mid_q, lane.pc_mid_sc, cap_rows, expert_intermediate, sw_ev);
         }
         Events dn_done;
-        for (std::size_t bk = 0; bk < 6; ++bk) {
+        for (std::size_t bk = 0; bk < 9; ++bk) {
             if (!b_count[bk]) continue;
             auto de = xmx::multiply_indirect_per_channel_dpas_dev(
                 lane.compute, bit_enums[bk / 3], b_max_rows[bk], hidden, expert_intermediate,
-                djd + b_start[bk], b_count[bk], lane.pc_mid_q, lane.pc_mid_sc, {sw_ev, djcp}, bf16_pool);
+                djd + b_start[bk], b_count[bk], lane.pc_mid_q, lane.pc_mid_sc, {sw_ev, djcp}, bf16_pool, i2_odd);
             dn_done.push_back(de);
             if (cap) cap->ffn.down.push_back(de);
         }
@@ -2083,7 +2100,22 @@ struct Engine::Impl {
             }
         }
         if (has_text) {
-            if (rows == 1) {
+            if (settings.emb_host) {
+                gather_emb_host_rows(first.token_ids_host, rows, emb_stage_host);
+                if (vis_cursor > 0) {
+                    std::size_t vc = 0;
+                    for (std::size_t i = 0; i < rows; ++i) {
+                        if (first.token_ids_host[i] == 0xFFFFFFFFu) {
+                            std::memcpy(emb_stage_host + i * hidden,
+                                        vision_embeds.data() + vc * hidden,
+                                        hidden * sizeof(float));
+                            ++vc;
+                        }
+                    }
+                    deps.clear();
+                }
+                deps.push_back(first.copy.memcpy(first.x, emb_stage_host, rows * hidden * sizeof(float)));
+            } else if (rows == 1) {
                 deps.push_back(xmx::gather_int8(first.compute, vocab, hidden, tokens[0],
                                                 embedding.packed, first.x));
             } else {
@@ -2973,7 +3005,7 @@ struct Engine::Impl {
                             for (std::size_t bi = 0; bi < n_bits; ++bi) {
                                 auto fe = xmx::fused_swiglu_pc_dp4a_multi_dev(
                                     lane.compute, bit_list[bi], expert_intermediate, hidden,
-                                    mjobs[bi], total_jobs, lane.pc_in_q, lane.pc_in_sc, mid_bf, {build_multi, f0});
+                                    mjobs[bi], total_jobs, lane.pc_in_q, lane.pc_in_sc, mid_bf, {build_multi, f0}, i2_odd);
                                 fe_list.push_back(fe);
                                 if (cap_ptr) cap_ptr->ffn.swiglu.push_back(fe);
                             }
@@ -2994,7 +3026,7 @@ struct Engine::Impl {
                             for (std::size_t bi = 0; bi < n_bits; ++bi) {
                                 auto de = xmx::multiply_indirect_pc_dp4a_multi_dev(
                                     lane.compute, bit_list[bi], hidden, expert_intermediate,
-                                    mdjobs[bi], total_jobs, lane.pc_mid_q, lane.pc_mid_sc, exp_out, {f1});
+                                    mdjobs[bi], total_jobs, lane.pc_mid_q, lane.pc_mid_sc, exp_out, {f1}, i2_odd);
                                 ffn_done.push_back(de);
                                 if (cap_ptr) cap_ptr->ffn.down.push_back(de);
                             }
@@ -3840,48 +3872,59 @@ struct Engine::Impl {
         const std::size_t count = tokens.size() > start_idx ? (tokens.size() - start_idx) : 0;
 
         if (count > 0) {
-            Events prime_deps;
-            for (std::size_t i = 0; i < count; ++i) {
-                if (tokens[start_idx + i] >= vocab) throw std::invalid_argument("invalid XMX embedding row");
-                first.token_ids_host[i] = tokens[start_idx + i];
-            }
-            if (&first == &last) {
-                if (count == 1) {
-                    prime_deps.push_back(xmx::gather_int8(last.compute, vocab, hidden,
-                                                          tokens[start_idx], embedding.packed, mtp_emb_dev));
-                } else {
-                    auto ids_up = last.copy.memcpy(last.token_ids_dev, first.token_ids_host,
-                                                   count * sizeof(std::uint32_t));
-                    prime_deps.push_back(xmx::gather_int8_batch(last.compute, vocab, hidden, count,
-                                                                last.token_ids_dev, embedding.packed,
-                                                                mtp_emb_dev, {ids_up}));
-                }
-            } else {
-                auto ids_up = first.copy.memcpy(first.token_ids_dev, first.token_ids_host,
-                                                count * sizeof(std::uint32_t));
-                auto g_ev = xmx::gather_int8_batch(first.compute, vocab, hidden, count,
-                                                   first.token_ids_dev, embedding.packed,
-                                                   first.x, {ids_up});
-                first.copy.memcpy(mtp_emb_host, first.x, count * hidden * sizeof(float), g_ev).wait_and_throw();
-                prime_deps.push_back(last.copy.memcpy(mtp_emb_dev, mtp_emb_host, count * hidden * sizeof(float)));
-            }
-
-            const float* streams_in = mtp_prefill_streams;
-            if (had_prev) {
-                Events prev_deps;
-                if (mtp_streams_ready) prev_deps.push_back(*mtp_streams_ready);
-                prime_deps.push_back(last.copy.memcpy(mtp_prime_streams, mtp_last_streams,
-                                                      hc_width * sizeof(float), prev_deps));
-                if (count > 1) {
-                    prime_deps.push_back(last.copy.memcpy(mtp_prime_streams + hc_width, mtp_prefill_streams,
-                                                          (count - 1) * hc_width * sizeof(float)));
-                }
-                streams_in = mtp_prime_streams;
-            }
-
-            const std::size_t mpos = mtp_positions[sequence];
+            const std::size_t mpos_base = mtp_positions[sequence];
             mtp_positions[sequence] += count;
-            mtp->prime_chunk(sequence, mpos, count, mtp_emb_dev, streams_in, prime_deps).wait_and_throw();
+            for (std::size_t off = 0; off < count; off += mtp_batch) {
+                const std::size_t chunk = std::min<std::size_t>(mtp_batch, count - off);
+                Events prime_deps;
+                for (std::size_t i = 0; i < chunk; ++i) {
+                    const auto tok = tokens[start_idx + off + i];
+                    if (tok >= vocab) throw std::invalid_argument("invalid XMX embedding row");
+                    first.token_ids_host[i] = tok;
+                }
+                if (settings.emb_host) {
+                    gather_emb_host_rows(first.token_ids_host, chunk, mtp_emb_host);
+                    prime_deps.push_back(last.copy.memcpy(mtp_emb_dev, mtp_emb_host, chunk * hidden * sizeof(float)));
+                } else if (&first == &last) {
+                    if (chunk == 1) {
+                        prime_deps.push_back(xmx::gather_int8(last.compute, vocab, hidden,
+                                                              tokens[start_idx + off], embedding.packed, mtp_emb_dev));
+                    } else {
+                        auto ids_up = last.copy.memcpy(last.token_ids_dev, first.token_ids_host,
+                                                       chunk * sizeof(std::uint32_t));
+                        prime_deps.push_back(xmx::gather_int8_batch(last.compute, vocab, hidden, chunk,
+                                                                    last.token_ids_dev, embedding.packed,
+                                                                    mtp_emb_dev, {ids_up}));
+                    }
+                } else {
+                    auto ids_up = first.copy.memcpy(first.token_ids_dev, first.token_ids_host,
+                                                    chunk * sizeof(std::uint32_t));
+                    auto g_ev = xmx::gather_int8_batch(first.compute, vocab, hidden, chunk,
+                                                       first.token_ids_dev, embedding.packed,
+                                                       first.x, {ids_up});
+                    first.copy.memcpy(mtp_emb_host, first.x, chunk * hidden * sizeof(float), g_ev).wait_and_throw();
+                    prime_deps.push_back(last.copy.memcpy(mtp_emb_dev, mtp_emb_host, chunk * hidden * sizeof(float)));
+                }
+
+                const float* streams_in = mtp_prefill_streams + off * hc_width;
+                if (had_prev) {
+                    if (off == 0) {
+                        Events prev_deps;
+                        if (mtp_streams_ready) prev_deps.push_back(*mtp_streams_ready);
+                        prime_deps.push_back(last.copy.memcpy(mtp_prime_streams, mtp_last_streams,
+                                                              hc_width * sizeof(float), prev_deps));
+                        if (chunk > 1) {
+                            prime_deps.push_back(last.copy.memcpy(mtp_prime_streams + hc_width, mtp_prefill_streams,
+                                                                  (chunk - 1) * hc_width * sizeof(float)));
+                        }
+                        streams_in = mtp_prime_streams;
+                    } else {
+                        streams_in = mtp_prefill_streams + (off - 1) * hc_width;
+                    }
+                }
+
+                mtp->prime_chunk(sequence, mpos_base + off, chunk, mtp_emb_dev, streams_in, prime_deps).wait_and_throw();
+            }
         }
         mtp_streams_ready = last.copy.memcpy(mtp_last_streams,
                                              mtp_prefill_streams + (tokens.size() - 1) * hc_width,
@@ -3899,7 +3942,10 @@ struct Engine::Impl {
         Events emb_deps;
         if (mtp_step_ready) emb_deps.push_back(*mtp_step_ready);
         sycl::event emb_ready;
-        if (&first == &last) {
+        if (settings.emb_host) {
+            gather_emb_host_rows(&committed_token, 1, mtp_emb_host);
+            emb_ready = last.copy.memcpy(mtp_emb_dev, mtp_emb_host, hidden * sizeof(float), emb_deps);
+        } else if (&first == &last) {
             emb_ready = xmx::gather_int8(last.compute, vocab, hidden, committed_token, embedding.packed,
                                          mtp_emb_dev, emb_deps);
         } else {
@@ -3965,7 +4011,10 @@ struct Engine::Impl {
         Events emb_deps;
         if (mtp_step_ready) emb_deps.push_back(*mtp_step_ready);
         sycl::event emb_ready;
-        if (count == 1) {
+        if (settings.emb_host) {
+            gather_emb_host_rows(accepted_drafts.data(), count, mtp_emb_host);
+            emb_ready = last.copy.memcpy(mtp_emb_dev, mtp_emb_host, count * hidden * sizeof(float), emb_deps);
+        } else if (count == 1) {
             if (&first == &last) {
                 emb_ready = xmx::gather_int8(last.compute, vocab, hidden, accepted_drafts[0],
                                              embedding.packed, mtp_emb_dev, emb_deps);
@@ -4140,6 +4189,7 @@ struct Engine::Impl {
     Settings settings;
     bool expert_hadamard = false;
     bool non_routed_hadamard = false;
+    bool i2_odd = false;
     PleSsdReader ple_reader;
     std::unique_ptr<VisionEncoder> vision;
     std::unique_ptr<MtpModule> mtp;
@@ -4152,7 +4202,36 @@ struct Engine::Impl {
     std::vector<std::pair<float*, float*>> boundary;
     Ref embed{}, head{}, final_norm{}, hc_final_norm{}, hc_final_down{}, hc_final_up{};
     Projection embedding{}, lm_head{}, mtp_lm_head{}, hc_final_down_p{}, hc_final_up_p{};
+    std::vector<std::uint32_t> emb_host_words;
+    float* emb_stage_host{};
+
+    void gather_emb_host_rows(const std::uint32_t* ids, std::size_t count, float* dst) const {
+        constexpr std::size_t block_words = xmx::tile_n * (1 + xmx::group_k / 4);
+        const std::size_t k_blocks = (hidden + xmx::group_k - 1) / xmx::group_k;
+        const std::uint32_t* w = emb_host_words.data();
+        for (std::size_t r = 0; r < count; ++r) {
+            const std::uint32_t row = ids[r];
+            if (row >= vocab) continue;
+            const std::size_t tile_base = (row / xmx::tile_n) * k_blocks * block_words;
+            const std::size_t col = row % xmx::tile_n;
+            float* out = dst + r * hidden;
+            for (std::size_t g = 0; g < k_blocks; ++g) {
+                const std::uint32_t* grp = w + tile_base + g * block_words;
+                float scale;
+                std::memcpy(&scale, &grp[col], sizeof(float));
+                for (std::size_t wk = 0; wk < xmx::group_k / 4; ++wk) {
+                    const std::uint32_t packed = grp[xmx::tile_n + wk * xmx::tile_n + col];
+                    const std::size_t base_k = g * xmx::group_k + wk * 4;
+                    out[base_k + 0] = scale * static_cast<float>(static_cast<std::int8_t>(packed & 0xFFu));
+                    out[base_k + 1] = scale * static_cast<float>(static_cast<std::int8_t>((packed >> 8) & 0xFFu));
+                    out[base_k + 2] = scale * static_cast<float>(static_cast<std::int8_t>((packed >> 16) & 0xFFu));
+                    out[base_k + 3] = scale * static_cast<float>(static_cast<std::int8_t>((packed >> 24) & 0xFFu));
+                }
+            }
+        }
+    }
     const float *rms{}, *hc_final_norm_w{};
+    std::size_t mtp_batch = 64;
     float *mtp_emb_dev{}, *mtp_emb_host{}, *mtp_prefill_streams{}, *mtp_prime_streams{}, *mtp_last_streams{}, *mtp_out_hidden{};
     std::optional<sycl::event> mtp_streams_ready, mtp_step_ready;
     std::array<bool, max_sequences> mtp_has_prev{};

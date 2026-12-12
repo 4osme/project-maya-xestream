@@ -1801,20 +1801,32 @@ sycl::event qsa_append_q8(sycl::queue& queue, std::size_t position, std::size_t 
                         peak = sycl::fmax(peak, sycl::fabs(tmp[j]));
                     }
                     peak = sycl::reduce_over_group(group, peak, sycl::maximum<float>());
-                    const float sc = peak / 127.0f;
-                    const float inv_sc = peak > 0.0f ? 127.0f / peak : 0.0f;
                     const auto slot = pos * qsa_kv_heads + kv_h;
-                    if (lane == 0) cache.k_scale[slot] = sc;
-                    std::int8_t* dst = cache.k_i8 + slot * qsa_head_dim;
-                    for (std::size_t j = lane; j < qsa_head_dim; j += wg_width) {
-                        const int qv = static_cast<int>(sycl::rint(tmp[j] * inv_sc));
-                        dst[j] = static_cast<std::int8_t>(sycl::clamp(qv, -127, 127));
+                    if (cache.kv_bits == 4) {
+                        const float sc = peak / 7.0f;
+                        const float inv_sc = peak > 0.0f ? 7.0f / peak : 0.0f;
+                        if (lane == 0) cache.k_scale[slot] = static_cast<sycl::half>(sc);
+                        auto* dst4 = reinterpret_cast<std::uint8_t*>(cache.k_i8) + slot * (qsa_head_dim / 2);
+                        for (std::size_t j = lane; j < qsa_head_dim / 2; j += wg_width) {
+                            const int q0 = sycl::clamp(static_cast<int>(sycl::rint(tmp[2 * j] * inv_sc)), -7, 7);
+                            const int q1 = sycl::clamp(static_cast<int>(sycl::rint(tmp[2 * j + 1] * inv_sc)), -7, 7);
+                            dst4[j] = static_cast<std::uint8_t>((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+                        }
+                    } else {
+                        const float sc = peak / 127.0f;
+                        const float inv_sc = peak > 0.0f ? 127.0f / peak : 0.0f;
+                        if (lane == 0) cache.k_scale[slot] = static_cast<sycl::half>(sc);
+                        std::int8_t* dst = cache.k_i8 + slot * qsa_head_dim;
+                        for (std::size_t j = lane; j < qsa_head_dim; j += wg_width) {
+                            const int qv = static_cast<int>(sycl::rint(tmp[j] * inv_sc));
+                            dst[j] = static_cast<std::int8_t>(sycl::clamp(qv, -127, 127));
+                        }
                     }
                     return;
                 }
 
                 if (kind < qsa_q_heads + 2 * qsa_kv_heads) {
-                    // Main V [row, kv_h, 256] -> Q8_0 cache
+                    // Main V [row, kv_h, 256] -> Q8_0 / Q4_0 cache
                     const auto kv_h = kind - (qsa_q_heads + qsa_kv_heads);
                     const float* v_src = v + (row * qsa_kv_heads + kv_h) * qsa_head_dim;
                     float peak = 0.0f;
@@ -1824,14 +1836,26 @@ sycl::event qsa_append_q8(sycl::queue& queue, std::size_t position, std::size_t 
                         peak = sycl::fmax(peak, sycl::fabs(x));
                     }
                     peak = sycl::reduce_over_group(group, peak, sycl::maximum<float>());
-                    const float sc = peak / 127.0f;
-                    const float inv_sc = peak > 0.0f ? 127.0f / peak : 0.0f;
                     const auto slot = pos * qsa_kv_heads + kv_h;
-                    if (lane == 0) cache.v_scale[slot] = sc;
-                    std::int8_t* dst = cache.v_i8 + slot * qsa_head_dim;
-                    for (std::size_t j = lane; j < qsa_head_dim; j += wg_width) {
-                        const int qv = static_cast<int>(sycl::rint(tmp[j] * inv_sc));
-                        dst[j] = static_cast<std::int8_t>(sycl::clamp(qv, -127, 127));
+                    if (cache.kv_bits == 4) {
+                        const float sc = peak / 7.0f;
+                        const float inv_sc = peak > 0.0f ? 7.0f / peak : 0.0f;
+                        if (lane == 0) cache.v_scale[slot] = static_cast<sycl::half>(sc);
+                        auto* dst4 = reinterpret_cast<std::uint8_t*>(cache.v_i8) + slot * (qsa_head_dim / 2);
+                        for (std::size_t j = lane; j < qsa_head_dim / 2; j += wg_width) {
+                            const int q0 = sycl::clamp(static_cast<int>(sycl::rint(tmp[2 * j] * inv_sc)), -7, 7);
+                            const int q1 = sycl::clamp(static_cast<int>(sycl::rint(tmp[2 * j + 1] * inv_sc)), -7, 7);
+                            dst4[j] = static_cast<std::uint8_t>((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+                        }
+                    } else {
+                        const float sc = peak / 127.0f;
+                        const float inv_sc = peak > 0.0f ? 127.0f / peak : 0.0f;
+                        if (lane == 0) cache.v_scale[slot] = static_cast<sycl::half>(sc);
+                        std::int8_t* dst = cache.v_i8 + slot * qsa_head_dim;
+                        for (std::size_t j = lane; j < qsa_head_dim; j += wg_width) {
+                            const int qv = static_cast<int>(sycl::rint(tmp[j] * inv_sc));
+                            dst[j] = static_cast<std::int8_t>(sycl::clamp(qv, -127, 127));
+                        }
                     }
                     return;
                 }
@@ -2480,13 +2504,26 @@ sycl::event qsa_context_q8(sycl::queue& queue, std::size_t tokens, std::size_t r
                     auto attend_token = [&](std::size_t t) {
                         if (t >= visible) return;
                         const auto slot = t * qsa_kv_heads + kv_h;
-                        const auto kvec = *reinterpret_cast<const sycl::vec<std::int8_t, 16>*>(
-                            cache.k_i8 + slot * qsa_head_dim + d_base);
-                        const float ks = cache.k_scale[slot];
+                        const float ks = static_cast<float>(cache.k_scale[slot]);
                         float dot = 0.0f;
-                        #pragma unroll
-                        for (std::size_t c = 0; c < elems_per_lane; ++c) {
-                            dot = sycl::fma(q_reg[c], static_cast<float>(kvec[c]) * ks, dot);
+                        if (cache.kv_bits == 4) {
+                            const auto kp = *reinterpret_cast<const sycl::vec<std::uint8_t, 8>*>(
+                                reinterpret_cast<const std::uint8_t*>(cache.k_i8) + slot * (qsa_head_dim / 2) + (d_base >> 1));
+                            #pragma unroll
+                            for (std::size_t c = 0; c < 8; ++c) {
+                                const std::uint8_t b = kp[c];
+                                const int q0 = static_cast<int>(static_cast<std::int8_t>(b << 4)) >> 4;
+                                const int q1 = static_cast<int>(static_cast<std::int8_t>(b)) >> 4;
+                                dot = sycl::fma(q_reg[2 * c], static_cast<float>(q0) * ks, dot);
+                                dot = sycl::fma(q_reg[2 * c + 1], static_cast<float>(q1) * ks, dot);
+                            }
+                        } else {
+                            const auto kvec = *reinterpret_cast<const sycl::vec<std::int8_t, 16>*>(
+                                cache.k_i8 + slot * qsa_head_dim + d_base);
+                            #pragma unroll
+                            for (std::size_t c = 0; c < elems_per_lane; ++c) {
+                                dot = sycl::fma(q_reg[c], static_cast<float>(kvec[c]) * ks, dot);
+                            }
                         }
                         const float score = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * scale;
                         const float new_max = sycl::fmax(row_max, score);
@@ -2494,12 +2531,25 @@ sycl::event qsa_context_q8(sycl::queue& queue, std::size_t tokens, std::size_t r
                         const float p = sycl::exp(score - new_max);
                         row_sum = row_sum * alpha + p;
                         row_max = new_max;
-                        const auto vvec = *reinterpret_cast<const sycl::vec<std::int8_t, 16>*>(
-                            cache.v_i8 + slot * qsa_head_dim + d_base);
-                        const float pvs = p * cache.v_scale[slot];
-                        #pragma unroll
-                        for (std::size_t c = 0; c < elems_per_lane; ++c) {
-                            acc[c] = sycl::fma(pvs, static_cast<float>(vvec[c]), acc[c] * alpha);
+                        const float pvs = p * static_cast<float>(cache.v_scale[slot]);
+                        if (cache.kv_bits == 4) {
+                            const auto vp = *reinterpret_cast<const sycl::vec<std::uint8_t, 8>*>(
+                                reinterpret_cast<const std::uint8_t*>(cache.v_i8) + slot * (qsa_head_dim / 2) + (d_base >> 1));
+                            #pragma unroll
+                            for (std::size_t c = 0; c < 8; ++c) {
+                                const std::uint8_t b = vp[c];
+                                const int q0 = static_cast<int>(static_cast<std::int8_t>(b << 4)) >> 4;
+                                const int q1 = static_cast<int>(static_cast<std::int8_t>(b)) >> 4;
+                                acc[2 * c] = sycl::fma(pvs, static_cast<float>(q0), acc[2 * c] * alpha);
+                                acc[2 * c + 1] = sycl::fma(pvs, static_cast<float>(q1), acc[2 * c + 1] * alpha);
+                            }
+                        } else {
+                            const auto vvec = *reinterpret_cast<const sycl::vec<std::int8_t, 16>*>(
+                                cache.v_i8 + slot * qsa_head_dim + d_base);
+                            #pragma unroll
+                            for (std::size_t c = 0; c < elems_per_lane; ++c) {
+                                acc[c] = sycl::fma(pvs, static_cast<float>(vvec[c]), acc[c] * alpha);
+                            }
                         }
                     };
 
@@ -2651,21 +2701,32 @@ sycl::event qsa_context_q8(sycl::queue& queue, std::size_t tokens, std::size_t r
                     auto process_kv16 = [&](const std::size_t (&tok_ids)[16], std::uint32_t wg_mask) SYCL_ESIMD_FUNCTION {
                         if (!wg_mask) return;
 
+                        auto load_kv64 = [&](const std::int8_t* base, std::size_t slot) SYCL_ESIMD_FUNCTION {
+                            if (cache.kv_bits == 4) {
+                                es::simd<std::uint8_t, 32> raw = es::block_load<std::uint8_t, 32>(
+                                    reinterpret_cast<const std::uint8_t*>(base) + slot * (qsa_head_dim / 2) + (d_base >> 1));
+                                es::simd<std::uint8_t, 32> shl = raw << 4;
+                                es::simd<std::int8_t, 64> out;
+                                out.template select<32, 2>(0) = shl.template bit_cast_view<std::int8_t>().read() >> 4;
+                                out.template select<32, 2>(1) = raw.template bit_cast_view<std::int8_t>().read() >> 4;
+                                return out;
+                            }
+                            return es::block_load<std::int8_t, 64>(base + slot * qsa_head_dim + d_base);
+                        };
+
                         // Step 1: Each r_local (0..7) loads & dequantizes 2 K tokens (n0, n1) into VNNI SLM.
                         es::simd<std::uint32_t, 32> kp0(0u);
                         es::simd<std::uint32_t, 32> kp1(0u);
                         if ((wg_mask >> n0) & 1u) {
                             const auto slot = tok_ids[n0] * qsa_kv_heads + kv_h;
-                            es::simd<std::int8_t, 64> ki = es::block_load<std::int8_t, 64>(
-                                cache.k_i8 + slot * qsa_head_dim + d_base);
-                            es::simd<xmx::Activation, 64> kb = es::simd<float, 64>(ki) * cache.k_scale[slot];
+                            es::simd<std::int8_t, 64> ki = load_kv64(cache.k_i8, slot);
+                            es::simd<xmx::Activation, 64> kb = es::simd<float, 64>(ki) * static_cast<float>(cache.k_scale[slot]);
                             kp0 = kb.template bit_cast_view<std::uint32_t>().read();
                         }
                         if ((wg_mask >> n1) & 1u) {
                             const auto slot = tok_ids[n1] * qsa_kv_heads + kv_h;
-                            es::simd<std::int8_t, 64> ki = es::block_load<std::int8_t, 64>(
-                                cache.k_i8 + slot * qsa_head_dim + d_base);
-                            es::simd<xmx::Activation, 64> kb = es::simd<float, 64>(ki) * cache.k_scale[slot];
+                            es::simd<std::int8_t, 64> ki = load_kv64(cache.k_i8, slot);
+                            es::simd<xmx::Activation, 64> kb = es::simd<float, 64>(ki) * static_cast<float>(cache.k_scale[slot]);
                             kp1 = kb.template bit_cast_view<std::uint32_t>().read();
                         }
                         es::slm_scatter<std::uint32_t, 16>(k_off0_lo, kp0.template select<16, 1>(0).read());
@@ -2701,15 +2762,13 @@ sycl::event qsa_context_q8(sycl::queue& queue, std::size_t tokens, std::size_t r
                         es::simd<xmx::Activation, 64> v1(xmx::Activation(0.0f));
                         if ((wg_mask >> n0) & 1u) {
                             const auto slot = tok_ids[n0] * qsa_kv_heads + kv_h;
-                            es::simd<std::int8_t, 64> vi = es::block_load<std::int8_t, 64>(
-                                cache.v_i8 + slot * qsa_head_dim + d_base);
-                            v0 = es::simd<float, 64>(vi) * cache.v_scale[slot];
+                            es::simd<std::int8_t, 64> vi = load_kv64(cache.v_i8, slot);
+                            v0 = es::simd<float, 64>(vi) * static_cast<float>(cache.v_scale[slot]);
                         }
                         if ((wg_mask >> n1) & 1u) {
                             const auto slot = tok_ids[n1] * qsa_kv_heads + kv_h;
-                            es::simd<std::int8_t, 64> vi = es::block_load<std::int8_t, 64>(
-                                cache.v_i8 + slot * qsa_head_dim + d_base);
-                            v1 = es::simd<float, 64>(vi) * cache.v_scale[slot];
+                            es::simd<std::int8_t, 64> vi = load_kv64(cache.v_i8, slot);
+                            v1 = es::simd<float, 64>(vi) * static_cast<float>(cache.v_scale[slot]);
                         }
                         #pragma unroll
                         for (int nt = 0; nt < 4; ++nt) {
@@ -2868,13 +2927,26 @@ sycl::event qsa_context_q8(sycl::queue& queue, std::size_t tokens, std::size_t r
                 auto attend_token = [&](std::size_t t) {
                     if (t >= visible) return;
                     const auto slot = t * qsa_kv_heads + kv_h;
-                    const auto kvec = *reinterpret_cast<const sycl::vec<std::int8_t, 16>*>(
-                        cache.k_i8 + slot * qsa_head_dim + d_base);
-                    const float ks = cache.k_scale[slot];
+                    const float ks = static_cast<float>(cache.k_scale[slot]);
                     float dot = 0.0f;
-                    #pragma unroll
-                    for (std::size_t c = 0; c < elems_per_lane; ++c) {
-                        dot = sycl::fma(q_reg[c], static_cast<float>(kvec[c]) * ks, dot);
+                    if (cache.kv_bits == 4) {
+                        const auto kp = *reinterpret_cast<const sycl::vec<std::uint8_t, 8>*>(
+                            reinterpret_cast<const std::uint8_t*>(cache.k_i8) + slot * (qsa_head_dim / 2) + (d_base >> 1));
+                        #pragma unroll
+                        for (std::size_t c = 0; c < 8; ++c) {
+                            const std::uint8_t b = kp[c];
+                            const int q0 = static_cast<int>(static_cast<std::int8_t>(b << 4)) >> 4;
+                            const int q1 = static_cast<int>(static_cast<std::int8_t>(b)) >> 4;
+                            dot = sycl::fma(q_reg[2 * c], static_cast<float>(q0) * ks, dot);
+                            dot = sycl::fma(q_reg[2 * c + 1], static_cast<float>(q1) * ks, dot);
+                        }
+                    } else {
+                        const auto kvec = *reinterpret_cast<const sycl::vec<std::int8_t, 16>*>(
+                            cache.k_i8 + slot * qsa_head_dim + d_base);
+                        #pragma unroll
+                        for (std::size_t c = 0; c < elems_per_lane; ++c) {
+                            dot = sycl::fma(q_reg[c], static_cast<float>(kvec[c]) * ks, dot);
+                        }
                     }
                     const float score = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * scale;
                     const float new_max = sycl::fmax(row_max, score);
@@ -2882,12 +2954,25 @@ sycl::event qsa_context_q8(sycl::queue& queue, std::size_t tokens, std::size_t r
                     const float p = sycl::exp(score - new_max);
                     row_sum = row_sum * alpha + p;
                     row_max = new_max;
-                    const auto vvec = *reinterpret_cast<const sycl::vec<std::int8_t, 16>*>(
-                        cache.v_i8 + slot * qsa_head_dim + d_base);
-                    const float pvs = p * cache.v_scale[slot];
-                    #pragma unroll
-                    for (std::size_t c = 0; c < elems_per_lane; ++c) {
-                        acc[c] = sycl::fma(pvs, static_cast<float>(vvec[c]), acc[c] * alpha);
+                    const float pvs = p * static_cast<float>(cache.v_scale[slot]);
+                    if (cache.kv_bits == 4) {
+                        const auto vp = *reinterpret_cast<const sycl::vec<std::uint8_t, 8>*>(
+                            reinterpret_cast<const std::uint8_t*>(cache.v_i8) + slot * (qsa_head_dim / 2) + (d_base >> 1));
+                        #pragma unroll
+                        for (std::size_t c = 0; c < 8; ++c) {
+                            const std::uint8_t b = vp[c];
+                            const int q0 = static_cast<int>(static_cast<std::int8_t>(b << 4)) >> 4;
+                            const int q1 = static_cast<int>(static_cast<std::int8_t>(b)) >> 4;
+                            acc[2 * c] = sycl::fma(pvs, static_cast<float>(q0), acc[2 * c] * alpha);
+                            acc[2 * c + 1] = sycl::fma(pvs, static_cast<float>(q1), acc[2 * c + 1] * alpha);
+                        }
+                    } else {
+                        const auto vvec = *reinterpret_cast<const sycl::vec<std::int8_t, 16>*>(
+                            cache.v_i8 + slot * qsa_head_dim + d_base);
+                        #pragma unroll
+                        for (std::size_t c = 0; c < elems_per_lane; ++c) {
+                            acc[c] = sycl::fma(pvs, static_cast<float>(vvec[c]), acc[c] * alpha);
+                        }
                     }
                 };
 

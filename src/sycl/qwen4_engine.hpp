@@ -47,6 +47,8 @@ struct Settings {
     bool gdn_xmx_prefill = true;              // false: FP32 scalar prefill GDN for A/B validation
     bool fused_hc = true;                     // false: unfused hc_up + hc_pre_mix for A/B validation
     bool enable_vision = true;               // load vision_bf16.{bin,json} sidecar on GPU 0 if present
+    std::uint8_t kv_bits = 8;                // QSA KV cache bit-width: 8 (Q8_0) or 4 (Q4_0 packed nibbles)
+    bool emb_host = false;                   // keep INT8 embedding table (~500 MiB) in host RAM, gather on CPU
     std::filesystem::path capture_calibration; // optional dir to dump Hadamard-space prefill activations for GPTQ
 };
 

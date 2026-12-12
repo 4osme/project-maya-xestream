@@ -125,7 +125,8 @@ struct MtpModule::Impl {
     std::array<ExpertScratch, routes + 1> exp_scratch{};
 
     Impl(sycl::queue& comp, sycl::queue& cp, const std::filesystem::path& pack_dir,
-         std::size_t ctx, std::size_t seqs, std::size_t batch, const std::string& quant_mode)
+         std::size_t ctx, std::size_t seqs, std::size_t batch, const std::string& quant_mode,
+         std::uint8_t kv_bits = 8)
         : compute(comp), copy(cp), context(ctx), sequences(seqs), max_batch(std::max<std::size_t>(1, batch)) {
         Bf16Sidecar sc;
         std::string loaded_stem;
@@ -224,11 +225,13 @@ struct MtpModule::Impl {
 
         caches.resize(sequences);
         const std::size_t blocks = context / qsa_block_tokens + 1;
+        const std::size_t kv_stride = (kv_bits == 4) ? (qsa_kv_width / 2) : qsa_kv_width;
         for (std::size_t s = 0; s < sequences; ++s) {
-            caches[s].k_i8 = alloc_dev<std::int8_t>(compute, owned, context * qsa_kv_width, &mem.kv);
-            caches[s].k_scale = alloc_dev<float>(compute, owned, context * qsa_kv_heads, &mem.kv);
-            caches[s].v_i8 = alloc_dev<std::int8_t>(compute, owned, context * qsa_kv_width, &mem.kv);
-            caches[s].v_scale = alloc_dev<float>(compute, owned, context * qsa_kv_heads, &mem.kv);
+            caches[s].kv_bits = kv_bits;
+            caches[s].k_i8 = alloc_dev<std::int8_t>(compute, owned, context * kv_stride, &mem.kv);
+            caches[s].k_scale = alloc_dev<sycl::half>(compute, owned, context * qsa_kv_heads, &mem.kv);
+            caches[s].v_i8 = alloc_dev<std::int8_t>(compute, owned, context * kv_stride, &mem.kv);
+            caches[s].v_scale = alloc_dev<sycl::half>(compute, owned, context * qsa_kv_heads, &mem.kv);
             caches[s].idx_k_i8 = alloc_dev<std::int8_t>(compute, owned, blocks * qsa_idx_dim, &mem.kv);
             caches[s].idx_k_scale = alloc_dev<float>(compute, owned, blocks, &mem.kv);
             caches[s].idx_k_accum = alloc_dev<float>(compute, owned, qsa_block_tokens * qsa_idx_dim, &mem.kv);
@@ -510,8 +513,8 @@ struct MtpModule::Impl {
 MtpModule::MtpModule(sycl::queue& compute_q, sycl::queue& copy_q,
                      const std::filesystem::path& pack_dir, std::size_t context,
                      std::size_t sequences, std::size_t max_batch,
-                     const std::string& quant_mode)
-    : impl_(std::make_unique<Impl>(compute_q, copy_q, pack_dir, context, sequences, max_batch, quant_mode)) {}
+                     const std::string& quant_mode, std::uint8_t kv_bits)
+    : impl_(std::make_unique<Impl>(compute_q, copy_q, pack_dir, context, sequences, max_batch, quant_mode, kv_bits)) {}
 
 MtpModule::~MtpModule() = default;
 bool MtpModule::active() const noexcept { return impl_ && impl_->enabled; }

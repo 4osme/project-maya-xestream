@@ -353,8 +353,39 @@ def byte_count_per_channel(s: Spec) -> int:
     return s.matrices * tiles * (1 + k_pad * s.bits // 32) * TILE * 4
 
 
+def _optimal_i2_odd_scales(w: np.ndarray, mse_clip: bool) -> np.ndarray:
+    """Per-row optimal scale for symmetric odd 2-bit grid {-3, -1, +1, +3} (w ≈ s * (2*q + 1))."""
+    rows = w.shape[0]
+    max_abs = np.max(np.abs(w), axis=1).astype(np.float32)
+    if not mse_clip:
+        return max_abs / np.float32(3.0)
+    row_std = np.std(w, axis=1, dtype=np.float32)
+    alphas = np.linspace(0.32, 0.72, 21, dtype=np.float32)
+    best_err = np.full(rows, np.inf, dtype=np.float32)
+    best_scale = max_abs / np.float32(3.0)
+    for a in alphas:
+        sc = row_std * a
+        safe_sc = np.where(sc > 0, sc, np.float32(1.0))
+        q = np.clip(np.floor(w / (np.float32(2.0) * safe_sc[:, None])), -2.0, 1.0)
+        deq = (np.float32(2.0) * q + np.float32(1.0)) * sc[:, None]
+        err = np.sum((w - deq) ** 2, axis=1)
+        better = err < best_err
+        best_err = np.where(better, err, best_err)
+        best_scale = np.where(better, sc, best_scale)
+    for _ in range(2):
+        safe_sc = np.where(best_scale > 0, best_scale, np.float32(1.0))
+        q = np.clip(np.floor(w / (np.float32(2.0) * safe_sc[:, None])), -2.0, 1.0)
+        lvl = np.float32(2.0) * q + np.float32(1.0)
+        denom = np.sum(lvl * lvl, axis=1)
+        num = np.sum(w * lvl, axis=1)
+        refined = np.where((denom > 0) & (num > 0), num / np.where(denom > 0, denom, np.float32(1.0)), best_scale)
+        best_scale = np.where(max_abs > 0, refined, np.float32(0.0))
+    return best_scale
+
+
 def gptq_per_channel(w: np.ndarray, bits: int, inverse_cholesky: np.ndarray,
-                     mse_clip: bool = False, block_size: int = 128) -> tuple[np.ndarray, np.ndarray]:
+                     mse_clip: bool = False, block_size: int = 128,
+                     i2_odd: bool = False) -> tuple[np.ndarray, np.ndarray]:
     """Per-channel GPTQ in Hadamard space; inverse_cholesky is the upper Cholesky factor of H^-1."""
     rows, cols = w.shape
     if inverse_cholesky.shape != (cols, cols) or not np.isfinite(inverse_cholesky).all() or \
@@ -365,24 +396,28 @@ def gptq_per_channel(w: np.ndarray, bits: int, inverse_cholesky: np.ndarray,
 
     work = w.astype(np.float32, copy=True)
     qmin, qmax = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
-    max_scale = np.maximum(np.minimum(work.min(axis=1), 0) / qmin,
-                           np.maximum(work.max(axis=1), 0) / qmax)
-    if mse_clip and bits in (2, 4):
-        alphas = (np.linspace(0.20, 0.95, 16, dtype=np.float32) if bits == 2 else
-                  np.linspace(0.55, 1.00, 19, dtype=np.float32))
-        best_err = np.full(rows, np.inf, dtype=np.float32)
-        best_scale = max_scale.copy()
-        for a in alphas:
-            sc = max_scale * a
-            safe_sc = np.where(sc > 0, sc, np.float32(1.0))
-            q = np.clip(np.rint(work / safe_sc[:, None]), qmin, qmax)
-            err = np.sum((work - q * sc[:, None]) ** 2, axis=1)
-            better = err < best_err
-            best_err = np.where(better, err, best_err)
-            best_scale = np.where(better, sc, best_scale)
-        scales = best_scale
+    use_odd = (bits == 2 and i2_odd)
+    if use_odd:
+        scales = _optimal_i2_odd_scales(work, mse_clip=mse_clip)
     else:
-        scales = max_scale
+        max_scale = np.maximum(np.minimum(work.min(axis=1), 0) / qmin,
+                               np.maximum(work.max(axis=1), 0) / qmax)
+        if mse_clip and bits in (2, 4):
+            alphas = (np.linspace(0.20, 0.95, 16, dtype=np.float32) if bits == 2 else
+                      np.linspace(0.55, 1.00, 19, dtype=np.float32))
+            best_err = np.full(rows, np.inf, dtype=np.float32)
+            best_scale = max_scale.copy()
+            for a in alphas:
+                sc = max_scale * a
+                safe_sc = np.where(sc > 0, sc, np.float32(1.0))
+                q = np.clip(np.rint(work / safe_sc[:, None]), qmin, qmax)
+                err = np.sum((work - q * sc[:, None]) ** 2, axis=1)
+                better = err < best_err
+                best_err = np.where(better, err, best_err)
+                best_scale = np.where(better, sc, best_scale)
+            scales = best_scale
+        else:
+            scales = max_scale
 
     safe = np.where(scales > 0, scales, np.float32(1.0))
     codes = np.zeros((rows, cols), dtype=np.int8)
@@ -390,9 +425,14 @@ def gptq_per_channel(w: np.ndarray, bits: int, inverse_cholesky: np.ndarray,
         end = min(begin + block_size, cols)
         errors = np.zeros((rows, end - begin), dtype=np.float32)
         for k in range(begin, end):
-            code = np.clip(np.rint(work[:, k] / safe), qmin, qmax)
-            codes[:, k] = code
-            error = (work[:, k] - code * scales) / inverse_cholesky[k, k]
+            if use_odd:
+                code = np.clip(np.floor(work[:, k] / (np.float32(2.0) * safe)), -2.0, 1.0)
+                codes[:, k] = code
+                error = (work[:, k] - (np.float32(2.0) * code + np.float32(1.0)) * scales) / inverse_cholesky[k, k]
+            else:
+                code = np.clip(np.rint(work[:, k] / safe), qmin, qmax)
+                codes[:, k] = code
+                error = (work[:, k] - code * scales) / inverse_cholesky[k, k]
             errors[:, k - begin] = error
             if k + 1 < end:
                 work[:, k + 1:end] -= error[:, None] * inverse_cholesky[k, k + 1:end]
@@ -404,7 +444,8 @@ def gptq_per_channel(w: np.ndarray, bits: int, inverse_cholesky: np.ndarray,
 
 
 def pack_matrix_per_channel(w: np.ndarray, bits: int, mse_clip: bool = False,
-                            inverse_cholesky: np.ndarray | None = None) -> np.ndarray:
+                            inverse_cholesky: np.ndarray | None = None,
+                            i2_odd: bool = False) -> np.ndarray:
     rows, cols = w.shape
     if not np.isfinite(w).all():
         raise ValueError("non-finite source weights")
@@ -416,35 +457,40 @@ def pack_matrix_per_channel(w: np.ndarray, bits: int, mse_clip: bool = False,
     codes = np.zeros((tiles * TILE, k_pad), dtype=np.int8)
     scales = np.zeros(tiles * TILE, dtype=np.float32)
     if inverse_cholesky is not None:
-        q, sc = gptq_per_channel(w, bits, inverse_cholesky, mse_clip=mse_clip)
+        q, sc = gptq_per_channel(w, bits, inverse_cholesky, mse_clip=mse_clip, i2_odd=i2_odd)
         codes[:rows, :cols] = q
         scales[:rows] = sc
     else:
         padded = np.zeros((tiles * TILE, k_pad), dtype=np.float32)
         padded[:rows, :cols] = w
 
-        max_scale = np.maximum(np.minimum(padded.min(axis=1), 0) / qmin,
-                               np.maximum(padded.max(axis=1), 0) / qmax)
-        if mse_clip and bits == 4:
-            alphas = np.linspace(0.55, 1.00, 19, dtype=np.float32)
-            best_err = np.full(tiles * TILE, np.inf, dtype=np.float32)
-            best_scale = max_scale.copy()
-            active = padded[:, :cols]
-            for a in alphas:
-                sc = max_scale * a
-                safe = np.where(sc > 0, sc, np.float32(1.0))
-                q = np.clip(np.rint(active / safe[:, None]), qmin, qmax)
-                err = np.sum((active - q * sc[:, None]) ** 2, axis=1)
-                better = err < best_err
-                best_err = np.where(better, err, best_err)
-                best_scale = np.where(better, sc, best_scale)
-            scales = best_scale
+        if bits == 2 and i2_odd:
+            scales = _optimal_i2_odd_scales(padded[:, :cols], mse_clip=mse_clip)
+            safe = np.where(scales > 0, scales, np.float32(1.0))
+            codes = np.clip(np.floor(padded / (np.float32(2.0) * safe[:, None])), -2.0, 1.0).astype(np.int8)
         else:
-            scales = max_scale
+            max_scale = np.maximum(np.minimum(padded.min(axis=1), 0) / qmin,
+                                   np.maximum(padded.max(axis=1), 0) / qmax)
+            if mse_clip and bits == 4:
+                alphas = np.linspace(0.55, 1.00, 19, dtype=np.float32)
+                best_err = np.full(tiles * TILE, np.inf, dtype=np.float32)
+                best_scale = max_scale.copy()
+                active = padded[:, :cols]
+                for a in alphas:
+                    sc = max_scale * a
+                    safe = np.where(sc > 0, sc, np.float32(1.0))
+                    q = np.clip(np.rint(active / safe[:, None]), qmin, qmax)
+                    err = np.sum((active - q * sc[:, None]) ** 2, axis=1)
+                    better = err < best_err
+                    best_err = np.where(better, err, best_err)
+                    best_scale = np.where(better, sc, best_scale)
+                scales = best_scale
+            else:
+                scales = max_scale
 
-        safe = np.where(scales > 0, scales, np.float32(1.0))
-        scaled = padded / safe[:, None]
-        codes = np.clip(np.copysign(np.floor(np.abs(scaled) + 0.5), scaled), qmin, qmax).astype(np.int8)
+            safe = np.where(scales > 0, scales, np.float32(1.0))
+            scaled = padded / safe[:, None]
+            codes = np.clip(np.copysign(np.floor(np.abs(scaled) + 0.5), scaled), qmin, qmax).astype(np.int8)
 
     shape = (tiles, TILE, k_pad // per_word, per_word)
     mask = (1 << bits) - 1
@@ -456,14 +502,14 @@ def pack_matrix_per_channel(w: np.ndarray, bits: int, mse_clip: bool = False,
     return payload
 
 
-def _expert_payload(s: Spec, factor_path: Path | None, mse_clip: bool, hadamard: bool = False):
+def _expert_payload(s: Spec, factor_path: Path | None, mse_clip: bool, hadamard: bool = False, i2_odd: bool = False):
     arr = _worker_ckpt.get(s)
     factor = load_factor(factor_path) if factor_path is not None else None
     if hadamard:
         chunks = []
         for m in range(s.matrices):
             w_rot = fwht_rows(arr[m])
-            chunks.append(pack_matrix_per_channel(w_rot, s.bits, mse_clip=mse_clip, inverse_cholesky=factor).tobytes())
+            chunks.append(pack_matrix_per_channel(w_rot, s.bits, mse_clip=mse_clip, inverse_cholesky=factor, i2_odd=i2_odd).tobytes())
         return b"".join(chunks)
     return b"".join(quantized_chunks(s, arr, factor, mse_clip=mse_clip))
 
@@ -495,6 +541,8 @@ def convert(args):
                 f"meta hadamard_gate_up {HIDDEN}\n",
                 f"meta hadamard_down {EXP_INTER}\n",
             ]
+        if args.i2_odd:
+            writer.lines.append("meta i2_grid odd\n")
     pool = None
     pending = deque()
     last_layer = ""
@@ -543,7 +591,7 @@ def convert(args):
                     raise ValueError(f"missing GPTQ factor for {s.name}")
             if pool is not None and is_expert:
                 expected = byte_count_per_channel(s) if use_hadamard else byte_count(s)
-                pending.append((s, pool.submit(_expert_payload, s, factor_path, args.mse_clip, use_hadamard), expected))
+                pending.append((s, pool.submit(_expert_payload, s, factor_path, args.mse_clip, use_hadamard, args.i2_odd), expected))
                 if len(pending) >= 2 * args.jobs:
                     flush_one()
             else:
@@ -553,7 +601,7 @@ def convert(args):
                 if use_hadamard:
                     arr = ckpt.get(s)
                     payload = b"".join(
-                        pack_matrix_per_channel(fwht_rows(arr[m]), s.bits, mse_clip=args.mse_clip, inverse_cholesky=factor).tobytes()
+                        pack_matrix_per_channel(fwht_rows(arr[m]), s.bits, mse_clip=args.mse_clip, inverse_cholesky=factor, i2_odd=args.i2_odd).tobytes()
                         for m in range(s.matrices)
                     )
                     write_raw_payload(s, payload, byte_count_per_channel(s))
@@ -603,6 +651,8 @@ def main():
     cli.add_argument("--hessian-dir", type=Path, help="precomputed inverse-Hessian upper Cholesky factors (.npy)")
     cli.add_argument("--require-gptq", action="store_true")
     cli.add_argument("--mse-clip", action="store_true")
+    cli.add_argument("--i2-odd", action="store_true",
+                     help="use symmetric odd 2-bit grid {-3,-1,+1,+3} (w = s*(2q+1)) for per-channel INT2")
     cli.add_argument("--allow-uncalibrated-int2", action="store_true")
     cli.add_argument("--pack-sidecars", action="store_true",
                      help="also export mtp_bf16.{bin,json} and vision_bf16.{bin,json}")
