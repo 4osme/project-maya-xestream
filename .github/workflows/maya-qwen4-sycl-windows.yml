@@ -1,0 +1,116 @@
+name: maya-qwen4-sycl-windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      bmg_aot:
+        description: "Enable Battlemage AOT (requires ocloc)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: write
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  build-windows-sycl:
+    name: maya-qwen4-sycl (Windows oneAPI icx)
+    runs-on: windows-2022
+    timeout-minutes: 60
+    concurrency:
+      group: maya-qwen4-sycl-windows-${{ github.ref_name }}
+      cancel-in-progress: true
+    env:
+      WINDOWS_DLE_URL: https://registrationcenter-download.intel.com/akdlm/IRC_NAS/b177a006-5cd9-4cb2-807f-8199cc73d53c/intel-deep-learning-essentials-2026.2.0.638_offline.exe
+      WINDOWS_DPCPP: intel.oneapi.win.cpp-dpcpp-common
+      ONEAPI_ROOT: "C:/Program Files (x86)/Intel/oneAPI"
+      ONEAPI_CACHE_KEY: oneapi-windows-2026.2.0.638-dpcpp-common-v1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore oneAPI from cache
+        id: oneapi-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\Program Files (x86)\Intel\oneAPI
+          key: ${{ env.ONEAPI_CACHE_KEY }}
+
+      - name: Check oneAPI installation
+        id: oneapi-check
+        run: |
+          $root = 'C:\Program Files (x86)\Intel\oneAPI'
+          $icx = @(Get-ChildItem -Path "$root\compiler\*\bin\icx.exe" -ErrorAction SilentlyContinue)
+          $ok = (Test-Path -LiteralPath "$root\setvars.bat") -and $icx.Count -gt 0
+          Write-Host "setvars.bat and icx.exe present: $ok"
+          "ok=$($ok.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Install oneAPI 2026.2 DPC++/C++ compiler
+        id: oneapi
+        if: ${{ steps.oneapi-check.outputs.ok != 'true' }}
+        timeout-minutes: 30
+        shell: cmd
+        run: |
+          curl.exe --fail --location --retry 5 --retry-delay 5 --output %RUNNER_TEMP%\oneapi.exe --url %WINDOWS_DLE_URL%
+          if errorlevel 1 exit /b 1
+          start /b /wait %RUNNER_TEMP%\oneapi.exe -s -x -f %RUNNER_TEMP%\oneapi --log %RUNNER_TEMP%\oneapi-extract.log
+          del %RUNNER_TEMP%\oneapi.exe
+          %RUNNER_TEMP%\oneapi\bootstrapper.exe -s --action install --components=%WINDOWS_DPCPP% --eula=accept -p=NEED_VS2017_INTEGRATION=0 -p=NEED_VS2019_INTEGRATION=0 -p=NEED_VS2022_INTEGRATION=0 --log-dir=%RUNNER_TEMP%
+          set installer_exit_code=%ERRORLEVEL%
+          rd /s /q %RUNNER_TEMP%\oneapi
+          if not "%installer_exit_code%"=="0" exit /b %installer_exit_code%
+          if not exist "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" exit /b 1
+
+      - name: Save oneAPI to cache
+        if: ${{ steps.oneapi.outcome == 'success' }}
+        uses: actions/cache/save@v4
+        with:
+          path: C:\Program Files (x86)\Intel\oneAPI
+          key: ${{ env.ONEAPI_CACHE_KEY }}
+
+      - name: Install Ninja
+        run: choco install ninja --no-progress
+
+      - name: Configure and build maya-qwen4-sycl.exe
+        shell: cmd
+        run: |
+          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
+          if errorlevel 1 exit /b 1
+          set AOT_FLAG=OFF
+          if /I "${{ inputs.bmg_aot }}"=="true" set AOT_FLAG=ON
+          cmake -S . -B build-sycl-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icx -DMAYA_ENABLE_SYCL=ON -DMAYA_SYCL_BMG_AOT=%AOT_FLAG%
+          if errorlevel 1 exit /b 1
+          cmake --build build-sycl-win --target maya-qwen4-sycl
+          if errorlevel 1 exit /b 1
+
+      - name: Package maya-qwen4-sycl-windows.zip
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = Join-Path $env:RUNNER_TEMP "maya-qwen4-sycl-windows"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "build-sycl-win\maya-qwen4-sycl.exe" $stage
+          Copy-Item "serve\qwen4_sycl_server.py" $stage
+          $compilerBins = @(Get-ChildItem -Path "C:\Program Files (x86)\Intel\oneAPI\compiler\*\bin" -Directory -ErrorAction SilentlyContinue)
+          $dllPatterns = @("sycl*.dll", "ur_loader.dll", "ur_adapter_level_zero*.dll", "pi_level_zero.dll", "libmmd.dll", "svml_dispmd.dll")
+          foreach ($binDir in $compilerBins) {
+            foreach ($pat in $dllPatterns) {
+              Get-ChildItem -Path $binDir.FullName -Filter $pat -ErrorAction SilentlyContinue | ForEach-Object {
+                Copy-Item $_.FullName $stage -Force
+              }
+            }
+          }
+          $zipPath = Join-Path $env:RUNNER_TEMP "maya-qwen4-sycl-windows.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+          "zip=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        id: package
+
+      - name: Upload maya-qwen4-sycl-windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: maya-qwen4-sycl-windows
+          path: ${{ steps.package.outputs.zip }}
+          if-no-files-found: error
+          retention-days: 30

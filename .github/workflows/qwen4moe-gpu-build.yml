@@ -38,22 +38,6 @@
 name: qwen4moe-gpu-build
 
 on:
-  push:
-    branches: ["qwen4moe**"]  # qwen4moe and the branches named after it (no tags); the gate reads the message
-    paths:
-      - "src/qwen4moe/**"
-      - "cmake/qwen4moe.cmake"
-      - "CMakeLists.txt"
-      - "tests/qwen4moe/CMakeLists.txt"
-      - "tests/qwen4moe/**.cpp"
-      - "tests/qwen4moe/**.h"
-      - "third_party/ggml/ggml-common.h"
-      - "tools/qwen4/gpu_compile_check.sh"
-      - "tools/qwen4/ci/build_backend.sh"
-      - "tools/qwen4/ci/ci_gate.sh"
-      - ".github/workflows/qwen4moe-gpu-build.yml"
-  pull_request:
-    types: [labeled]
   workflow_dispatch:
 
 permissions:

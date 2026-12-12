@@ -69,10 +69,6 @@
 name: qwen4moe-windows-build
 
 on:
-  pull_request:
-    types: [labeled]
-  push:
-    branches: ["qwen4moe**"]  # qwen4moe and the branches named after it; the gate reads the message
   workflow_dispatch:
     inputs:
       backend:
