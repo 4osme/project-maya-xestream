@@ -13,7 +13,7 @@ Native Xe2 Per-Channel Hadamard (`xmx-hadamard-v2`) weight packs (including BF16
 | Model Pack | Quantization | Weight Size (`weights.bin`) | AIME25 (`avg@10`) | 4-Bench (1,470Q) | Target Hardware |
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **`XeStream-M`** *(Primary)* | All Routed INT4 / All Non-Routed INT8 (`--mse-clip`) | **17.86 GiB** | **95.33%** *(100.0% of Base)* | **84.42%** | **Recommended default** — Single B70 32GB, B580 12GB CPUMoE, 2GPU B70+B580 |
-| **`XeStream-S`** *(Tuning)* | All Routed INT4 + GDN `qkv/z/o` & Shared INT4 / QSA, HC, Head INT8 (`--selective-nr-w4 --mse-clip`) | **17.33 GiB** | **91.00%** *(uncalibrated)* | **83.50%** | Max throughput tier (Hadamard GPTQ calibration in progress) |
+| **`XeStream-S`** *(Speed)* | All Routed INT4 + GDN `qkv/z/o` & Shared INT4 / QSA, HC, Head INT8 (`--selective-nr-w4 --hessian-dir --mse-clip`) | **17.33 GiB** | **93.67%** *(98.3% of Base)* | — | Max throughput tier — B70 32GB & B580 12GB CPUMoE (+24% B580 MTP) |
 | **`XeStream-L`** | Top-25% Hot Experts INT8 / 75% INT4 / All Non-Routed INT8 (`--hot-per-layer 64 --mse-clip`) | **21.61 GiB** | *TBD* | **84.04%** | 2GPU B70+B580 (**1M ctx**) / Single B70 32GB |
 
 *(Legacy `LINGPACK 1` packs — [w8a8](https://huggingface.co/4osme/qwen4-35b-a3b-xmx-w8a8), [w4w8a8](https://huggingface.co/4osme/qwen4-35b-a3b-xmx-w4w8a8), [w4a8](https://huggingface.co/4osme/qwen4-35b-a3b-xmx-w4a8) — remain 100% backward compatible.)*
@@ -23,7 +23,7 @@ Native Xe2 Per-Channel Hadamard (`xmx-hadamard-v2`) weight packs (including BF16
 ![AIME25 Quality Retention](./docs/xestream_m_vs_base_aime25.svg)
 
 - **`XeStream-M` (`17.86 GiB`)** achieves **95.33% (`286/300`)** on AIME25 (`temperature=1.0`, `top_p=1.0`, `max_new_tokens=128000`, `xhigh`, with updated 1207 MTP `w4 s2`), matching the **Base BF16 (`69.06 GB`, `95.33%`)** score with **0/290** length cutoffs across 29 of 30 problems (only 4/10 cutoffs on AIME I #15).
-- **`XeStream-S` (`17.33 GiB`, uncalibrated RTN)** scores **91.00% (`273/300`)** due to longer thinking / 128K cutoffs (`12/300`) introduced by quantizing GDN and Shared Expert projections to INT4 without calibration; Hadamard-space GPTQ (`tools/qwen4_sycl_pack.py --hessian-dir`) is now implemented to calibrate `XeStream-S` without changing the runtime format.
+- **`XeStream-S` (`17.33 GiB`, Hadamard-GPTQ)** achieves **93.67% (`281/300`, 98.3% of Base BF16)** — a **+2.67 pp** recovery over uncalibrated RTN (`91.00%`) using Hadamard-space GPTQ (`tools/qwen4_sycl_pack.py --hessian-dir`), reaching **96.67% (`145/150`)** on AIME25 Part II with zero runtime overhead.
 
 ---
 
@@ -69,6 +69,8 @@ Native Xe2 Per-Channel Hadamard (`xmx-hadamard-v2`) weight packs (including BF16
 | `--mtp-quant MODE` | `bf16` | MTP sidecar precision: `bf16`, `w8`, `w4`, or `auto` |
 | `--mtp-steps N` | `2` | Autoregressive MTP draft steps per verify (`1..3`) |
 | `--no-vision` | enabled | Disable loading `vision_bf16` sidecar |
+| `--kv-quant MODE` | `i8` | QSA KV cache precision: `i8` (default) or `i4` (50% KV VRAM) |
+| `--emb-host` | off | Keep INT8 embedding table (~500 MiB) in host RAM |
 | `--ple-path DIR` | `--pack` | Override directory containing `ple_ngram.{bin,json}` |
 | `--ple-ram` | off | `mmap` + `MADV_WILLNEED` `ple_ngram.bin` into host DRAM (zero `pread` syscalls) |
 | `--allow-ram-offload` | off | Stream cold experts from pinned host RAM (e.g. single 12GB B580) |
@@ -97,14 +99,23 @@ Wraps `maya-qwen4-sycl --eval-stdin` with `/v1/models`, `/v1/chat/completions` (
 
 | Model Name | GPU Name | Option | Model Size (GiB) | 2K Prefill (tok/s) | 4K Prefill (tok/s) | Serial 0K Dec (tok/s) | Serial 8K Dec (tok/s) | MTP Dec (`w4` s1 / s2 / s3; `w8` s1 / s2 / s3) |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **`XeStream-S`** | Arc Pro B70 32GB | `--gpus 0 --ple-ram` | **17.33** | **6,413.2** | **8,037.8** | **135.1** | **110.2** | `w4`: **202.5** / **220.8** / 181.7; `w8`: **202.2** / **229.7** / 46.6 |
-| **`XeStream-S`** | Arc B580 12GB (CPUMoE) | `--gpus 1 --allow-ram-offload --cpu-cold-experts auto` | **17.33** | **1,857.7** | **2,524.4** | **67.8** | **59.8** | `w4`: **96.2** / **103.0** / 11.1; `w8`: **93.7** / **94.6** / 12.7 |
-| **`XeStream-M`** | Arc Pro B70 32GB | `--gpus 0 --ple-ram` | **17.86** | **6,206.5** | **7,826.4** | **111.3** *(127.8 short)* | **105.9** | `w4`: **139.8** / **192.8** / 136.2; `w8`: **137.4** / **151.4** / **176.6** |
+| **`XeStream-S`** | Arc Pro B70 32GB | `--gpus 0 --ple-ram` | **17.33** | **6,282.9** | **8,020.6** | **115.7** | **106.2** | `w4`: **177.7** / 163.1 / 168.5; `w8`: 166.0 / **180.8** / 163.0 |
+| **`XeStream-S`** | Arc B580 12GB (CPUMoE) | `--gpus 1 --allow-ram-offload --cpu-cold-experts auto` | **17.33** | **1,510.4** | **2,069.7** | **65.1** | **55.3** | `w4`: 77.3 / **105.9** / 31.2; `w8`: **93.7** / 87.2 |
+| **`XeStream-M`** | Arc Pro B70 32GB | `--gpus 0 --ple-ram` | **17.86** | **6,206.5** | **7,826.4** | **111.3** | **105.9** | `w4`: **139.8** / **192.8** / 136.2; `w8`: **137.4** / **151.4** / **176.6** |
 | **`XeStream-M`** | Arc B580 12GB (CPUMoE) | `--gpus 1 --allow-ram-offload --cpu-cold-experts auto` | **17.86** | **1,436.3** | **1,991.5** | **59.8** | **51.5** | `w4`: **84.0** / **85.5** / 27.1; `w8`: **80.2** / **73.5** |
 | **`XeStream-L`** | Arc Pro B70 32GB | `--gpus 0 --ple-ram` | **21.61** | **5,981.6** | **7,491.2** | **120.2** | **100.3** | `w4`: **179.7** / **187.3** / 10.7; `w8`: **179.3** / **205.3** / 49.1 |
 | **`XeStream-L`** | Arc B580 12GB (CPUMoE) | `--gpus 1 --allow-ram-offload --cpu-cold-experts auto` | **21.61** | **1,401.5** | **2,001.9** | **53.2** | **47.9** | `w4`: **73.6** / **80.4** / 63.8; `w8`: **72.5** / 23.8 / 70.0 |
 
-*(Notes: Model Size is `weights.bin` on disk; Vision BF16 sidecar (`860.5 MiB`) is loaded in all runs. `4K Prefill` uses `--prefill-batch 4096` (8K prompt on B70, 4K prompt on B580). `--mtp-steps 2` is the recommended speculative setting across all packs and GPUs.)*
+*(Notes: Model Size is `weights.bin` on disk; Vision BF16 sidecar (`860.5 MiB`) is loaded in all runs. `4K Prefill` uses `--prefill-batch 4096` (8K prompt on B70, 4K prompt on B580). Decode rows above use a standardized 57-token Python coding prompt with `<think>` (`--generate 256` on B70, `128` on B580). `--mtp-steps 2` is the recommended speculative setting across all packs and GPUs.)*
+
+#### Peak Decode Reference (Short Prompt, 15 tok → 64 gen, High MTP Acceptance)
+
+| Model Name | GPU Name | Serial Decode | MTP `w4` (`s1` / `s2` / `s3`) | MTP `w8` (`s1` / `s2` / `s3`) |
+| :--- | :--- | :---: | :---: | :---: |
+| **`XeStream-S`** | Arc Pro B70 32GB | **133.2 tok/s** | 197.0 / 225.1 / **247.1 tok/s** | 204.9 / 237.6 / **260.9 tok/s** |
+| **`XeStream-S`** | Arc B580 12GB (CPUMoE) | **68.4 tok/s** | 98.0 / **114.9 tok/s** / — | **99.8 tok/s** / 52.0 / — |
+| **`XeStream-M`** | Arc Pro B70 32GB | **126.7 tok/s** | 197.6 / 230.5 / **255.9 tok/s** | 197.5 / 229.8 / **252.7 tok/s** |
+| **`XeStream-M`** | Arc B580 12GB (CPUMoE) | **63.3 tok/s** | 93.1 / **107.0 tok/s** / — | 92.3 / **104.6 tok/s** / — |
 
 ---
 
