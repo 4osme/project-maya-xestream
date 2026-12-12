@@ -2,6 +2,15 @@
 
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(__SYCL_DEVICE_ONLY__)
 #include <immintrin.h>
+#ifdef _WIN32
+#include <intrin.h>
+#endif
+#endif
+
+#if defined(__clang__) || defined(__GNUC__)
+#define MAYA_CPU_TARGET(x) __attribute__((target(x)))
+#else
+#define MAYA_CPU_TARGET(x)
 #endif
 
 #include <algorithm>
@@ -72,7 +81,7 @@ void quantize_row(const float* src, std::size_t K, QuantInput& q) {
 }
 
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(__SYCL_DEVICE_ONLY__)
-__attribute__((target("avx2,fma,avxvnni")))
+MAYA_CPU_TARGET("avx2,fma,avxvnni")
 void matvec_i4_avxvnni(const std::uint32_t* w, std::size_t N, std::size_t K,
                        const QuantInput& q, float* out) {
     const std::size_t tiles = N / kTileN;
@@ -117,7 +126,7 @@ void matvec_i4_avxvnni(const std::uint32_t* w, std::size_t N, std::size_t K,
     }
 }
 
-__attribute__((target("avx2,fma,avxvnni")))
+MAYA_CPU_TARGET("avx2,fma,avxvnni")
 void matvec_i8_avxvnni(const std::uint32_t* w, std::size_t N, std::size_t K,
                        const QuantInput& q, float* out) {
     const std::size_t tiles = N / kTileN;
@@ -157,7 +166,7 @@ void matvec_i8_avxvnni(const std::uint32_t* w, std::size_t N, std::size_t K,
     }
 }
 
-__attribute__((target("avx2,fma")))
+MAYA_CPU_TARGET("avx2,fma")
 void matvec_i4_avx2(const std::uint32_t* w, std::size_t N, std::size_t K,
                     const QuantInput& q, float* out) {
     const std::size_t tiles = N / kTileN;
@@ -279,7 +288,7 @@ void fwht_inplace_scalar(float* x, std::size_t n) {
 }
 
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(__SYCL_DEVICE_ONLY__)
-__attribute__((target("avx2,fma")))
+MAYA_CPU_TARGET("avx2,fma")
 void fwht_inplace_avx2(float* x, std::size_t n) {
     for (std::size_t len = 1; len < 8 && len < n; len <<= 1) {
         const std::size_t step = len << 1;
@@ -347,7 +356,7 @@ void quantize_row_per_token(const float* src, std::size_t K, QuantInput& q) {
 }
 
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(__SYCL_DEVICE_ONLY__)
-__attribute__((target("avx2,fma,avxvnni")))
+MAYA_CPU_TARGET("avx2,fma,avxvnni")
 void matvec_pc_i4_avxvnni(const std::uint32_t* w, std::size_t N, std::size_t K,
                           const QuantInput& q, float* out) {
     const std::size_t tiles = N / kTileN;
@@ -382,7 +391,7 @@ void matvec_pc_i4_avxvnni(const std::uint32_t* w, std::size_t N, std::size_t K,
     }
 }
 
-__attribute__((target("avx2,fma,avxvnni")))
+MAYA_CPU_TARGET("avx2,fma,avxvnni")
 void matvec_pc_i8_avxvnni(const std::uint32_t* w, std::size_t N, std::size_t K,
                           const QuantInput& q, float* out) {
     const std::size_t tiles = N / kTileN;
@@ -413,7 +422,7 @@ void matvec_pc_i8_avxvnni(const std::uint32_t* w, std::size_t N, std::size_t K,
     }
 }
 
-__attribute__((target("avx2,fma")))
+MAYA_CPU_TARGET("avx2,fma")
 void matvec_pc_i4_avx2(const std::uint32_t* w, std::size_t N, std::size_t K,
                        const QuantInput& q, float* out) {
     const std::size_t tiles = N / kTileN;
@@ -586,7 +595,7 @@ void pack_prequant_row(const std::int8_t* qbuf, float scale, std::size_t K, Quan
 }
 
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(__SYCL_DEVICE_ONLY__)
-__attribute__((target("avx2,fma,avxvnni")))
+MAYA_CPU_TARGET("avx2,fma,avxvnni")
 void matvec_pc_i4_4row_avxvnni(const std::uint32_t* w, std::size_t N, std::size_t K,
                                const QuantInput* const qs[4], float* const outs[4]) {
     const std::size_t tiles = N / kTileN;
@@ -754,9 +763,34 @@ struct CpuColdMoeExecutor::Impl {
 
     explicit Impl(std::size_t requested_threads) {
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(__SYCL_DEVICE_ONLY__)
+#if defined(_WIN32)
+        int regs[4] = {0, 0, 0, 0};
+        __cpuidex(regs, 0, 0);
+        const int max_leaf = regs[0];
+        bool has_avx2 = false;
+        bool has_fma = false;
+        bool has_avxvnni = false;
+        if (max_leaf >= 1) {
+            __cpuidex(regs, 1, 0);
+            has_fma = (regs[2] & (1 << 12)) != 0;
+            const bool has_osxsave = (regs[2] & (1 << 27)) != 0;
+            const bool has_avx = (regs[2] & (1 << 28)) != 0;
+            if (has_osxsave && has_avx && ((_xgetbv(0) & 6) == 6) && max_leaf >= 7) {
+                __cpuidex(regs, 7, 0);
+                has_avx2 = (regs[1] & (1 << 5)) != 0;
+                if (regs[0] >= 1) {
+                    __cpuidex(regs, 7, 1);
+                    has_avxvnni = (regs[0] & (1 << 4)) != 0;
+                }
+            }
+        }
+        use_avxvnni = has_avxvnni && has_avx2 && has_fma;
+        use_avx2 = has_avx2 && has_fma;
+#else
         __builtin_cpu_init();
         use_avxvnni = __builtin_cpu_supports("avxvnni") && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
         use_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#endif
 #endif
         const std::size_t hw = std::max<std::size_t>(1, std::thread::hardware_concurrency());
         num_threads = requested_threads ? std::min(requested_threads, hw) : std::clamp<std::size_t>(hw, 1, 8);

@@ -121,7 +121,7 @@ class EngineBackend:
             "--context", str(args.context),
             "--prefill-batch", str(args.prefill_batch),
             "--xmx-dot", "subbyte",
-            *shlex.split(args.extra_args),
+            *shlex.split(args.extra_args, posix=(os.name != "nt")),
         ]
         if args.podman_image:
             cmd = [
@@ -154,6 +154,8 @@ class EngineBackend:
             stdout=subprocess.PIPE,
             stderr=sys.stderr,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
             env=env,
         )
@@ -491,10 +493,11 @@ def main():
     ap.add_argument("--prefill-batch", type=int, default=2048)
     ap.add_argument("--default-reasoning-effort", choices=["xhigh", "high", "low", "off"], default="xhigh")
     ap.add_argument("--thinking-temperature", type=float, default=None, help="Optional separate temperature during <think> phase (uses request temperature after </think>)")
+    default_binary = "./build-sycl/maya-qwen4-sycl.exe" if os.name == "nt" else "./build-sycl/maya-qwen4-sycl"
     ap.add_argument("--device-selector", default="level_zero:gpu")
-    ap.add_argument("--binary", default="./build-sycl/maya-qwen4-sycl")
+    ap.add_argument("--binary", default=default_binary)
     ap.add_argument("--podman-image", default="", help="Optional Podman image (e.g. localhost/ds4-arc:latest)")
-    ap.add_argument("--work-dir", default="/home/underdone/project-maya")
+    ap.add_argument("--work-dir", default=os.getcwd())
     ap.add_argument("--extra-args", default="", help="Extra flags passed to maya-qwen4-sycl")
     args = ap.parse_args()
 
@@ -505,7 +508,10 @@ def main():
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGINT, shutdown_handler)
-    signal.signal(signal.SIGTERM, shutdown_handler)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, shutdown_handler)
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, shutdown_handler)
 
     print(f"[qwen4-server] listening on http://{args.host}:{args.port}/v1 (model={args.model_name}, default_effort={args.default_reasoning_effort})", flush=True)
     try:

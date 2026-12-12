@@ -1,9 +1,19 @@
 #include "qwen4_sidecar.hpp"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -58,7 +68,11 @@ Bf16Sidecar::~Bf16Sidecar() { release(); }
 
 void Bf16Sidecar::release() noexcept {
     if (mapped_) {
+#ifdef _WIN32
+        ::UnmapViewOfFile(mapped_);
+#else
         ::munmap(const_cast<std::byte*>(mapped_), file_size_);
+#endif
         mapped_ = nullptr;
         file_size_ = 0;
     }
@@ -103,6 +117,38 @@ bool Bf16Sidecar::open(const std::filesystem::path& dir, std::string_view stem) 
         pos = cb + 1;
     }
 
+#ifdef _WIN32
+    HANDLE file_handle = ::CreateFileW(bin_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file_handle == INVALID_HANDLE_VALUE) {
+        throw std::runtime_error("failed to open " + bin_path.string() +
+                                 " (Win32 error " + std::to_string(::GetLastError()) + ")");
+    }
+    LARGE_INTEGER li{};
+    if (!::GetFileSizeEx(file_handle, &li) || li.QuadPart <= 0) {
+        ::CloseHandle(file_handle);
+        throw std::runtime_error("invalid sidecar binary size: " + bin_path.string());
+    }
+    file_size_ = static_cast<std::size_t>(li.QuadPart);
+    HANDLE mapping = ::CreateFileMappingW(file_handle, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!mapping) {
+        const DWORD err = ::GetLastError();
+        ::CloseHandle(file_handle);
+        file_size_ = 0;
+        throw std::runtime_error("CreateFileMapping failed for " + bin_path.string() +
+                                 " (Win32 error " + std::to_string(err) + ")");
+    }
+    void* addr = ::MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+    const DWORD map_err = ::GetLastError();
+    ::CloseHandle(mapping);
+    ::CloseHandle(file_handle);
+    if (!addr) {
+        file_size_ = 0;
+        throw std::runtime_error("MapViewOfFile failed for " + bin_path.string() +
+                                 " (Win32 error " + std::to_string(map_err) + ")");
+    }
+    mapped_ = static_cast<const std::byte*>(addr);
+#else
     const int fd = ::open(bin_path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         throw std::runtime_error("failed to open " + bin_path.string() + ": " + std::strerror(errno));
@@ -121,6 +167,7 @@ bool Bf16Sidecar::open(const std::filesystem::path& dir, std::string_view stem) 
         throw std::runtime_error("mmap failed for " + bin_path.string() + ": " + std::strerror(err));
     }
     mapped_ = static_cast<const std::byte*>(addr);
+#endif
     return true;
 }
 

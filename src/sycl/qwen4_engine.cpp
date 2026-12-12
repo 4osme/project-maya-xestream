@@ -5,10 +5,20 @@
 #include "ling_pack.hpp"
 #include "ling_route_map.hpp"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -264,12 +274,24 @@ class PleSsdReader {
 public:
     PleSsdReader() = default;
     ~PleSsdReader() {
+#ifdef _WIN32
+        if (mapped_) {
+            ::UnmapViewOfFile(mapped_);
+            mapped_ = nullptr;
+            file_size_ = 0;
+        }
+        if (file_ != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(file_);
+            file_ = INVALID_HANDLE_VALUE;
+        }
+#else
         if (mapped_) {
             ::munmap(const_cast<std::byte*>(mapped_), file_size_);
             mapped_ = nullptr;
             file_size_ = 0;
         }
         if (fd_ >= 0) ::close(fd_);
+#endif
     }
     PleSsdReader(const PleSsdReader&) = delete;
     PleSsdReader& operator=(const PleSsdReader&) = delete;
@@ -306,6 +328,30 @@ public:
         if (total_rows == 0) {
             throw std::runtime_error("invalid ple_ngram.json: zero total shard rows");
         }
+#ifdef _WIN32
+        file_ = ::CreateFileW(bin_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (file_ == INVALID_HANDLE_VALUE) {
+            throw std::runtime_error("failed to open ple_ngram.bin (Win32 error " +
+                                     std::to_string(::GetLastError()) + ")");
+        }
+        if (ram_mode) {
+            LARGE_INTEGER li{};
+            if (::GetFileSizeEx(file_, &li) && li.QuadPart > 0) {
+                HANDLE mapping = ::CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
+                if (mapping) {
+                    void* addr = ::MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+                    ::CloseHandle(mapping);
+                    if (addr) {
+                        mapped_ = static_cast<const std::byte*>(addr);
+                        file_size_ = static_cast<std::size_t>(li.QuadPart);
+                        WIN32_MEMORY_RANGE_ENTRY range{addr, file_size_};
+                        ::PrefetchVirtualMemory(::GetCurrentProcess(), 1, &range, 0);
+                    }
+                }
+            }
+        }
+#else
         fd_ = ::open(bin_path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd_ < 0) {
             throw std::runtime_error("failed to open ple_ngram.bin: " + std::string(std::strerror(errno)));
@@ -321,10 +367,15 @@ public:
                 }
             }
         }
+#endif
         return true;
     }
 
+#ifdef _WIN32
+    bool active() const { return file_ != INVALID_HANDLE_VALUE; }
+#else
     bool active() const { return fd_ >= 0; }
+#endif
     bool ram_resident() const { return mapped_ != nullptr; }
 
     // One 256-byte pread per (token, head) - a cold chunk would otherwise wait 16 x rows times the
@@ -337,7 +388,7 @@ public:
         const std::size_t items = rows * ple_heads;
         if (!items) return 0;
 
-        std::vector<off_t> offsets(items);
+        std::vector<std::uint64_t> offsets(items);
         const std::size_t num_shards = shard_offsets_.size();
         const std::uint64_t total_rows = shard_row_prefix_.back();
         const std::size_t heads_per_ngram = ple_heads / (ple_ngram - 1); // 16 / 2 = 8
@@ -363,8 +414,8 @@ public:
                 const std::size_t shard = std::min<std::size_t>(
                     num_shards - 1, static_cast<std::size_t>(it - shard_row_prefix_.begin() - 1));
                 const std::uint64_t local_row = global_id - shard_row_prefix_[shard];
-                offsets[r * ple_heads + head] = static_cast<off_t>(
-                    shard_offsets_[shard] + local_row * ple_head_dim * sizeof(std::uint16_t));
+                offsets[r * ple_heads + head] =
+                    shard_offsets_[shard] + local_row * ple_head_dim * sizeof(std::uint16_t);
             }
         }
 
@@ -391,11 +442,24 @@ public:
             }
             std::array<std::uint16_t, ple_head_dim> bf_row{};
             for (std::size_t i = first; i < last; ++i) {
-                const ssize_t got = ::pread(fd_, bf_row.data(), bf_row.size() * sizeof(std::uint16_t), offsets[i]);
+#ifdef _WIN32
+                OVERLAPPED ov{};
+                ov.Offset = static_cast<DWORD>(offsets[i] & 0xFFFFFFFFull);
+                ov.OffsetHigh = static_cast<DWORD>(offsets[i] >> 32);
+                DWORD got = 0;
+                const DWORD want = static_cast<DWORD>(bf_row.size() * sizeof(std::uint16_t));
+                if (!::ReadFile(file_, bf_row.data(), want, &got, &ov) || got != want) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+#else
+                const ssize_t got = ::pread(fd_, bf_row.data(), bf_row.size() * sizeof(std::uint16_t),
+                                            static_cast<off_t>(offsets[i]));
                 if (got != static_cast<ssize_t>(bf_row.size() * sizeof(std::uint16_t))) {
                     failed.store(true, std::memory_order_relaxed);
                     return;
                 }
+#endif
                 float* out_row = dst_fp32 + i * ple_head_dim;
                 for (std::size_t d = 0; d < ple_head_dim; ++d) {
                     const std::uint32_t bits = static_cast<std::uint32_t>(bf_row[d]) << 16;
@@ -488,7 +552,11 @@ private:
         return out;
     }
 
+#ifdef _WIN32
+    HANDLE file_ = INVALID_HANDLE_VALUE;
+#else
     int fd_ = -1;
+#endif
     const std::byte* mapped_ = nullptr;
     std::size_t file_size_ = 0;
     std::vector<std::int64_t> multipliers_, head_offsets_, head_vocab_;

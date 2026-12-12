@@ -1,10 +1,20 @@
 #include "ling_pack.hpp"
 #include "ling_ops.hpp"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <bit>
 #include <cerrno>
@@ -130,6 +140,37 @@ Pack::Pack(const std::filesystem::path& root, Kind kind) {
         validate_nextn();
     }
 
+#ifdef _WIN32
+    const auto bin_path = root / "weights.bin";
+    HANDLE file_handle = ::CreateFileW(bin_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file_handle == INVALID_HANDLE_VALUE) {
+        throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(),
+                                "open Ling weights.bin");
+    }
+    LARGE_INTEGER file_sz{};
+    if (!::GetFileSizeEx(file_handle, &file_sz) || file_sz.QuadPart <= 0 ||
+        static_cast<std::uintmax_t>(file_sz.QuadPart) != bytes) {
+        ::CloseHandle(file_handle);
+        throw std::runtime_error("Ling weights.bin changed during open");
+    }
+    HANDLE mapping = ::CreateFileMappingW(file_handle, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!mapping) {
+        const DWORD err = ::GetLastError();
+        ::CloseHandle(file_handle);
+        throw std::system_error(static_cast<int>(err), std::system_category(),
+                                "CreateFileMapping Ling weights.bin");
+    }
+    void* address = ::MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+    const DWORD map_err = ::GetLastError();
+    ::CloseHandle(mapping);
+    ::CloseHandle(file_handle);
+    if (!address) {
+        throw std::system_error(static_cast<int>(map_err), std::system_category(),
+                                "MapViewOfFile Ling weights.bin");
+    }
+    mapped_ = static_cast<const std::byte*>(address);
+#else
     const int fd = open((root / "weights.bin").c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         throw std::system_error(errno, std::generic_category(), "open Ling weights.bin");
@@ -147,6 +188,7 @@ Pack::Pack(const std::filesystem::path& root, Kind kind) {
         throw std::system_error(error, std::generic_category(), "mmap Ling weights.bin");
     }
     mapped_ = static_cast<const std::byte*>(address);
+#endif
 }
 
 void Pack::validate_nextn() const {
@@ -183,7 +225,11 @@ Pack::~Pack() {
 
 void Pack::release_payload() noexcept {
     if (mapped_) {
+#ifdef _WIN32
+        ::UnmapViewOfFile(mapped_);
+#else
         munmap(const_cast<std::byte*>(mapped_), size_);
+#endif
         mapped_ = nullptr;
     }
 }
