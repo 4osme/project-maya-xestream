@@ -541,6 +541,125 @@ std::uint32_t sample_logits_serve(std::vector<float>& logits, const ServeGenReq&
     return chosen;
 }
 
+// Lossless speculative verification for temperature > 0 (greedy draft q(d)=1 -> accept with prob p(d),
+// else sample from residual distribution p'(x) proportional to p(x) for x != d).
+// When draft_token == 0xFFFFFFFFu, draws directly from p(x) (bonus token).
+std::pair<bool, std::uint32_t> verify_or_sample_mtp_serve(
+    std::span<const float> logits, const ServeGenReq& req, std::uint32_t draft_token,
+    std::mt19937_64& rng) {
+    const std::size_t n = logits.size();
+    if (n == 0) return {false, 0};
+    float max_l = -std::numeric_limits<float>::infinity();
+    std::uint32_t best_id = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (std::isfinite(logits[i]) && logits[i] > max_l) {
+            max_l = logits[i];
+            best_id = static_cast<std::uint32_t>(i);
+        }
+    }
+    if (!std::isfinite(max_l)) return {false, 0};
+
+    std::vector<std::pair<float, std::uint32_t>> cand;
+    const std::size_t tk = static_cast<std::size_t>(req.top_k);
+    if (tk > 0 && tk < n) {
+        // Fast threshold prefilter before nth_element: keep top_k candidates cleanly.
+        const float cutoff = max_l - 25.0f * req.temperature;
+        cand.reserve(std::min<std::size_t>(n, 4096));
+        for (std::size_t i = 0; i < n; ++i) {
+            if (std::isfinite(logits[i]) && logits[i] >= cutoff) {
+                cand.emplace_back(logits[i], static_cast<std::uint32_t>(i));
+            }
+        }
+        if (cand.size() < tk) {
+            cand.clear();
+            cand.reserve(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                if (std::isfinite(logits[i])) cand.emplace_back(logits[i], static_cast<std::uint32_t>(i));
+            }
+        }
+        if (cand.size() > tk) {
+            std::nth_element(cand.begin(), cand.begin() + tk, cand.end(),
+                             [](const auto& a, const auto& b) { return a.first > b.first; });
+            cand.resize(tk);
+        }
+        std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    } else {
+        const float cutoff = max_l - 25.0f * req.temperature;
+        cand.reserve(2048);
+        for (std::size_t i = 0; i < n; ++i) {
+            if (std::isfinite(logits[i]) && logits[i] >= cutoff) {
+                cand.emplace_back(logits[i], static_cast<std::uint32_t>(i));
+            }
+        }
+        std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    }
+    if (cand.empty()) {
+        return {draft_token == best_id, best_id};
+    }
+
+    const double inv_t = 1.0 / static_cast<double>(req.temperature);
+    const float cmax = cand[0].first;
+    if (req.min_p > 0.0f) {
+        const float min_logit = cmax + std::log(req.min_p);
+        std::size_t keep = 1;
+        while (keep < cand.size() && cand[keep].first >= min_logit) ++keep;
+        cand.resize(keep);
+    }
+    std::vector<double> probs(cand.size());
+    double sum = 0.0;
+    for (std::size_t i = 0; i < cand.size(); ++i) {
+        probs[i] = std::exp(static_cast<double>(cand[i].first - cmax) * inv_t);
+        sum += probs[i];
+    }
+    if (req.top_p > 0.0f && req.top_p < 1.0f && sum > 0.0) {
+        double cum = 0.0;
+        std::size_t keep = cand.size();
+        for (std::size_t i = 0; i < cand.size(); ++i) {
+            cum += probs[i] / sum;
+            if (cum >= static_cast<double>(req.top_p)) { keep = i + 1; break; }
+        }
+        cand.resize(keep);
+        probs.resize(keep);
+        sum = std::accumulate(probs.begin(), probs.end(), 0.0);
+    }
+    if (sum <= 0.0) {
+        return {draft_token == cand[0].second, cand[0].second};
+    }
+
+    auto draw_from = [&](double total) -> std::uint32_t {
+        if (total <= 0.0) return cand[0].second;
+        std::uniform_real_distribution<double> dist(0.0, total);
+        double r = dist(rng);
+        std::uint32_t picked = cand.back().second;
+        for (std::size_t i = 0; i < probs.size(); ++i) {
+            if (probs[i] <= 0.0) continue;
+            r -= probs[i];
+            if (r <= 0.0) { picked = cand[i].second; break; }
+        }
+        return picked;
+    };
+
+    if (draft_token == 0xFFFFFFFFu) {
+        return {true, draw_from(sum)};
+    }
+
+    std::size_t draft_idx = cand.size();
+    for (std::size_t i = 0; i < cand.size(); ++i) {
+        if (cand[i].second == draft_token) { draft_idx = i; break; }
+    }
+    const double p_draft = (draft_idx < cand.size()) ? (probs[draft_idx] / sum) : 0.0;
+    std::uniform_real_distribution<double> udist(0.0, 1.0);
+    if (udist(rng) < p_draft) {
+        return {true, draft_token};
+    }
+    double rem_sum = sum;
+    if (draft_idx < cand.size()) {
+        rem_sum -= probs[draft_idx];
+        probs[draft_idx] = 0.0;
+    }
+    return {false, draw_from(rem_sum)};
+}
+
 int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
                        const std::vector<std::uint32_t>& eos_ids) {
 #ifndef _WIN32
@@ -730,8 +849,9 @@ int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
         bool think_open = (req.think_end >= 0 && req.think_budget >= 0);
         std::int64_t think_count = 0;
         const bool has_penalties = (req.penalty_repeat != 1.0f || req.penalty_freq != 0.0f || req.penalty_present != 0.0f);
-        const bool can_fast_mtp = engine.mtp_enabled() && req.temperature <= 0.0f &&
+        const bool can_fast_mtp = engine.mtp_enabled() &&
                                   req.logit_bias.empty() && !has_penalties && req.logprobs < 0;
+        const bool mtp_greedy = (req.temperature <= 0.0f);
 
         std::size_t generated = 0;
         std::size_t mtp_rounds = 0;
@@ -748,9 +868,15 @@ int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
             }
         };
 
-        if (can_fast_mtp && (!think_open || req.think_budget > 4)) {
-            // Fast MTP greedy path (falls back to single-step if think_budget/WRAP approaches)
-            std::uint32_t expected = qwen4::greedy_token(logits);
+        if (can_fast_mtp && (!think_open || req.think_budget > 6)) {
+            // Fast MTP path (greedy zero-D2H for temp<=0, lossless speculative sampling for temp>0)
+            auto verify_cb = [&](std::size_t /*step_idx*/, std::uint32_t draft_tok,
+                                 std::span<const float> row_logits) -> std::pair<bool, std::uint32_t> {
+                return verify_or_sample_mtp_serve(row_logits, req, draft_tok, rng);
+            };
+            std::uint32_t expected = mtp_greedy
+                ? qwen4::greedy_token(logits)
+                : verify_or_sample_mtp_serve(logits, req, 0xFFFFFFFFu, rng).second;
             while (generated < req.max_new) {
                 if (stop_flag.load(std::memory_order_relaxed)) { finish_reason = "cancel"; break; }
                 if (think_open && (wrap_flag.load(std::memory_order_relaxed) || think_count >= req.think_budget)) {
@@ -765,7 +891,7 @@ int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
                     break;
                 }
                 if (generated + 1 == req.max_new ||
-                    (think_open && (wrap_flag.load(std::memory_order_relaxed) || think_count + 4 >= req.think_budget))) {
+                    (think_open && (wrap_flag.load(std::memory_order_relaxed) || think_count + 6 >= req.think_budget))) {
                     std::cout << "T " << expected << '\n' << std::flush;
                     ++generated;
                     if (think_open) {
@@ -779,11 +905,19 @@ int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
                     emit_stat(generated);
                     if (generated >= req.max_new) { finish_reason = "length"; break; }
                     const std::uint32_t fed = expected;
-                    expected = engine.decode_greedy(0, fed);
+                    if (mtp_greedy) {
+                        expected = engine.decode_greedy(0, fed);
+                    } else {
+                        qwen4::DecodeItem item{0, fed};
+                        auto next_lg = engine.decode(std::span<const qwen4::DecodeItem>(&item, 1));
+                        expected = verify_or_sample_mtp_serve(next_lg, req, 0xFFFFFFFFu, rng).second;
+                    }
                     live_tokens.push_back(fed);
                     continue;
                 }
-                auto step = engine.decode_speculative_greedy(0, expected);
+                auto step = mtp_greedy
+                    ? engine.decode_speculative_greedy(0, expected)
+                    : engine.decode_speculative_sampled(0, expected, verify_cb);
                 ++mtp_rounds;
                 bool done_loop = false;
                 for (std::size_t ci = 0; ci < step.committed.size(); ++ci) {
@@ -1005,7 +1139,7 @@ int main(int argc, char** argv) try {
         else if (arg == "--cpu-cold-experts") settings.cpu_cold_experts = std::string(val);
         else if (arg == "--mtp-steps") {
             const auto v = number(val);
-            if (v < 1 || v > 3) throw std::invalid_argument("--mtp-steps must be 1..3");
+            if (v < 1 || v > 5) throw std::invalid_argument("--mtp-steps must be 1..5");
             settings.mtp_steps = v;
         }
         else if (arg == "--tokens") prompt = parse_tokens(val);

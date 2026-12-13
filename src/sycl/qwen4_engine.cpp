@@ -280,6 +280,10 @@ public:
             mapped_ = nullptr;
             file_size_ = 0;
         }
+        if (iocp_ != nullptr) {
+            ::CloseHandle(iocp_);
+            iocp_ = nullptr;
+        }
         if (file_ != INVALID_HANDLE_VALUE) {
             ::CloseHandle(file_);
             file_ = INVALID_HANDLE_VALUE;
@@ -330,7 +334,9 @@ public:
         }
 #ifdef _WIN32
         file_ = ::CreateFileW(bin_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+                              OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED,
+                              nullptr);
         if (file_ == INVALID_HANDLE_VALUE) {
             throw std::runtime_error("failed to open ple_ngram.bin (Win32 error " +
                                      std::to_string(::GetLastError()) + ")");
@@ -350,6 +356,16 @@ public:
                     }
                 }
             }
+        }
+        if (!mapped_) {
+            iocp_ = ::CreateIoCompletionPort(file_, nullptr, 0, 1);
+            if (!iocp_) {
+                throw std::runtime_error("failed to create IOCP for ple_ngram.bin (Win32 error " +
+                                         std::to_string(::GetLastError()) + ")");
+            }
+            skip_iocp_on_success_ = (::SetFileCompletionNotificationModes(
+                file_, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE) != 0);
+            cache_.assign(kCacheSlots, CacheEntry{});
         }
 #else
         fd_ = ::open(bin_path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -419,6 +435,111 @@ public:
             }
         }
 
+#ifdef _WIN32
+        if (!mapped_) {
+            constexpr std::size_t kQueueDepth = 64;
+            constexpr DWORD want = static_cast<DWORD>(ple_head_dim * sizeof(std::uint16_t));
+            struct IoSlot {
+                OVERLAPPED ov{};
+                std::size_t item_idx = 0;
+                std::uint64_t off = 0;
+                std::array<std::uint16_t, ple_head_dim> bf{};
+            };
+            std::array<IoSlot, kQueueDepth> slots{};
+            std::array<std::size_t, kQueueDepth> free_stack{};
+            std::size_t free_top = kQueueDepth;
+            for (std::size_t s = 0; s < kQueueDepth; ++s) free_stack[s] = s;
+
+            auto unpack_row = [&](std::size_t item_idx, const std::uint16_t* bf_row) {
+                float* out_row = dst_fp32 + item_idx * ple_head_dim;
+                for (std::size_t d = 0; d < ple_head_dim; ++d) {
+                    const std::uint32_t bits = static_cast<std::uint32_t>(bf_row[d]) << 16;
+                    out_row[d] = std::bit_cast<float>(bits);
+                }
+            };
+            auto cache_slot = [](std::uint64_t off) -> std::size_t {
+                return static_cast<std::size_t>(((off >> 8) * 11400714819323198485ull) >> (64 - kCacheBits));
+            };
+
+            std::size_t in_flight = 0;
+            std::size_t next_item = 0;
+            std::size_t ssd_reads = 0;
+            std::array<OVERLAPPED_ENTRY, kQueueDepth> completions{};
+
+            while (next_item < items || in_flight > 0) {
+                while (next_item < items && free_top > 0) {
+                    const std::uint64_t off = offsets[next_item];
+                    if (!cache_.empty()) {
+                        const auto& ce = cache_[cache_slot(off)];
+                        if (ce.off == off) {
+                            unpack_row(next_item, ce.bf.data());
+                            ++next_item;
+                            continue;
+                        }
+                    }
+                    const std::size_t s = free_stack[--free_top];
+                    auto& slot = slots[s];
+                    slot.ov = OVERLAPPED{};
+                    slot.ov.Offset = static_cast<DWORD>(off & 0xFFFFFFFFull);
+                    slot.ov.OffsetHigh = static_cast<DWORD>(off >> 32);
+                    slot.item_idx = next_item++;
+                    slot.off = off;
+                    DWORD got = 0;
+                    const BOOL ok = ::ReadFile(file_, slot.bf.data(), want, &got, &slot.ov);
+                    if (ok) {
+                        if (skip_iocp_on_success_) {
+                            if (got != want) throw std::runtime_error("ReadFile short read on ple_ngram.bin");
+                            unpack_row(slot.item_idx, slot.bf.data());
+                            if (!cache_.empty()) {
+                                auto& ce = cache_[cache_slot(slot.off)];
+                                ce.off = slot.off;
+                                ce.bf = slot.bf;
+                            }
+                            ++ssd_reads;
+                            free_stack[free_top++] = s;
+                        } else {
+                            ++in_flight;
+                        }
+                    } else {
+                        const DWORD err = ::GetLastError();
+                        if (err != ERROR_IO_PENDING) {
+                            throw std::runtime_error("ReadFile failed on ple_ngram.bin (Win32 error " +
+                                                     std::to_string(err) + ")");
+                        }
+                        ++in_flight;
+                    }
+                }
+                if (in_flight > 0) {
+                    ULONG removed = 0;
+                    if (!::GetQueuedCompletionStatusEx(iocp_, completions.data(),
+                                                       static_cast<ULONG>(kQueueDepth),
+                                                       &removed, INFINITE, FALSE) || removed == 0) {
+                        throw std::runtime_error("GetQueuedCompletionStatusEx failed on ple_ngram.bin (Win32 error " +
+                                                 std::to_string(::GetLastError()) + ")");
+                    }
+                    for (ULONG c = 0; c < removed; ++c) {
+                        if (completions[c].dwNumberOfBytesTransferred != want) {
+                            throw std::runtime_error("overlapped ReadFile short read on ple_ngram.bin");
+                        }
+                        const auto* ov_ptr = completions[c].lpOverlapped;
+                        const auto* slot_ptr = reinterpret_cast<const IoSlot*>(ov_ptr);
+                        const std::size_t s = static_cast<std::size_t>(slot_ptr - slots.data());
+                        unpack_row(slots[s].item_idx, slots[s].bf.data());
+                        if (!cache_.empty()) {
+                            auto& ce = cache_[cache_slot(slots[s].off)];
+                            ce.off = slots[s].off;
+                            ce.bf = slots[s].bf;
+                        }
+                        ++ssd_reads;
+                        --in_flight;
+                        free_stack[free_top++] = s;
+                    }
+                }
+            }
+            read_ops += ssd_reads;
+            return ssd_reads * ple_head_dim * sizeof(std::uint16_t);
+        }
+#endif
         const std::size_t threads = mapped_
             ? (items < 256 ? 1 : std::min<std::size_t>(std::max(1u, std::thread::hardware_concurrency()), 8))
             : read_threads(items);
@@ -553,7 +674,16 @@ private:
     }
 
 #ifdef _WIN32
+    static constexpr unsigned kCacheBits = 19; // 524,288 x 264 B ~= 138 MiB direct-mapped RAM cache
+    static constexpr std::size_t kCacheSlots = std::size_t{1} << kCacheBits;
+    struct CacheEntry {
+        std::uint64_t off = std::numeric_limits<std::uint64_t>::max();
+        std::array<std::uint16_t, ple_head_dim> bf{};
+    };
     HANDLE file_ = INVALID_HANDLE_VALUE;
+    HANDLE iocp_ = nullptr;
+    bool skip_iocp_on_success_ = false;
+    mutable std::vector<CacheEntry> cache_;
 #else
     int fd_ = -1;
 #endif
@@ -775,10 +905,11 @@ struct Lane {
             ple_val_out = vram.alloc<float>(rows * hidden);
         }
 
-        // Reserve at least 2*vocab for MTP 2-token speculative verification
-        logits = vram.alloc<float>(std::max<std::size_t>(std::max<std::size_t>(2, max_sequences) * vocab, rows * expert_count));
-        argmax_ids = vram.alloc<std::uint32_t>(std::max<std::size_t>(2, max_sequences));
-        argmax_host = pinned.alloc<std::uint32_t>(std::max<std::size_t>(2, max_sequences));
+        // Reserve at least 6*vocab for MTP up to 5-step speculative verification
+        const std::size_t logit_rows = std::max<std::size_t>(6, max_sequences);
+        logits = vram.alloc<float>(std::max<std::size_t>(logit_rows * vocab, rows * expert_count));
+        argmax_ids = vram.alloc<std::uint32_t>(logit_rows);
+        argmax_host = pinned.alloc<std::uint32_t>(logit_rows);
         token_ids_dev = vram.alloc<std::uint32_t>(rows);
         token_ids_host = pinned.alloc<std::uint32_t>(rows);
         selection = vram.alloc<Selection>(rows);
@@ -1129,7 +1260,7 @@ struct Engine::Impl {
                         ledger[d].target_gdn += lane.vram.allocated() - g0;
                     }
                 }
-                const std::size_t mtp_ckpt_slots = std::clamp<std::size_t>(s.mtp_steps, 1, 3);
+                const std::size_t mtp_ckpt_slots = std::clamp<std::size_t>(s.mtp_steps, 1, 5);
                 if (s.enable_mtp && !qsa_layer(l)) {
                     const auto g0 = lane.vram.allocated();
                     layer[l].ckpt_history = lane.vram.alloc<float>(mtp_ckpt_slots * gdn_qkv_width * (gdn_conv_taps - 1));
@@ -2257,9 +2388,17 @@ struct Engine::Impl {
         })};
         mark(deps, pb.embed_ms, t0);
 
-        // Overlap PLE SSD reads with embedding + Layer 0 during prefill (rows >= 16).
+        // Overlap PLE SSD reads with embedding + Layer 0 during prefill and MTP verify (rows >= 2).
         std::future<std::pair<std::size_t, std::size_t>> ple_future;
-        if (ple_reader.active() && rows >= 16 && !save_gdn_after_row0) {
+        if (ple_reader.active() && rows >= 2) {
+            if (save_gdn_after_row0 && rows <= 6) {
+                auto tmp_prev = ple_prev_tokens[sequence];
+                for (std::size_t r = 0; r + 1 < rows; ++r) {
+                    tmp_prev[0] = tmp_prev[1];
+                    tmp_prev[1] = tokens[r];
+                    ckpt_ple_prev_tokens[r] = tmp_prev;
+                }
+            }
             for (std::size_t d = 0; d < lanes.size(); ++d) {
                 if (ple_layer >= ranges[d].first && ple_layer < ranges[d].second) {
                     auto* prev_ref = &ple_prev_tokens[sequence];
@@ -2292,7 +2431,7 @@ struct Engine::Impl {
                         const auto [bytes, reads] = ple_future.get();
                         stats.ple_bytes += bytes;
                         stats.ple_reads += reads;
-                    } else if (save_gdn_after_row0 && rows >= 2 && rows <= 4) {
+                    } else if (save_gdn_after_row0 && rows >= 2 && rows <= 6) {
                         for (std::size_t r = 0; r < rows; ++r) {
                             stats.ple_bytes += ple_reader.lookup_batch(tokens.subspan(r, 1), ple_prev_tokens[sequence],
                                                                        lane.ple_host + r * hidden, stats.ple_reads);
@@ -2302,7 +2441,7 @@ struct Engine::Impl {
                         stats.ple_bytes += ple_reader.lookup_batch(tokens, ple_prev_tokens[sequence],
                                                                    lane.ple_host, stats.ple_reads);
                     }
-                    auto up = lane.copy.memcpy(lane.ple_in, lane.ple_host, rows * hidden * sizeof(float));
+                    auto up = lane.compute.memcpy(lane.ple_in, lane.ple_host, rows * hidden * sizeof(float));
                     auto bf = cast_fp32_to_bf16(lane.compute, lane.ple_in, lane.ple_in_bf, rows * hidden, {up});
                     const auto pk = proj(m.ple_key, w.fixed.at(m.ple_key));
                     const auto pv = proj(m.ple_value, w.fixed.at(m.ple_value));
@@ -2328,7 +2467,7 @@ struct Engine::Impl {
                     Events ple_deps = deps;
                     ple_deps.push_back(kp);
                     ple_deps.push_back(vp);
-                    if (save_gdn_after_row0 && rows >= 2 && rows <= 4 && w.ckpt_ple_history) {
+                    if (save_gdn_after_row0 && rows >= 2 && rows <= 6 && w.ckpt_ple_history) {
                         constexpr std::size_t p_stride = ple_width * ple_conv_state_len;
                         Events cur_deps = ple_deps;
                         for (std::size_t r = 0; r < rows; ++r) {
@@ -2338,9 +2477,9 @@ struct Engine::Impl {
                                                fp(w, m.ple_norm_key), fp(w, m.ple_norm_query),
                                                w.sequence[sequence].ple_history, lane.hc_fp + r * ple_width, cur_deps);
                             if (r + 1 < rows) {
-                                auto cp = lane.copy.memcpy(w.ckpt_ple_history + r * p_stride,
-                                                           w.sequence[sequence].ple_history,
-                                                           p_stride * sizeof(float), pr);
+                                auto cp = lane.compute.memcpy(w.ckpt_ple_history + r * p_stride,
+                                                              w.sequence[sequence].ple_history,
+                                                              p_stride * sizeof(float), pr);
                                 cur_deps = {cp};
                             } else {
                                 deps = {pr};
@@ -2543,7 +2682,7 @@ struct Engine::Impl {
                     GdnProfile gprof;
                     const bool collect_gdn = prof && (rows > 1);
                     const bool gdn_quant_out = use_quant && !non_routed_hadamard;
-                    if (save_gdn_after_row0 && rows >= 2 && rows <= 4 && w.ckpt_history) {
+                    if (save_gdn_after_row0 && rows >= 2 && rows <= 6 && w.ckpt_history) {
                         GdnArgs gargs{lane.qkv, lane.z, lane.a, lane.b,
                                       fp(w, m.a_log), fp(w, m.dt_bias), fp(w, m.conv), fp(w, m.gdn_norm),
                                       seq.history, seq.state, lane.att_out,
@@ -4185,12 +4324,12 @@ struct Engine::Impl {
             return {{expected_token}, std::move(logits)};
         }
         const std::size_t k_steps = std::min<std::size_t>(
-            std::clamp<std::size_t>(settings.mtp_steps, 1, 3),
+            std::clamp<std::size_t>(settings.mtp_steps, 1, 5),
             settings.context - positions[sequence] - 1);
         const std::size_t start_pos = positions[sequence];
         const std::size_t mpos0 = mtp_positions[sequence];
         const auto td0 = settings.profile ? Clock::now() : Clock::time_point{};
-        std::array<std::uint32_t, 4> batch{};
+        std::array<std::uint32_t, 6> batch{};
         batch[0] = expected_token;
         for (std::size_t s = 0; s < k_steps; ++s) {
             batch[s + 1] = predict_mtp_draft(sequence, batch[s], true,
@@ -4247,12 +4386,12 @@ struct Engine::Impl {
             return {{expected_token}, decode_greedy(sequence, expected_token)};
         }
         const std::size_t k_steps = std::min<std::size_t>(
-            std::clamp<std::size_t>(settings.mtp_steps, 1, 3),
+            std::clamp<std::size_t>(settings.mtp_steps, 1, 5),
             settings.context - positions[sequence] - 1);
         const std::size_t start_pos = positions[sequence];
         const std::size_t mpos0 = mtp_positions[sequence];
         const auto td0 = settings.profile ? Clock::now() : Clock::time_point{};
-        std::array<std::uint32_t, 4> batch{};
+        std::array<std::uint32_t, 6> batch{};
         batch[0] = expected_token;
         for (std::size_t s = 0; s < k_steps; ++s) {
             batch[s + 1] = predict_mtp_draft(sequence, batch[s], true,
@@ -4289,6 +4428,72 @@ struct Engine::Impl {
         }
         std::vector<std::uint32_t> committed(batch.begin(), batch.begin() + accepted + 1);
         return {std::move(committed), ids[accepted]};
+    }
+
+    SpeculativeGreedyStep decode_speculative_sampled(std::size_t sequence, std::uint32_t expected_token,
+                                                     const Engine::SpeculativeVerifyFn& verify_fn) {
+        if (!mtp || !mtp->active() || positions[sequence] + 2 > settings.context) {
+            auto logits = forward_impl(sequence, {&expected_token, 1}, {}, 1, false);
+            auto [_, next_tok] = verify_fn(0, 0xFFFFFFFFu, logits);
+            return {{expected_token}, next_tok};
+        }
+        const std::size_t k_steps = std::min<std::size_t>(
+            std::clamp<std::size_t>(settings.mtp_steps, 1, 5),
+            settings.context - positions[sequence] - 1);
+        const std::size_t start_pos = positions[sequence];
+        const std::size_t mpos0 = mtp_positions[sequence];
+        const auto td0 = settings.profile ? Clock::now() : Clock::time_point{};
+        std::array<std::uint32_t, 6> batch{};
+        batch[0] = expected_token;
+        for (std::size_t s = 0; s < k_steps; ++s) {
+            batch[s + 1] = predict_mtp_draft(sequence, batch[s], true,
+                                             s == 0 ? nullptr : mtp->streams_dev());
+        }
+        if (settings.profile) prof_decode.mtp_draft_ms += elapsed_ms(td0);
+        stats.mtp_drafts += k_steps;
+
+        auto verify_logits = forward_impl(sequence, std::span<const std::uint32_t>(batch.data(), k_steps + 1),
+                                          {}, k_steps + 1, true);
+        auto& last = *lanes.back();
+        std::size_t accepted = 0;
+        std::uint32_t next_tok = 0;
+        bool rejected = false;
+        for (std::size_t s = 0; s < k_steps; ++s) {
+            const auto row_s = std::span<const float>(verify_logits).subspan(s * vocab, vocab);
+            auto [ok, replacement] = verify_fn(s, batch[s + 1], row_s);
+            if (ok) {
+                ++accepted;
+            } else {
+                next_tok = replacement;
+                rejected = true;
+                break;
+            }
+        }
+        if (!rejected) {
+            const auto row_bonus = std::span<const float>(verify_logits).subspan(k_steps * vocab, vocab);
+            auto [_, bonus] = verify_fn(k_steps, 0xFFFFFFFFu, row_bonus);
+            next_tok = bonus;
+        }
+        stats.mtp_accepted += accepted;
+        if (accepted < k_steps) {
+            restore_gdn_checkpoint(sequence, accepted);
+            positions[sequence] = start_pos + accepted + 1;
+        }
+        const auto td1 = settings.profile ? Clock::now() : Clock::time_point{};
+        mtp_positions[sequence] = mpos0 + 1;
+        if (accepted > 0) {
+            prime_mtp_accepted(sequence, mpos0 + 1, std::span<const std::uint32_t>(batch.data() + 1, accepted));
+            mtp_positions[sequence] = mpos0 + 1 + accepted;
+        }
+        mtp_streams_ready = last.copy.memcpy(mtp_last_streams,
+                                             mtp_prefill_streams + accepted * hc_width,
+                                             hc_width * sizeof(float));
+        if (settings.profile) {
+            mtp_streams_ready->wait_and_throw();
+            prof_decode.mtp_draft_ms += elapsed_ms(td1);
+        }
+        std::vector<std::uint32_t> committed(batch.begin(), batch.begin() + accepted + 1);
+        return {std::move(committed), next_tok};
     }
 
     void reset_sequence(std::size_t sequence) {
@@ -4372,7 +4577,7 @@ struct Engine::Impl {
     std::array<std::size_t, max_sequences> positions{};
     std::array<std::size_t, max_sequences> mtp_positions{};
     std::array<std::array<std::uint32_t, 2>, max_sequences> ple_prev_tokens{};
-    std::array<std::array<std::uint32_t, 2>, 3> ckpt_ple_prev_tokens{};
+    std::array<std::array<std::uint32_t, 2>, 5> ckpt_ple_prev_tokens{};
     void print_profile() const {
         auto dump = [](const char* label, const PhaseBuckets& b) {
             if (!b.calls) return;
@@ -4535,6 +4740,11 @@ SpeculativeStep Engine::decode_speculative(std::size_t sequence, std::uint32_t e
 
 SpeculativeGreedyStep Engine::decode_speculative_greedy(std::size_t sequence, std::uint32_t expected_token) {
     return impl_->decode_speculative_greedy(sequence, expected_token);
+}
+
+SpeculativeGreedyStep Engine::decode_speculative_sampled(std::size_t sequence, std::uint32_t expected_token,
+                                                         const SpeculativeVerifyFn& verify_fn) {
+    return impl_->decode_speculative_sampled(sequence, expected_token, verify_fn);
 }
 
 std::vector<float> Engine::encode_vision(std::span<const float> patches,

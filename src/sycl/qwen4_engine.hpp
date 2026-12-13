@@ -4,6 +4,7 @@
 #include "qwen4_vision.hpp"
 
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 #include <utility>
@@ -95,6 +96,10 @@ public:
     std::uint32_t decode_greedy(std::size_t sequence, std::uint32_t token);
     SpeculativeStep decode_speculative(std::size_t sequence, std::uint32_t expected_token);
     SpeculativeGreedyStep decode_speculative_greedy(std::size_t sequence, std::uint32_t expected_token);
+    using SpeculativeVerifyFn = std::function<std::pair<bool, std::uint32_t>(
+        std::size_t step_idx, std::uint32_t draft_token, std::span<const float> logits)>;
+    SpeculativeGreedyStep decode_speculative_sampled(std::size_t sequence, std::uint32_t expected_token,
+                                                     const SpeculativeVerifyFn& verify_fn);
 
     // Encode preprocessed patches [N_patches, 1536] -> [N_merged_tokens, 2048] on GPU 0 (B70).
     std::vector<float> encode_vision(std::span<const float> patches,

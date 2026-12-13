@@ -355,7 +355,7 @@ if not defined XESTREAM_PORT set "XESTREAM_PORT=8080"
 if not defined XESTREAM_CONTEXT set "XESTREAM_CONTEXT=65536"
 if not defined XESTREAM_PREFILL_BATCH set "XESTREAM_PREFILL_BATCH=2048"
 if not defined XESTREAM_EFFORT set "XESTREAM_EFFORT=high"
-if not defined XESTREAM_EXTRA_ARGS set "XESTREAM_EXTRA_ARGS=--gpus 0 --mtp --mtp-quant w4 --mtp-steps 2"
+if not defined XESTREAM_EXTRA_ARGS set "XESTREAM_EXTRA_ARGS=--gpus 0 --mtp --mtp-quant w4 --mtp-steps 3"
 
 echo.
 echo [XeStream] Binary  : !XESTREAM_BIN_FOUND!
@@ -411,7 +411,7 @@ echo   XESTREAM_PORT           HTTP port ^(default: 8080^)
 echo   XESTREAM_CONTEXT        Max context length ^(default: 65536^)
 echo   XESTREAM_PREFILL_BATCH  Prefill batch size ^(default: 2048^)
 echo   XESTREAM_EFFORT         Default reasoning_effort: xhigh^|high^|low^|off ^(default: high^)
-echo   XESTREAM_EXTRA_ARGS     Extra engine flags ^(default: --gpus 0 --mtp --mtp-quant w4 --mtp-steps 2^)
+echo   XESTREAM_EXTRA_ARGS     Extra engine flags ^(default: --gpus 0 --mtp --mtp-quant w4 --mtp-steps 3^)
 echo   XESTREAM_BMG_DEVICES    AOT target list when building ^(default: bmg-g21,bmg-g31,lnl-m,arl-h^)
 echo   ONEAPI_DEVICE_SELECTOR  SYCL device selector ^(default: level_zero:gpu^)
 echo.
