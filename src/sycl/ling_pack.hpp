@@ -31,6 +31,7 @@ public:
     const Tensor& tensor(std::string_view name, std::size_t outputs, std::size_t inputs,
                          std::size_t batches = 1) const;
     const void* data(const Tensor& tensor) const;
+    void read_into(const Tensor& tensor, std::size_t sub_offset, void* dst, std::size_t len) const;
     void release_payload() noexcept;
     bool expert_per_channel() const noexcept { return expert_per_channel_; }
     bool non_routed_per_channel() const noexcept { return non_routed_per_channel_; }
@@ -44,7 +45,10 @@ public:
     const std::string& format_name() const noexcept { return format_name_; }
 private:
     void validate_nextn() const;
-    const std::byte* mapped_ = nullptr;
+    void ensure_mapped() const;
+    mutable const std::byte* mapped_ = nullptr;
+    void* file_handle_ = nullptr; // Win32 HANDLE when _WIN32
+    int fd_ = -1;                 // POSIX fd when !_WIN32
     std::size_t size_ = 0;
     std::unordered_map<std::string, Tensor> index_;
     bool expert_per_channel_ = false;

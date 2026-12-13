@@ -597,12 +597,11 @@ public:
         if (auto it = res.find(key); it != res.end()) return it->second;
         auto* p = suballocate(t->bytes);
         if (host_) {
-            std::memcpy(p, pack.data(*t), t->bytes);
+            pack.read_into(*t, 0, p, t->bytes);
         } else {
-            const auto* src = static_cast<const std::byte*>(pack.data(*t));
             for (std::size_t i = 0; i < t->bytes; i += upload_size_) {
                 const auto size = std::min(upload_size_, t->bytes - i);
-                std::memcpy(upload_, src + i, size);
+                pack.read_into(*t, i, upload_, size);
                 q_.memcpy(p + i, upload_, size).wait_and_throw();
             }
         }
@@ -620,7 +619,7 @@ public:
         if (const auto found = blobs.find(key); found != blobs.end()) return expert_views(found->second, refs);
         auto* blob = suballocate(total_bytes(refs));
         auto views = expert_views(blob, refs);
-        for (std::size_t i = 0; i < refs.size(); ++i) std::memcpy(views[i], pack.data(*refs[i]), refs[i]->bytes);
+        for (std::size_t i = 0; i < refs.size(); ++i) pack.read_into(*refs[i], 0, views[i], refs[i]->bytes);
         blobs.emplace(key, blob);
         return views;
     }
@@ -1258,7 +1257,7 @@ struct Engine::Impl {
 
         if (s.emb_host) {
             emb_host_words.resize(embed->bytes / sizeof(std::uint32_t));
-            std::memcpy(emb_host_words.data(), pack.data(*embed), embed->bytes);
+            pack.read_into(*embed, 0, emb_host_words.data(), embed->bytes);
             emb_stage_host = lanes.front()->pinned.alloc<float>(s.prefill_batch * hidden);
             std::cerr << "Qwen4 INT8 embedding kept in host RAM (" << (embed->bytes / (1024.0 * 1024.0)) << " MiB VRAM saved)\n";
         } else {

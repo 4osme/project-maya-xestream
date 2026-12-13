@@ -16,8 +16,10 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <bit>
 #include <cerrno>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -143,7 +145,7 @@ Pack::Pack(const std::filesystem::path& root, Kind kind) {
 #ifdef _WIN32
     const auto bin_path = root / "weights.bin";
     HANDLE file_handle = ::CreateFileW(bin_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (file_handle == INVALID_HANDLE_VALUE) {
         throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(),
                                 "open Ling weights.bin");
@@ -154,22 +156,7 @@ Pack::Pack(const std::filesystem::path& root, Kind kind) {
         ::CloseHandle(file_handle);
         throw std::runtime_error("Ling weights.bin changed during open");
     }
-    HANDLE mapping = ::CreateFileMappingW(file_handle, nullptr, PAGE_READONLY, 0, 0, nullptr);
-    if (!mapping) {
-        const DWORD err = ::GetLastError();
-        ::CloseHandle(file_handle);
-        throw std::system_error(static_cast<int>(err), std::system_category(),
-                                "CreateFileMapping Ling weights.bin");
-    }
-    void* address = ::MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
-    const DWORD map_err = ::GetLastError();
-    ::CloseHandle(mapping);
-    ::CloseHandle(file_handle);
-    if (!address) {
-        throw std::system_error(static_cast<int>(map_err), std::system_category(),
-                                "MapViewOfFile Ling weights.bin");
-    }
-    mapped_ = static_cast<const std::byte*>(address);
+    file_handle_ = file_handle;
 #else
     const int fd = open((root / "weights.bin").c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
@@ -181,13 +168,7 @@ Pack::Pack(const std::filesystem::path& root, Kind kind) {
         close(fd);
         throw std::runtime_error("Ling weights.bin changed during open");
     }
-    const auto address = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
-    const int error = errno;
-    close(fd);
-    if (address == MAP_FAILED) {
-        throw std::system_error(error, std::generic_category(), "mmap Ling weights.bin");
-    }
-    mapped_ = static_cast<const std::byte*>(address);
+    fd_ = fd;
 #endif
 }
 
@@ -232,6 +213,89 @@ void Pack::release_payload() noexcept {
 #endif
         mapped_ = nullptr;
     }
+#ifdef _WIN32
+    if (file_handle_) {
+        ::CloseHandle(static_cast<HANDLE>(file_handle_));
+        file_handle_ = nullptr;
+    }
+#else
+    if (fd_ >= 0) {
+        close(fd_);
+        fd_ = -1;
+    }
+#endif
+}
+
+void Pack::ensure_mapped() const {
+    if (mapped_) return;
+#ifdef _WIN32
+    if (!file_handle_) throw std::logic_error("Ling pack payload has already been released");
+    HANDLE mapping = ::CreateFileMappingW(static_cast<HANDLE>(file_handle_), nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!mapping) {
+        throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(),
+                                "CreateFileMapping Ling weights.bin");
+    }
+    void* address = ::MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+    const DWORD map_err = ::GetLastError();
+    ::CloseHandle(mapping);
+    if (!address) {
+        throw std::system_error(static_cast<int>(map_err), std::system_category(),
+                                "MapViewOfFile Ling weights.bin");
+    }
+    mapped_ = static_cast<const std::byte*>(address);
+#else
+    if (fd_ < 0) throw std::logic_error("Ling pack payload has already been released");
+    const auto address = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd_, 0);
+    if (address == MAP_FAILED) {
+        throw std::system_error(errno, std::generic_category(), "mmap Ling weights.bin");
+    }
+    mapped_ = static_cast<const std::byte*>(address);
+#endif
+}
+
+void Pack::read_into(const Tensor& t, std::size_t sub_offset, void* dst, std::size_t len) const {
+    if (sub_offset > t.bytes || len > t.bytes - sub_offset) {
+        throw std::out_of_range("Ling pack read_into out of tensor bounds");
+    }
+    if (len == 0) return;
+    if (mapped_) {
+        std::memcpy(dst, mapped_ + t.offset + sub_offset, len);
+        return;
+    }
+    const std::size_t file_off = t.offset + sub_offset;
+    auto* out = static_cast<std::byte*>(dst);
+    std::size_t done = 0;
+#ifdef _WIN32
+    if (!file_handle_) throw std::logic_error("Ling pack payload has already been released");
+    while (done < len) {
+        const std::size_t chunk = std::min<std::size_t>(len - done, 1u << 28);
+        const std::uint64_t pos = static_cast<std::uint64_t>(file_off + done);
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(pos & 0xFFFFFFFFull);
+        ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
+        DWORD got = 0;
+        if (!::ReadFile(static_cast<HANDLE>(file_handle_), out + done, static_cast<DWORD>(chunk), &got, &ov)) {
+            throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(),
+                                    "ReadFile Ling weights.bin");
+        }
+        if (got == 0) throw std::runtime_error("unexpected EOF reading Ling weights.bin");
+        done += static_cast<std::size_t>(got);
+    }
+#else
+    if (fd_ < 0) throw std::logic_error("Ling pack payload has already been released");
+    while (done < len) {
+        const ssize_t n = pread(fd_, out + done, len - done, static_cast<off_t>(file_off + done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            throw std::system_error(errno, std::generic_category(), "pread Ling weights.bin");
+        }
+        if (n == 0) throw std::runtime_error("unexpected EOF reading Ling weights.bin");
+        done += static_cast<std::size_t>(n);
+    }
+    if (sub_offset + len == t.bytes) {
+        (void)posix_fadvise(fd_, static_cast<off_t>(t.offset), static_cast<off_t>(t.bytes), POSIX_FADV_DONTNEED);
+    }
+#endif
 }
 
 const Tensor& Pack::tensor(std::string_view name, std::size_t outputs, std::size_t inputs,
@@ -248,7 +312,7 @@ const Tensor& Pack::tensor(std::string_view name, std::size_t outputs, std::size
 }
 
 const void* Pack::data(const Tensor& t) const {
-    if (!mapped_) throw std::logic_error("Ling pack payload is no longer mapped");
+    ensure_mapped();
     return mapped_ + t.offset;
 }
 
