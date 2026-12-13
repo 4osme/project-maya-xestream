@@ -2,16 +2,30 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <iomanip>
 #include <iostream>
+#include <limits>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
+#ifndef _WIN32
+#include <csignal>
+#endif
 
 namespace qwen4 = maya::qwen4;
 namespace {
@@ -125,6 +139,769 @@ std::uint32_t sample_logits(const std::vector<float>& logits, float temperature,
     return cand.back().second;
 }
 
+// ---- Upstream project-maya --serve protocol (docs/qwen4moe/PROTOCOL.md) ----
+constexpr std::uint32_t kQwen4VocabSize = 248320;
+constexpr std::array<std::uint32_t, 5> kDefaultQwen4Eos = {
+    248044, // <|endoftext|>
+    248046, // <|im_end|>
+    248063, // <|fim_pad|>
+    248064, // <|repo_name|>
+    248065, // <|file_sep|>
+};
+
+bool parse_float_strict(std::string_view sv, float& out) {
+    if (sv.empty()) return false;
+    std::string s(sv);
+    char* end = nullptr;
+    const double d = std::strtod(s.c_str(), &end);
+    if (end != s.c_str() + s.size()) return false;
+    if (!std::isfinite(d)) return false;
+    const float f = static_cast<float>(d);
+    if (!std::isfinite(f)) return false;
+    out = f;
+    return true;
+}
+
+bool parse_i64_strict(std::string_view sv, std::int64_t& out) {
+    if (sv.empty()) return false;
+    std::int64_t v = 0;
+    const auto r = std::from_chars(sv.data(), sv.data() + sv.size(), v);
+    if (r.ec != std::errc{} || r.ptr != sv.data() + sv.size()) return false;
+    out = v;
+    return true;
+}
+
+bool parse_seed_mod64(std::string_view sv, std::uint64_t& out) {
+    if (sv.empty()) return false;
+    std::uint64_t acc = 0;
+    for (char c : sv) {
+        if (c < '0' || c > '9') return false;
+        acc = acc * 10ull + static_cast<std::uint64_t>(c - '0');
+    }
+    out = acc;
+    return true;
+}
+
+struct ServeGenReq {
+    std::size_t max_new = 16;
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    std::int64_t top_k = 0;
+    float min_p = 0.0f;
+    std::uint64_t seed = 0;
+    bool has_seed = false;
+    float penalty_repeat = 1.0f;
+    float penalty_freq = 0.0f;
+    float penalty_present = 0.0f;
+    std::int64_t penalty_last_n = 64;
+    std::unordered_map<std::uint32_t, float> logit_bias;
+    std::int64_t logprobs = -1;
+    std::int64_t think_budget = -1;
+    std::int64_t think_end = -1;
+    std::int64_t think_end_also = -1;
+    std::vector<std::uint32_t> stop_ids;
+    bool cold = false;
+    std::vector<std::uint32_t> ids;
+};
+
+bool parse_serve_gen(std::string_view line, std::size_t context_limit, std::uint32_t vocab_size,
+                     ServeGenReq& req, std::string& err, std::size_t& counted_ids) {
+    counted_ids = 0;
+    std::vector<std::string_view> fields;
+    std::size_t p = 0;
+    while (p < line.size()) {
+        while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
+        if (p >= line.size()) break;
+        std::size_t q = p;
+        while (q < line.size() && line[q] != ' ' && line[q] != '\t') ++q;
+        fields.push_back(line.substr(p, q - p));
+        p = q;
+    }
+    if (fields.size() < 3 || fields[0] != "GEN") {
+        err = "malformed GEN line: expected GEN <max_new> [key=value...] <ids>";
+        return false;
+    }
+    // Parse IDs first so counted_ids is available even if max_new or a key fails.
+    {
+        std::string_view id_sv = fields.back();
+        if (id_sv.empty()) { err = "empty prompt ids"; return false; }
+        std::size_t pos = 0;
+        while (true) {
+            const auto comma = id_sv.find(',', pos);
+            std::string_view tok_sv = (comma == std::string_view::npos)
+                ? id_sv.substr(pos) : id_sv.substr(pos, comma - pos);
+            if (tok_sv.empty()) { err = "empty token id in prompt"; return false; }
+            std::int64_t tid = -1;
+            if (!parse_i64_strict(tok_sv, tid) || tid < 0 || static_cast<std::uint64_t>(tid) >= vocab_size) {
+                err = "invalid or out-of-vocabulary prompt token id: " + std::string(tok_sv);
+                return false;
+            }
+            req.ids.push_back(static_cast<std::uint32_t>(tid));
+            if (comma == std::string_view::npos) break;
+            pos = comma + 1;
+        }
+        counted_ids = req.ids.size();
+    }
+    // Parse max_new without overflow
+    {
+        std::string_view mn_sv = fields[1];
+        if (mn_sv.empty()) { err = "missing max_new"; return false; }
+        for (char c : mn_sv) {
+            if (c < '0' || c > '9') { err = "invalid max_new: " + std::string(mn_sv); return false; }
+        }
+        std::size_t mn = 0;
+        const auto r = std::from_chars(mn_sv.data(), mn_sv.data() + mn_sv.size(), mn);
+        if (r.ec == std::errc::result_out_of_range || mn > context_limit) {
+            const std::size_t room = (req.ids.size() + 8 < context_limit) ? (context_limit - req.ids.size() - 8) : 0;
+            err = "max_new exceeds context; there is room for " + std::to_string(room) + " new tokens";
+            return false;
+        }
+        if (r.ec != std::errc{} || mn < 1) {
+            err = "max_new must be a positive integer";
+            return false;
+        }
+        req.max_new = mn;
+    }
+    if (req.ids.size() + 8 > context_limit || req.max_new > context_limit - req.ids.size() - 8) {
+        const std::size_t room = (req.ids.size() + 8 < context_limit) ? (context_limit - req.ids.size() - 8) : 0;
+        err = "prompt + max_new exceeds context; there is room for " + std::to_string(room) + " new tokens";
+        return false;
+    }
+    // Parse key=value pairs
+    for (std::size_t i = 2; i + 1 < fields.size(); ++i) {
+        const auto eq = fields[i].find('=');
+        if (eq == std::string_view::npos || eq == 0) {
+            err = "expected key=value field, got: " + std::string(fields[i]);
+            return false;
+        }
+        const auto k = fields[i].substr(0, eq);
+        const auto v = fields[i].substr(eq + 1);
+        if (k == "temperature") {
+            if (!parse_float_strict(v, req.temperature) || req.temperature < 0.0f) {
+                err = "invalid temperature: " + std::string(v); return false;
+            }
+        } else if (k == "top_p") {
+            if (!parse_float_strict(v, req.top_p) || req.top_p <= 0.0f || req.top_p > 1.0f) {
+                err = "invalid top_p: " + std::string(v); return false;
+            }
+        } else if (k == "top_k") {
+            if (!parse_i64_strict(v, req.top_k) || req.top_k < 0) {
+                err = "invalid top_k: " + std::string(v); return false;
+            }
+        } else if (k == "min_p") {
+            if (!parse_float_strict(v, req.min_p) || req.min_p < 0.0f || req.min_p > 1.0f) {
+                err = "invalid min_p: " + std::string(v); return false;
+            }
+        } else if (k == "seed") {
+            if (!parse_seed_mod64(v, req.seed)) {
+                err = "invalid seed: " + std::string(v); return false;
+            }
+            req.has_seed = true;
+        } else if (k == "penalty_repeat") {
+            if (!parse_float_strict(v, req.penalty_repeat) || req.penalty_repeat <= 0.0f) {
+                err = "invalid penalty_repeat: " + std::string(v); return false;
+            }
+        } else if (k == "penalty_freq") {
+            if (!parse_float_strict(v, req.penalty_freq)) {
+                err = "invalid penalty_freq: " + std::string(v); return false;
+            }
+        } else if (k == "penalty_present") {
+            if (!parse_float_strict(v, req.penalty_present)) {
+                err = "invalid penalty_present: " + std::string(v); return false;
+            }
+        } else if (k == "penalty_last_n") {
+            if (!parse_i64_strict(v, req.penalty_last_n) || req.penalty_last_n < -1) {
+                err = "invalid penalty_last_n: " + std::string(v); return false;
+            }
+        } else if (k == "logprobs") {
+            if (!parse_i64_strict(v, req.logprobs) || req.logprobs < 0 || req.logprobs > 20) {
+                err = "invalid logprobs (must be 0..20): " + std::string(v); return false;
+            }
+        } else if (k == "think_budget") {
+            if (!parse_i64_strict(v, req.think_budget) || req.think_budget < 0) {
+                err = "invalid think_budget: " + std::string(v); return false;
+            }
+        } else if (k == "think_end") {
+            if (!parse_i64_strict(v, req.think_end) || req.think_end < 0 ||
+                static_cast<std::uint64_t>(req.think_end) >= vocab_size) {
+                err = "invalid think_end: " + std::string(v); return false;
+            }
+        } else if (k == "think_end_also") {
+            if (!parse_i64_strict(v, req.think_end_also) || req.think_end_also < 0 ||
+                static_cast<std::uint64_t>(req.think_end_also) >= vocab_size) {
+                err = "invalid think_end_also: " + std::string(v); return false;
+            }
+        } else if (k == "cold") {
+            if (v == "0") req.cold = false;
+            else if (v == "1") req.cold = true;
+            else { err = "invalid cold (must be 0 or 1): " + std::string(v); return false; }
+        } else if (k == "cvec" || k == "ablate") {
+            if (v != "0" && v != "1") { err = "invalid " + std::string(k) + ": " + std::string(v); return false; }
+        } else if (k == "stop_ids") {
+            if (!v.empty()) {
+                std::size_t sp = 0;
+                while (true) {
+                    const auto c = v.find(',', sp);
+                    auto item = (c == std::string_view::npos) ? v.substr(sp) : v.substr(sp, c - sp);
+                    std::int64_t sid = -1;
+                    if (!parse_i64_strict(item, sid) || sid < 0 ||
+                        static_cast<std::uint64_t>(sid) >= vocab_size) {
+                        err = "invalid stop_ids entry: " + std::string(item); return false;
+                    }
+                    req.stop_ids.push_back(static_cast<std::uint32_t>(sid));
+                    if (c == std::string_view::npos) break;
+                    sp = c + 1;
+                }
+            }
+        } else if (k == "logit_bias") {
+            if (!v.empty()) {
+                std::size_t bp = 0;
+                while (true) {
+                    const auto c = v.find(',', bp);
+                    auto item = (c == std::string_view::npos) ? v.substr(bp) : v.substr(bp, c - bp);
+                    const auto colon = item.find(':');
+                    if (colon == std::string_view::npos) {
+                        err = "invalid logit_bias entry: " + std::string(item); return false;
+                    }
+                    std::int64_t bid = -1;
+                    float bval = 0.0f;
+                    if (!parse_i64_strict(item.substr(0, colon), bid) || bid < 0 ||
+                        static_cast<std::uint64_t>(bid) >= vocab_size ||
+                        !parse_float_strict(item.substr(colon + 1), bval)) {
+                        err = "invalid logit_bias entry: " + std::string(item); return false;
+                    }
+                    req.logit_bias[static_cast<std::uint32_t>(bid)] = bval;
+                    if (c == std::string_view::npos) break;
+                    bp = c + 1;
+                }
+            }
+        }
+        // Unknown keys are silently ignored per PROTOCOL.md 3.2.
+    }
+    return true;
+}
+
+std::uint32_t sample_logits_serve(std::vector<float>& logits, const ServeGenReq& req,
+                                  const std::vector<std::uint32_t>& history, std::mt19937_64& rng,
+                                  std::string& lp_line_out, std::uint32_t forced_tok, bool use_forced,
+                                  bool& non_finite_out, bool& all_banned_out) {
+    non_finite_out = false;
+    all_banned_out = false;
+    lp_line_out.clear();
+    const std::size_t n = logits.size();
+    for (float v : logits) {
+        if (!std::isfinite(v)) { non_finite_out = true; return 0; }
+    }
+    // 1. Apply logit_bias (-100 or below acts as ban in server.py)
+    constexpr float kNegInf = -std::numeric_limits<float>::infinity();
+    for (const auto& [tid, bias] : req.logit_bias) {
+        if (tid < n) {
+            if (bias <= -100.0f) logits[tid] = kNegInf;
+            else logits[tid] += bias;
+        }
+    }
+    // 2. Apply penalties over penalty_last_n tokens
+    const bool has_pen = (req.penalty_repeat != 1.0f || req.penalty_freq != 0.0f || req.penalty_present != 0.0f);
+    if (has_pen && req.penalty_last_n != 0 && !history.empty()) {
+        const std::size_t win = (req.penalty_last_n < 0)
+            ? history.size()
+            : std::min<std::size_t>(history.size(), static_cast<std::size_t>(req.penalty_last_n));
+        std::unordered_map<std::uint32_t, std::uint32_t> counts;
+        counts.reserve(win);
+        for (std::size_t i = history.size() - win; i < history.size(); ++i) {
+            ++counts[history[i]];
+        }
+        for (const auto& [tid, cnt] : counts) {
+            if (tid >= n || !std::isfinite(logits[tid])) continue;
+            float& l = logits[tid];
+            if (req.penalty_repeat != 1.0f) {
+                l = (l > 0.0f) ? (l / req.penalty_repeat) : (l * req.penalty_repeat);
+            }
+            l -= static_cast<float>(cnt) * req.penalty_freq + req.penalty_present;
+        }
+    }
+    // Check if any token remains unbanned
+    float max_l = kNegInf;
+    std::uint32_t best_id = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (logits[i] > max_l) {
+            max_l = logits[i];
+            best_id = static_cast<std::uint32_t>(i);
+        }
+    }
+    if (!std::isfinite(max_l)) {
+        if (!use_forced) { all_banned_out = true; return 0; }
+    }
+    // 3. Optional logprobs (T=1 log-softmax over whole vocab after bias+penalties)
+    double log_z = 0.0;
+    std::vector<std::pair<float, std::uint32_t>> lp_top;
+    if (req.logprobs >= 0 && std::isfinite(max_l)) {
+        double sum_exp = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (std::isfinite(logits[i])) {
+                sum_exp += std::exp(static_cast<double>(logits[i] - max_l));
+            }
+        }
+        log_z = static_cast<double>(max_l) + std::log(sum_exp);
+        const std::size_t want = static_cast<std::size_t>(req.logprobs);
+        if (want > 0) {
+            lp_top.reserve(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                if (std::isfinite(logits[i])) lp_top.emplace_back(logits[i], static_cast<std::uint32_t>(i));
+            }
+            const std::size_t keep = std::min(want, lp_top.size());
+            std::partial_sort(lp_top.begin(), lp_top.begin() + keep, lp_top.end(),
+                              [](const auto& a, const auto& b) {
+                                  return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                              });
+            lp_top.resize(keep);
+        }
+    }
+    // 4. Pick token (forced, greedy, or top_k -> top_p -> min_p -> temperature -> draw)
+    std::uint32_t chosen = best_id;
+    if (use_forced) {
+        chosen = forced_tok;
+    } else if (req.temperature > 0.0f) {
+        std::vector<std::pair<float, std::uint32_t>> cand;
+        const std::size_t tk = static_cast<std::size_t>(req.top_k);
+        if (tk > 0 && tk < n) {
+            cand.reserve(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                if (std::isfinite(logits[i])) cand.emplace_back(logits[i], static_cast<std::uint32_t>(i));
+            }
+            if (cand.size() > tk) {
+                std::nth_element(cand.begin(), cand.begin() + tk, cand.end(),
+                                 [](const auto& a, const auto& b) { return a.first > b.first; });
+                cand.resize(tk);
+            }
+            std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        } else {
+            const float cutoff = max_l - 25.0f * req.temperature;
+            cand.reserve(2048);
+            for (std::size_t i = 0; i < n; ++i) {
+                if (std::isfinite(logits[i]) && logits[i] >= cutoff) {
+                    cand.emplace_back(logits[i], static_cast<std::uint32_t>(i));
+                }
+            }
+            std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        }
+        if (!cand.empty()) {
+            const double inv_t = 1.0 / static_cast<double>(req.temperature);
+            const float cmax = cand[0].first;
+            // Apply min_p (relative to max probability at T=1 or T; llama.cpp applies min_p before temp)
+            if (req.min_p > 0.0f) {
+                const float min_logit = cmax + std::log(req.min_p);
+                std::size_t keep = 1;
+                while (keep < cand.size() && cand[keep].first >= min_logit) ++keep;
+                cand.resize(keep);
+            }
+            std::vector<double> probs(cand.size());
+            double sum = 0.0;
+            for (std::size_t i = 0; i < cand.size(); ++i) {
+                probs[i] = std::exp(static_cast<double>(cand[i].first - cmax) * inv_t);
+                sum += probs[i];
+            }
+            if (req.top_p > 0.0f && req.top_p < 1.0f && sum > 0.0) {
+                double cum = 0.0;
+                std::size_t keep = cand.size();
+                for (std::size_t i = 0; i < cand.size(); ++i) {
+                    cum += probs[i] / sum;
+                    if (cum >= static_cast<double>(req.top_p)) { keep = i + 1; break; }
+                }
+                cand.resize(keep);
+                probs.resize(keep);
+                sum = std::accumulate(probs.begin(), probs.end(), 0.0);
+            }
+            if (sum > 0.0) {
+                std::uniform_real_distribution<double> dist(0.0, sum);
+                double r = dist(rng);
+                chosen = cand.back().second;
+                for (std::size_t i = 0; i < probs.size(); ++i) {
+                    r -= probs[i];
+                    if (r <= 0.0) { chosen = cand[i].second; break; }
+                }
+            } else {
+                chosen = cand[0].second;
+            }
+        }
+    }
+    // 5. Format LP line if requested
+    if (req.logprobs >= 0) {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(6);
+        const double chosen_lp = (chosen < n && std::isfinite(logits[chosen]) && std::isfinite(max_l))
+            ? (static_cast<double>(logits[chosen]) - log_z) : -9999.0;
+        oss << "LP " << chosen << ' ' << (chosen_lp < -9999.0 ? -9999.0 : chosen_lp);
+        for (const auto& [lv, tid] : lp_top) {
+            const double lp = static_cast<double>(lv) - log_z;
+            oss << ' ' << tid << ':' << (lp < -9999.0 ? -9999.0 : lp);
+        }
+        lp_line_out = oss.str();
+    }
+    return chosen;
+}
+
+int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
+                       const std::vector<std::uint32_t>& eos_ids) {
+#ifndef _WIN32
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+    std::cerr << "maya-qwen4moe: maya-qwen4-sycl (XeStream Intel Arc SYCL)\n";
+    std::cerr << "drafting: " << (engine.mtp_enabled() ? "mtp - MTP sidecar enabled" : "off - disabled") << "\n";
+    std::cerr << "maya-qwen4moe: session is up (serve, context " << settings.context << ")\n" << std::flush;
+
+    // Emit INFO line(s) + READY per PROTOCOL.md 2.1
+    std::ostringstream eos_csv;
+    for (std::size_t i = 0; i < eos_ids.size(); ++i) {
+        if (i) eos_csv << ',';
+        eos_csv << eos_ids[i];
+    }
+    const std::size_t total_experts = 40 * 256;
+    const std::size_t hot_slots = std::min<std::size_t>(total_experts, 40 * settings.hot_per_layer);
+    const std::size_t ram_slots = total_experts - hot_slots;
+    std::cout << "INFO engine=xestream-sycl"
+              << " engine_kind=qwen4moe"
+              << " arch=qwen4exp"
+              << " context=" << settings.context
+              << " kv=" << (settings.kv_bits == 4 ? "q4" : "q8")
+              << " experts=" << total_experts
+              << " expert_slots=" << hot_slots
+              << " ram_slots=" << ram_slots
+              << " backend=sycl"
+              << " spec=" << (engine.mtp_enabled() ? "mtp" : "off")
+              << " mtp=" << (engine.mtp_enabled() ? 1 : 0)
+              << " lookup=0"
+              << " vision=none"
+              << " logit_bias=1"
+              << " logprobs=20"
+              << " eos=" << eos_csv.str() << '\n';
+    std::cout << "READY " << settings.context << " stop\n" << std::flush;
+    if (!std::cout.good()) {
+        std::cerr << "maya-qwen4moe: the protocol output closed; ending\n" << std::flush;
+        return 1;
+    }
+
+    // Background stdin reader so STOP / PAUSE / WRAP / QUIT preempt immediately
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::string> queue;
+    std::atomic<bool> stop_flag{false};
+    std::atomic<bool> wrap_flag{false};
+    std::atomic<bool> quit_flag{false};
+    int pending_gens = 0;
+
+    std::thread reader([&]() {
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            if (line == "QUIT") {
+                stop_flag.store(true, std::memory_order_relaxed);
+                quit_flag.store(true, std::memory_order_relaxed);
+                cv.notify_all();
+                break;
+            }
+            if (line == "STOP" || line == "PAUSE" || line == "PAUSE keep" ||
+                line.starts_with("STOP ") || line.starts_with("PAUSE ")) {
+                std::lock_guard lk(mu);
+                if (pending_gens > 0) stop_flag.store(true, std::memory_order_relaxed);
+                continue;
+            }
+            if (line == "WRAP") {
+                std::lock_guard lk(mu);
+                if (pending_gens > 0) wrap_flag.store(true, std::memory_order_relaxed);
+                continue;
+            }
+            {
+                std::lock_guard lk(mu);
+                if (line.starts_with("GEN ") || line.starts_with("GENI ")) ++pending_gens;
+                queue.push_back(std::move(line));
+            }
+            cv.notify_one();
+        }
+        stop_flag.store(true, std::memory_order_relaxed);
+        quit_flag.store(true, std::memory_order_relaxed);
+        cv.notify_all();
+    });
+
+    std::vector<std::uint32_t> live_tokens;
+    const std::unordered_set<std::uint32_t> eos_set(eos_ids.begin(), eos_ids.end());
+
+    auto finish_gen_bookkeeping = [&]() {
+        std::lock_guard lk(mu);
+        if (pending_gens > 0) --pending_gens;
+        if (pending_gens == 0 && !quit_flag.load(std::memory_order_relaxed)) {
+            stop_flag.store(false, std::memory_order_relaxed);
+            wrap_flag.store(false, std::memory_order_relaxed);
+        }
+    };
+
+    int exit_code = 0;
+    while (true) {
+        std::string cmd;
+        {
+            std::unique_lock lk(mu);
+            cv.wait(lk, [&]() { return !queue.empty() || quit_flag.load(std::memory_order_relaxed); });
+            if (queue.empty() && quit_flag.load(std::memory_order_relaxed)) break;
+            cmd = std::move(queue.front());
+            queue.pop_front();
+        }
+
+        if (cmd.starts_with("GENI ")) {
+            std::cout << "ERR vision (GENI) is not enabled in --serve mode\n"
+                      << "DONE 0 0 0.0 0.0 cancel 0 0 0 0 0\n" << std::flush;
+            finish_gen_bookkeeping();
+            continue;
+        }
+        if (!cmd.starts_with("GEN ")) {
+            std::cout << "ERR unsupported command\n" << std::flush;
+            continue;
+        }
+
+        ServeGenReq req;
+        std::string err;
+        std::size_t counted_ids = 0;
+        if (!parse_serve_gen(cmd, settings.context, kQwen4VocabSize, req, err, counted_ids)) {
+            std::cout << "ERR " << err << '\n'
+                      << "DONE 0 " << counted_ids << " 0.0 0.0 cancel 0 0 0 0 0\n" << std::flush;
+            finish_gen_bookkeeping();
+            continue;
+        }
+
+        // Exact prefix reuse when live_tokens is a strict prefix of req.ids
+        std::size_t reused = 0;
+        if (!req.cold && !live_tokens.empty() && live_tokens.size() < req.ids.size() &&
+            std::equal(live_tokens.begin(), live_tokens.end(), req.ids.begin())) {
+            reused = live_tokens.size();
+        } else {
+            engine.reset_sequence(0);
+            live_tokens.clear();
+        }
+
+        const auto c_start = engine.counters();
+        const auto t_pp0 = Clock::now();
+        std::vector<float> logits;
+        bool cancelled = false;
+        const std::size_t total_prompt = req.ids.size();
+        for (std::size_t pos = reused; pos < total_prompt; pos += settings.prefill_batch) {
+            if (stop_flag.load(std::memory_order_relaxed)) {
+                cancelled = true;
+                break;
+            }
+            const std::size_t take = std::min(settings.prefill_batch, total_prompt - pos);
+            const bool is_last = (pos + take == total_prompt);
+            logits = engine.prefill(0, std::span(req.ids).subspan(pos, take), is_last);
+            live_tokens.insert(live_tokens.end(), req.ids.begin() + pos, req.ids.begin() + pos + take);
+            const std::size_t read_now = pos + take;
+            const double pp_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_pp0).count();
+            const std::size_t actual_read = read_now - reused;
+            const double pp_tok_s = (pp_ms > 0.0) ? (actual_read * 1000.0 / pp_ms) : 0.0;
+            std::cout << "PP " << read_now << ' ' << total_prompt << ' '
+                      << std::fixed << std::setprecision(1) << pp_ms << ' '
+                      << pp_tok_s << ' ' << reused << '\n' << std::flush;
+        }
+        const double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_pp0).count();
+        if (!std::cout.good()) {
+            std::cerr << "maya-qwen4moe: the protocol output closed; ending\n" << std::flush;
+            exit_code = 1;
+            break;
+        }
+
+        if (cancelled) {
+            const auto c_end = engine.counters();
+            const std::size_t hits = c_end.hot_hits - c_start.hot_hits;
+            const std::size_t lookups = c_end.routed_experts - c_start.routed_experts;
+            std::cout << "DONE 0 " << total_prompt << ' ' << std::fixed << std::setprecision(1)
+                      << prompt_ms << " 0.0 cancel 0 0 " << reused << ' ' << hits << ' ' << lookups
+                      << '\n' << std::flush;
+            finish_gen_bookkeeping();
+            if (quit_flag.load(std::memory_order_relaxed)) break;
+            continue;
+        }
+
+        // Decode loop
+        const auto t_dec0 = Clock::now();
+        std::mt19937_64 rng(req.has_seed ? req.seed : std::random_device{}());
+        std::vector<std::uint32_t> history = req.ids;
+        std::unordered_set<std::uint32_t> end_set = eos_set;
+        for (auto s : req.stop_ids) end_set.insert(s);
+        auto is_end = [&](std::uint32_t id) { return end_set.find(id) != end_set.end(); };
+
+        bool think_open = (req.think_end >= 0 && req.think_budget >= 0);
+        std::int64_t think_count = 0;
+        const bool has_penalties = (req.penalty_repeat != 1.0f || req.penalty_freq != 0.0f || req.penalty_present != 0.0f);
+        const bool can_fast_mtp = engine.mtp_enabled() && req.temperature <= 0.0f &&
+                                  req.logit_bias.empty() && !has_penalties && req.logprobs < 0;
+
+        std::size_t generated = 0;
+        std::size_t mtp_rounds = 0;
+        const char* finish_reason = "length";
+        bool had_err = false;
+
+        auto emit_stat = [&](std::size_t gen_n) {
+            if (gen_n > 0 && (gen_n % 8 == 0)) {
+                const double dec_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_dec0).count();
+                const double tok_s = (dec_ms > 0.0) ? (gen_n * 1000.0 / dec_ms) : 0.0;
+                const double ms_tok = (gen_n > 0) ? (dec_ms / gen_n) : 0.0;
+                std::cout << "STAT tok_s=" << std::fixed << std::setprecision(2) << tok_s
+                          << " ms_tok=" << ms_tok << '\n' << std::flush;
+            }
+        };
+
+        if (can_fast_mtp && (!think_open || req.think_budget > 4)) {
+            // Fast MTP greedy path (falls back to single-step if think_budget/WRAP approaches)
+            std::uint32_t expected = qwen4::greedy_token(logits);
+            while (generated < req.max_new) {
+                if (stop_flag.load(std::memory_order_relaxed)) { finish_reason = "cancel"; break; }
+                if (think_open && (wrap_flag.load(std::memory_order_relaxed) || think_count >= req.think_budget)) {
+                    expected = static_cast<std::uint32_t>(req.think_end);
+                    think_open = false;
+                }
+                if (is_end(expected)) {
+                    std::cout << "T " << expected << '\n' << std::flush;
+                    ++generated;
+                    emit_stat(generated);
+                    finish_reason = "stop";
+                    break;
+                }
+                if (generated + 1 == req.max_new ||
+                    (think_open && (wrap_flag.load(std::memory_order_relaxed) || think_count + 4 >= req.think_budget))) {
+                    std::cout << "T " << expected << '\n' << std::flush;
+                    ++generated;
+                    if (think_open) {
+                        if (expected == static_cast<std::uint32_t>(req.think_end) ||
+                            (req.think_end_also >= 0 && expected == static_cast<std::uint32_t>(req.think_end_also))) {
+                            think_open = false;
+                        } else {
+                            ++think_count;
+                        }
+                    }
+                    emit_stat(generated);
+                    if (generated >= req.max_new) { finish_reason = "length"; break; }
+                    const std::uint32_t fed = expected;
+                    expected = engine.decode_greedy(0, fed);
+                    live_tokens.push_back(fed);
+                    continue;
+                }
+                auto step = engine.decode_speculative_greedy(0, expected);
+                ++mtp_rounds;
+                bool done_loop = false;
+                for (std::size_t ci = 0; ci < step.committed.size(); ++ci) {
+                    const auto tok = step.committed[ci];
+                    std::cout << "T " << tok << '\n' << std::flush;
+                    ++generated;
+                    live_tokens.push_back(tok);
+                    if (think_open) {
+                        if (tok == static_cast<std::uint32_t>(req.think_end) ||
+                            (req.think_end_also >= 0 && tok == static_cast<std::uint32_t>(req.think_end_also))) {
+                            think_open = false;
+                        } else {
+                            ++think_count;
+                        }
+                    }
+                    emit_stat(generated);
+                    if (is_end(tok)) {
+                        if (ci + 1 < step.committed.size()) live_tokens.clear();
+                        finish_reason = "stop";
+                        done_loop = true;
+                        break;
+                    }
+                    if (generated >= req.max_new) {
+                        if (ci + 1 < step.committed.size()) live_tokens.clear();
+                        finish_reason = "length";
+                        done_loop = true;
+                        break;
+                    }
+                }
+                if (done_loop) break;
+                expected = step.next_token;
+            }
+        } else {
+            while (generated < req.max_new) {
+                if (stop_flag.load(std::memory_order_relaxed)) { finish_reason = "cancel"; break; }
+                bool force = false;
+                std::uint32_t forced_tok = 0;
+                if (think_open && (wrap_flag.load(std::memory_order_relaxed) || think_count >= req.think_budget)) {
+                    force = true;
+                    forced_tok = static_cast<std::uint32_t>(req.think_end);
+                    think_open = false;
+                }
+                std::string lp_line;
+                bool non_finite = false, all_banned = false;
+                const std::uint32_t tok = sample_logits_serve(
+                    logits, req, history, rng, lp_line, forced_tok, force, non_finite, all_banned);
+                if (non_finite) {
+                    engine.reset_sequence(0);
+                    live_tokens.clear();
+                    std::cout << "ERR non-finite logits\n" << std::flush;
+                    finish_reason = "cancel";
+                    had_err = true;
+                    break;
+                }
+                if (all_banned) {
+                    std::cout << "ERR all tokens banned by logit_bias\n" << std::flush;
+                    finish_reason = "cancel";
+                    had_err = true;
+                    break;
+                }
+                std::cout << "T " << tok << '\n';
+                if (!lp_line.empty()) std::cout << lp_line << '\n';
+                std::cout << std::flush;
+                ++generated;
+                history.push_back(tok);
+                if (think_open) {
+                    if (tok == static_cast<std::uint32_t>(req.think_end) ||
+                        (req.think_end_also >= 0 && tok == static_cast<std::uint32_t>(req.think_end_also))) {
+                        think_open = false;
+                    } else {
+                        ++think_count;
+                    }
+                }
+                emit_stat(generated);
+                if (is_end(tok)) { finish_reason = "stop"; break; }
+                if (generated >= req.max_new) { finish_reason = "length"; break; }
+                if (stop_flag.load(std::memory_order_relaxed)) { finish_reason = "cancel"; break; }
+                logits = engine.decode(std::array{qwen4::DecodeItem{0, tok}});
+                live_tokens.push_back(tok);
+            }
+        }
+
+        const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_dec0).count();
+        const auto c_end = engine.counters();
+        const std::size_t drafts_acc = c_end.mtp_accepted - c_start.mtp_accepted;
+        const std::size_t drafts_off = c_end.mtp_drafts - c_start.mtp_drafts;
+        const std::size_t hits = c_end.hot_hits - c_start.hot_hits;
+        const std::size_t lookups = c_end.routed_experts - c_start.routed_experts;
+
+        const double pp_tok_s = (prompt_ms > 0.0) ? ((total_prompt - reused) * 1000.0 / prompt_ms) : 0.0;
+        const double dec_tok_s = (decode_ms > 0.0) ? (generated * 1000.0 / decode_ms) : 0.0;
+        std::cerr << "qwen4moe serve: prompt " << total_prompt << " tokens (" << reused << " reused) in "
+                  << std::fixed << std::setprecision(1) << prompt_ms << " ms, " << pp_tok_s
+                  << " tok/s; decode " << generated << " tokens in " << decode_ms << " ms, "
+                  << dec_tok_s << " tok/s; " << finish_reason << '\n' << std::flush;
+
+        if (!had_err && drafts_off > 0) {
+            std::cout << "DP kept=" << drafts_acc << " offered=" << drafts_off
+                      << " ds_kept=" << drafts_acc << " ds_offered=" << drafts_off
+                      << " lk_kept=0 lk_offered=0 rounds=" << mtp_rounds << '\n';
+        }
+        std::cout << "DONE " << generated << ' ' << total_prompt << ' '
+                  << std::fixed << std::setprecision(1) << prompt_ms << ' ' << decode_ms << ' '
+                  << finish_reason << ' ' << drafts_acc << ' ' << drafts_off << ' '
+                  << reused << ' ' << hits << ' ' << lookups << '\n' << std::flush;
+        if (!std::cout.good()) {
+            std::cerr << "maya-qwen4moe: the protocol output closed; ending\n" << std::flush;
+            exit_code = 1;
+            break;
+        }
+        finish_gen_bookkeeping();
+        if (quit_flag.load(std::memory_order_relaxed)) break;
+    }
+
+    if (reader.joinable()) reader.detach();
+    return exit_code;
+}
+
 void help() {
     std::cout <<
         "Usage: maya-qwen4-sycl --pack DIR --tokens ID,ID,... [options]\n"
@@ -170,12 +947,25 @@ int main(int argc, char** argv) try {
     std::size_t generate = 16;
     bool list = false;
     bool eval_stdin = false;
+    bool serve_mode = false;
+    std::vector<std::uint32_t> eos_ids(kDefaultQwen4Eos.begin(), kDefaultQwen4Eos.end());
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--help" || arg == "-h") { help(); return 0; }
+        if (arg == "--version") {
+            std::cout << "maya-qwen4-sycl xestream-sycl\n"
+                      << "Project Maya Attribution License 1.0 (XeStream Intel Arc SYCL)\n";
+            return 0;
+        }
+        if (arg == "--license" || arg == "--licence") {
+            std::cout << "Project Maya Attribution License 1.0 (see LICENSE in repository root)\n";
+            return 0;
+        }
         if (arg == "--list-devices") { list = true; continue; }
         if (arg == "--eval-stdin") { eval_stdin = true; continue; }
+        if (arg == "--serve") { serve_mode = true; continue; }
+        if (arg == "--ignore-cal" || arg == "--recalibrate" || arg == "--repeatable") { continue; }
         if (arg == "--host-staged") { settings.peer_access = false; continue; }
         if (arg == "--ple-ram") { settings.ple_ram = true; continue; }
         if (arg == "--boundary-fp32") { settings.boundary_bf16 = false; continue; }
@@ -185,7 +975,11 @@ int main(int argc, char** argv) try {
         if (arg == "--gdn-fp32-prefill") { settings.gdn_xmx_prefill = false; continue; }
         if (arg == "--no-fused-hc") { settings.fused_hc = false; continue; }
         if (arg == "--trace-mtp") { settings.trace_mtp = true; continue; }
-        if (arg == "--profile") { settings.profile = true; continue; }
+        if (arg == "--profile") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') { ++i; continue; }
+            settings.profile = true;
+            continue;
+        }
         if (arg == "--no-vision") { settings.enable_vision = false; continue; }
         if (arg == "--emb-host") { settings.emb_host = true; continue; }
         if (arg == "--mixed-projections") { settings.mixed_projections = true; continue; }
@@ -194,12 +988,19 @@ int main(int argc, char** argv) try {
         if (arg == "--xve-decode") { settings.xve_decode = true; continue; }
         if (i + 1 == argc) throw std::invalid_argument("missing value for " + std::string(arg));
         const std::string_view val(argv[++i]);
-        if (arg == "--pack") pack = val;
+        if (arg == "--pack" || arg == "--model" || arg == "--gguf" || arg == "-m") pack = val;
         else if (arg == "--mtp-quant") settings.mtp_quant = std::string(val);
-        else if (arg == "--kv-quant") {
-            if (val == "i8" || val == "q8" || val == "8") settings.kv_bits = 8;
+        else if (arg == "--kv-quant" || arg == "--kv") {
+            if (val == "i8" || val == "q8" || val == "8" || val == "f16" || val == "fp16") settings.kv_bits = 8;
             else if (val == "i4" || val == "q4" || val == "4") settings.kv_bits = 4;
-            else throw std::invalid_argument("--kv-quant must be i8 or i4");
+            else throw std::invalid_argument("--kv-quant/--kv must be i8/q8/f16 or i4/q4");
+        }
+        else if (arg == "--drafting") {
+            if (val == "off" || val == "none") settings.enable_mtp = false;
+            else settings.enable_mtp = true;
+        }
+        else if (arg == "--eos") {
+            eos_ids = parse_tokens(val);
         }
         else if (arg == "--cpu-cold-experts") settings.cpu_cold_experts = std::string(val);
         else if (arg == "--mtp-steps") {
@@ -219,12 +1020,22 @@ int main(int argc, char** argv) try {
         else if (arg == "--host-mib") settings.host_bytes = number(val) * mib;
         else if (arg == "--hot-profile") settings.hot_profile = val;
         else if (arg == "--hot-per-layer") settings.hot_per_layer = number(val);
-        else if (arg == "--context") settings.context = number(val);
-        else if (arg == "--prefill-batch") settings.prefill_batch = number(val);
+        else if (arg == "--context" || arg == "--max-context" || arg == "--ctx") settings.context = number(val);
+        else if (arg == "--prefill-batch" || arg == "--prefill-chunk") settings.prefill_batch = number(val);
+        else if (arg == "--prefill") {
+            settings.prefill_batch = (val == "auto") ? 256 : number(val);
+        }
         else if (arg == "--generate") generate = number(val);
         else if (arg == "--xmx-dot" && val == "subbyte") settings.dot = maya::xmx::Dot::subbyte;
         else if (arg == "--xmx-dot" && val == "integer") settings.dot = maya::xmx::Dot::integer;
         else if (arg == "--xmx-dot" && val == "bf16") settings.dot = maya::xmx::Dot::bf16;
+        else if (arg == "--vram-reserve-mib" || arg == "--expert-cache" || arg == "--kv-streaming" ||
+                 arg == "--kv-resident" || arg == "--dflash" || arg == "--layer-split" ||
+                 arg == "--reserve-gb" || arg == "--cpu-threads" || arg == "--cal-file" ||
+                 arg == "--spec-min-p" || arg == "--draft-ids" || arg == "--parallel" ||
+                 arg == "--prompt-cache") {
+            std::cerr << "maya-qwen4moe: " << arg << ' ' << val << ": compatibility flag, ignored\n";
+        }
         else throw std::invalid_argument("unknown option: " + std::string(arg));
     }
 
@@ -236,7 +1047,7 @@ int main(int argc, char** argv) try {
         }
         return all.empty() ? 1 : 0;
     }
-    if (pack.empty() || (!eval_stdin && prompt.empty())) {
+    if (pack.empty() || (!eval_stdin && !serve_mode && prompt.empty())) {
         help();
         return 1;
     }
@@ -252,6 +1063,10 @@ int main(int argc, char** argv) try {
     }
 
     qwen4::Engine engine(pack, std::move(devices), settings);
+
+    if (serve_mode) {
+        return run_serve_protocol(engine, settings, eos_ids);
+    }
 
     if (eval_stdin) {
         auto run_prefill = [&](const std::vector<std::uint32_t>& toks) {

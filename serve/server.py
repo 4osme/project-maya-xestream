@@ -8309,6 +8309,12 @@ def chat_template_path(tpath) -> Path:
     CYBER-FROST's its own, verbatim), a GLM-5 pack's swapped for serve/glm5_chat_template.jinja (MAYA_PACK_TEMPLATE=1
     keeps the pack's), and serve/chat_template.jinja when the tokenizer has none."""
     tpl = Path(tpath) / "chat_template.jinja"
+    if not tpl.exists():
+        # XeStream pack directory (tiktoken.model in pack or parent HF repo root)
+        if (Path(tpath) / "tiktoken.model").is_file() or (Path(tpath).parent / "tiktoken.model").is_file():
+            q4_tpl = ROOT / "tools" / "qwen4" / "chat_template.jinja"
+            if q4_tpl.is_file():
+                return q4_tpl
     tpl = tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"
     glm5 = ROOT / "serve/glm5_chat_template.jinja"
     if glm_dsa_product.pack_is_glm_dsa(Path(tpath).parent):   # GLM-5.3 (glm-dsa): its own template, never Flash's
@@ -8711,10 +8717,11 @@ def main() -> int:
     globals()["TURN_TRACE"] = os.environ.get("MAYA_TURN_TRACE", "") not in ("", "0")
     tok = ByteTokenizer()
     tpath = Path(a.tokenizer)
-    if a.engine == "maya" and not (tpath / "vocab.json").exists():
+    has_tiktoken = (tpath / "tiktoken.model").is_file() or (tpath.parent / "tiktoken.model").is_file()
+    if a.engine == "maya" and not (tpath / "vocab.json").exists() and not has_tiktoken:
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     q4tok = None
-    if (tpath / "vocab.json").exists():                 # Qwen4 (tokenizer.json pre "qwen4"): serve/qwen4_tokenizer.py
+    if (tpath / "vocab.json").exists() or has_tiktoken:   # Qwen4 (tokenizer.json / tiktoken.model): serve/qwen4_tokenizer.py
         from serve.qwen4_tokenizer import load_tokenizer as load_qwen4_tokenizer
         q4tok = load_qwen4_tokenizer(tpath)
     if q4tok is not None:

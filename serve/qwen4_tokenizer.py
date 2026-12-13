@@ -555,6 +555,7 @@ class Qwen4Tokenizer:
 
         self._cache: dict[str, tuple] = {}
         self._pieces: list[bytes | None] = [None] * n
+        self._tiktoken_n_ranks: int = 0
 
     def __len__(self) -> int:
         return self.n_vocab
@@ -633,6 +634,70 @@ class Qwen4Tokenizer:
         meta, template = _hf_special_vocab(tdir, tj)
         meta["tokenizer.ggml.model"] = "gpt2"
         return cls(tokens, types, meta.pop("merges"), pre, meta, template, source=os.fspath(root))
+
+    @classmethod
+    def from_tiktoken_dir(cls, folder) -> "Qwen4Tokenizer":
+        """A XeStream / Qwen4 pack directory holding tiktoken.model (directly or in its parent directory)."""
+        p = Path(folder)
+        tk_file = p / "tiktoken.model"
+        tk_dir = p
+        if not tk_file.is_file() and (p.parent / "tiktoken.model").is_file():
+            tk_file = p.parent / "tiktoken.model"
+            tk_dir = p.parent
+        ranks: dict[int, bytes] = {}
+        max_rank = -1
+        with open(tk_file, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                b64, r_str = line.split()
+                r = int(r_str)
+                ranks[r] = base64.b64decode(b64)
+                if r > max_rank:
+                    max_rank = r
+        n_base = max_rank + 1
+        # Special tokens from tokenizer_config.json if present, else standard Qwen4 special tokens
+        specials: dict[int, str] = {
+            248044: "<|endoftext|>", 248045: "<|im_start|>", 248046: "<|im_end|>",
+            248047: "<|object_ref_start|>", 248048: "<|object_ref_end|>",
+            248049: "<|box_start|>", 248050: "<|box_end|>",
+            248051: "<|quad_start|>", 248052: "<|quad_end|>",
+            248053: "<|vision_start|>", 248054: "<|vision_end|>",
+            248055: "<|vision_pad|>", 248056: "<|image_pad|>", 248057: "<|video_pad|>",
+            248058: "<tool_call>", 248059: "</tool_call>",
+            248060: "<|fim_prefix|>", 248061: "<|fim_middle|>", 248062: "<|fim_suffix|>",
+            248063: "<|fim_pad|>", 248064: "<|repo_name|>", 248065: "<|file_sep|>",
+            248066: "<tool_response>", 248067: "</tool_response>",
+            248068: "<think>", 248069: "</think>",
+            248070: "<|audio_start|>", 248071: "<|audio_end|>",
+            248072: "<tts_pad>", 248073: "<tts_text_bos>", 248074: "<tts_text_eod>",
+            248075: "<tts_text_bos_single>", 248076: "<|audio_pad|>",
+        }
+        cfg_file = tk_dir / "tokenizer_config.json"
+        if cfg_file.is_file():
+            cfg = _read_json(cfg_file)
+            if isinstance(cfg, dict) and isinstance(cfg.get("added_tokens_decoder"), dict):
+                for tid_s, info in cfg["added_tokens_decoder"].items():
+                    if isinstance(info, dict) and isinstance(info.get("content"), str):
+                        specials[int(tid_s)] = info["content"]
+        n_total = max(n_base, max(specials.keys()) + 1 if specials else n_base)
+        tokens = [f"[UNUSED_{i}]" for i in range(n_total)]
+        types = [TYPE_UNUSED] * n_total
+        for r, raw in ranks.items():
+            tokens[r] = raw.decode("latin-1").translate(_TO_BYTE_LEVEL)
+            types[r] = TYPE_NORMAL
+        for sid, text in specials.items():
+            tokens[sid] = text
+            types[sid] = TYPE_CONTROL
+        tpl_path = tk_dir / "chat_template.jinja"
+        if not tpl_path.is_file():
+            tpl_path = Path(__file__).resolve().parents[1] / "tools" / "qwen4" / "chat_template.jinja"
+        tpl = tpl_path.read_text(encoding="utf-8") if tpl_path.is_file() else None
+        meta = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.eos_token_id": 248046}
+        tok = cls(tokens, types, merges=(), pre="qwen4", meta=meta, chat_template=tpl, source=str(tk_file))
+        tok._tiktoken_n_ranks = n_base
+        return tok
 
     @classmethod
     def from_pack_dir(cls, folder) -> "Qwen4Tokenizer":
@@ -777,11 +842,18 @@ class Qwen4Tokenizer:
         """llm_tokenizer_bpe_session: the pair of lowest (rank, left position) merges first; a pair whose
         symbols changed since it was queued is skipped (their sizes no longer add up)."""
         ranks, n = self._ranks, len(chars)
+        tk_n = self._tiktoken_n_ranks
+        vocab = self.vocab
         syms = list(chars)
         if n > 1:
             heap = []
             for i in range(n - 1):
-                r = ranks.get(syms[i] + " " + syms[i + 1])
+                if tk_n:
+                    r = vocab.get(syms[i] + syms[i + 1])
+                    if r is not None and r >= tk_n:
+                        r = None
+                else:
+                    r = ranks.get(syms[i] + " " + syms[i + 1])
                 if r is not None:
                     heap.append((r, i, i + 1, 2))
             if heap:
@@ -805,15 +877,25 @@ class Qwen4Tokenizer:
                         prv[k] = i
                     p = prv[i]
                     if p >= 0:
-                        r = ranks.get(syms[p] + " " + syms[i])
+                        if tk_n:
+                            r = vocab.get(syms[p] + syms[i])
+                            if r is not None and r >= tk_n:
+                                r = None
+                        else:
+                            r = ranks.get(syms[p] + " " + syms[i])
                         if r is not None:
                             push(heap, (r, p, i, lens[p] + lens[i]))
                     if k >= 0:
-                        r = ranks.get(syms[i] + " " + syms[k])
+                        if tk_n:
+                            r = vocab.get(syms[i] + syms[k])
+                            if r is not None and r >= tk_n:
+                                r = None
+                        else:
+                            r = ranks.get(syms[i] + " " + syms[k])
                         if r is not None:
                             push(heap, (r, i, k, lens[i] + lens[k]))
                 syms = [s for s in syms if s]
-        out, vocab = [], self.vocab
+        out = []
         for s in syms:
             tid = vocab.get(s)
             if tid is not None:
@@ -1204,6 +1286,8 @@ def _source(path):
         return "pack", data.get("pre", "qwen35"), None
     if (p / "vocab.json").is_file():
         return "pack", "qwen35", None   # a pack without tokenizer.json is qwen35 to the server's existing reader
+    if (p / "tiktoken.model").is_file() or (p.parent / "tiktoken.model").is_file():
+        return "tiktoken", "qwen4", None
     tdir = _hf_tokenizer_dir(p)
     if tdir is not None:
         data = _read_json(tdir / "tokenizer.json")
@@ -1232,4 +1316,6 @@ def load_tokenizer(path, pre_types=("qwen4",)):
         return Qwen4Tokenizer.from_gguf(path)
     if kind == "pack":
         return Qwen4Tokenizer.from_pack_dir(path)
+    if kind == "tiktoken":
+        return Qwen4Tokenizer.from_tiktoken_dir(path)
     return Qwen4Tokenizer._from_hf(Path(path), hf[0], hf[1], pre)

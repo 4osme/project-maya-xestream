@@ -235,23 +235,25 @@ if not exist ".venv\Scripts\python.exe" (
   )
 )
 
-".venv\Scripts\python.exe" -c "import tiktoken" >nul 2>nul
+".venv\Scripts\python.exe" -c "import jinja2" >nul 2>nul
 if errorlevel 1 (
-  echo [XeStream] Installing required Python package ^(tiktoken^) into .venv ...
-  ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check --quiet tiktoken
+  echo [XeStream] Installing required Python package ^(jinja2^) into .venv ...
+  ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check --quiet jinja2
   if errorlevel 1 (
-    echo [XeStream] ERROR: Failed to install tiktoken into .venv. Check internet connection.
+    echo [XeStream] ERROR: Failed to install jinja2 into .venv. Check internet connection.
     pause
     exit /b 1
   )
 )
 
-rem ---- 7. Check whether user already passed --pack / --binary on CLI ----
+rem ---- 7. Check whether user already passed --pack / --binary / --legacy-server on CLI ----
 set "USER_HAS_PACK=0"
 set "USER_HAS_BINARY=0"
+set "USE_LEGACY_SERVER=0"
 for %%A in (%*) do (
   if /i "%%~A"=="--pack" set "USER_HAS_PACK=1"
   if /i "%%~A"=="--binary" set "USER_HAS_BINARY=1"
+  if /i "%%~A"=="--legacy-server" set "USE_LEGACY_SERVER=1"
 )
 
 if "%USER_HAS_PACK%"=="1" goto :launch_server
@@ -359,22 +361,37 @@ echo.
 echo [XeStream] Binary  : !XESTREAM_BIN_FOUND!
 if defined PACK_DIR echo [XeStream] Pack    : !PACK_DIR!
 echo [XeStream] Device  : %ONEAPI_DEVICE_SELECTOR%
-echo [XeStream] Endpoint: http://%XESTREAM_HOST%:%XESTREAM_PORT%/v1
+echo [XeStream] WebUI   : http://%XESTREAM_HOST%:%XESTREAM_PORT%/
+echo [XeStream] API     : http://%XESTREAM_HOST%:%XESTREAM_PORT%/v1
 echo.
 
+if "%USE_LEGACY_SERVER%"=="1" (
+  ".venv\Scripts\python.exe" -c "import tiktoken" >nul 2>nul || ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check --quiet tiktoken
+  ".venv\Scripts\python.exe" serve\qwen4_sycl_server.py --binary "!XESTREAM_BIN_FOUND!" --pack "!PACK_DIR!" --host "%XESTREAM_HOST%" --port "%XESTREAM_PORT%" --context "%XESTREAM_CONTEXT%" --prefill-batch "%XESTREAM_PREFILL_BATCH%" --default-reasoning-effort "%XESTREAM_EFFORT%" --device-selector "%ONEAPI_DEVICE_SELECTOR%" --extra-args "%XESTREAM_EXTRA_ARGS%"
+  if errorlevel 1 pause
+  exit /b %errorlevel%
+)
+
 if "%USER_HAS_PACK%"=="1" (
+  ".venv\Scripts\python.exe" -c "import tiktoken" >nul 2>nul || ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check --quiet tiktoken
   if "%USER_HAS_BINARY%"=="1" (
     ".venv\Scripts\python.exe" serve\qwen4_sycl_server.py %*
   ) else (
     ".venv\Scripts\python.exe" serve\qwen4_sycl_server.py --binary "!XESTREAM_BIN_FOUND!" %*
   )
-) else (
-  if "%USER_HAS_BINARY%"=="1" (
-    ".venv\Scripts\python.exe" serve\qwen4_sycl_server.py --pack "!PACK_DIR!" --host "%XESTREAM_HOST%" --port "%XESTREAM_PORT%" --context "%XESTREAM_CONTEXT%" --prefill-batch "%XESTREAM_PREFILL_BATCH%" --default-reasoning-effort "%XESTREAM_EFFORT%" --device-selector "%ONEAPI_DEVICE_SELECTOR%" --extra-args "%XESTREAM_EXTRA_ARGS%" %*
-  ) else (
-    ".venv\Scripts\python.exe" serve\qwen4_sycl_server.py --binary "!XESTREAM_BIN_FOUND!" --pack "!PACK_DIR!" --host "%XESTREAM_HOST%" --port "%XESTREAM_PORT%" --context "%XESTREAM_CONTEXT%" --prefill-batch "%XESTREAM_PREFILL_BATCH%" --default-reasoning-effort "%XESTREAM_EFFORT%" --device-selector "%ONEAPI_DEVICE_SELECTOR%" --extra-args "%XESTREAM_EXTRA_ARGS%" %*
-  )
+  if errorlevel 1 pause
+  exit /b %errorlevel%
 )
+
+rem Generate upstream Project Maya run config (maya-xestream.json) and launch full WebUI + API
+".venv\Scripts\python.exe" -c "import json, os, shlex, pathlib; p = pathlib.Path(os.environ['PACK_DIR']); eff = {'xhigh':'max','high':'high','low':'low','off':'none'}.get(os.environ.get('XESTREAM_EFFORT','high').lower(), 'high'); args = ['--serve', '--pack', str(p), '--max-context', os.environ.get('XESTREAM_CONTEXT','65536'), '--prefill-batch', os.environ.get('XESTREAM_PREFILL_BATCH','2048')] + shlex.split(os.environ.get('XESTREAM_EXTRA_ARGS','')); cfg = {'exe': os.environ['XESTREAM_BIN_FOUND'], 'tokenizer': str(p), 'model_name': f'qwen4-35b-a3b-{p.name}', 'args': args, 'env': {'ONEAPI_DEVICE_SELECTOR': os.environ.get('ONEAPI_DEVICE_SELECTOR','level_zero:gpu'), 'SYCL_CACHE_PERSISTENT': os.environ.get('SYCL_CACHE_PERSISTENT','1')}, 'host': os.environ.get('XESTREAM_HOST','127.0.0.1'), 'port': int(os.environ.get('XESTREAM_PORT','8080')), 'reasoning_effort': eff, 'backend': 'intel', 'installer': {'family': 'qwen4moe', 'quant': p.name}}; pathlib.Path('maya-xestream.json').write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')"
+if errorlevel 1 (
+  echo [XeStream] ERROR: Failed to write maya-xestream.json
+  pause
+  exit /b 1
+)
+
+".venv\Scripts\python.exe" serve\server.py --engine maya --config maya-xestream.json --host "%XESTREAM_HOST%" --port "%XESTREAM_PORT%" %*
 
 if errorlevel 1 pause
 exit /b %errorlevel%
