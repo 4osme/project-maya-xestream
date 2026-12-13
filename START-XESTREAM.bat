@@ -256,32 +256,48 @@ for %%A in (%*) do (
 
 if "%USER_HAS_PACK%"=="1" goto :launch_server
 
-rem ---- 8. Resolve XeStream pack directory ----
+rem ---- 8. Resolve XeStream pack directory (supports direct pack or HF multi-variant root) ----
 set "PACK_DIR="
 if defined XESTREAM_PACK (
-  if exist "%XESTREAM_PACK%\weights.bin" if exist "%XESTREAM_PACK%\index.txt" (
-    set "PACK_DIR=%XESTREAM_PACK%"
-  )
+  set "PACK_DIR=%XESTREAM_PACK%"
+  call :strip_trailing_slash PACK_DIR
 )
 
 if not defined PACK_DIR (
-  for %%R in ("." "models" "packs") do (
+  set "FOUND_COUNT=0"
+  for %%R in ("." "models" "packs" "..\models" "..\..\models") do (
     if exist "%%~R" (
       for /d %%D in ("%%~R\*") do (
-        if not defined PACK_DIR (
-          if exist "%%~fD\weights.bin" if exist "%%~fD\index.txt" (
-            set "PACK_DIR=%%~fD"
+        if exist "%%~fD\weights.bin" if exist "%%~fD\index.txt" (
+          set /a FOUND_COUNT+=1
+          set "FOUND_!FOUND_COUNT!=%%~fD"
+        )
+        for /d %%S in ("%%~fD\*") do (
+          if exist "%%~fS\weights.bin" if exist "%%~fS\index.txt" (
+            set /a FOUND_COUNT+=1
+            set "FOUND_!FOUND_COUNT!=%%~fS"
           )
         )
       )
     )
   )
+  if !FOUND_COUNT! EQU 1 (
+    set "PACK_DIR=!FOUND_1!"
+  ) else if !FOUND_COUNT! GTR 1 (
+    echo.
+    echo [XeStream] Multiple XeStream packs detected:
+    for /l %%I in (1,1,!FOUND_COUNT!) do echo   %%I^) !FOUND_%%I!
+    echo.
+    set /p "PICK=Select pack number [1-!FOUND_COUNT!] (default 1): "
+    if not defined PICK set "PICK=1"
+    call set "PACK_DIR=%%FOUND_!PICK!%%"
+  )
 )
 
 if not defined PACK_DIR (
   echo.
-  echo [XeStream] No XeStream pack ^(weights.bin + index.txt^) found in .\ , .\models\ , or .\packs\ .
-  echo            Enter the full path to your XeStream pack folder ^(or drag ^& drop the folder here^):
+  echo [XeStream] No XeStream pack ^(weights.bin + index.txt^) found in .\ , .\models\ , .\packs\ , or ..\..\models\ .
+  echo            Enter the path to a XeStream pack OR HuggingFace repo folder ^(e.g. ...\qwen4-35b-a3b-xestream^):
   set /p "PACK_DIR=Pack path: "
   if defined PACK_DIR set "PACK_DIR=!PACK_DIR:"=!"
 )
@@ -290,6 +306,32 @@ if not defined PACK_DIR (
   echo [XeStream] No pack directory specified. Pass --pack ^<dir^> or set XESTREAM_PACK.
   pause
   exit /b 1
+)
+
+call :strip_trailing_slash PACK_DIR
+
+rem If user pointed to a HuggingFace multi-variant repo root (e.g. qwen4-35b-a3b-xestream containing xestream-m, xestream-s), pick a variant
+if not exist "!PACK_DIR!\weights.bin" (
+  set "VAR_COUNT=0"
+  for /d %%S in ("!PACK_DIR!\*") do (
+    if exist "%%~fS\weights.bin" if exist "%%~fS\index.txt" (
+      set /a VAR_COUNT+=1
+      set "VAR_!VAR_COUNT!=%%~fS"
+      set "VAR_NAME_!VAR_COUNT!=%%~nxS"
+    )
+  )
+  if !VAR_COUNT! EQU 1 (
+    set "PACK_DIR=!VAR_1!"
+    echo [XeStream] Auto-selected variant: !PACK_DIR!
+  ) else if !VAR_COUNT! GTR 1 (
+    echo.
+    echo [XeStream] Multiple variants found in "!PACK_DIR!":
+    for /l %%I in (1,1,!VAR_COUNT!) do echo   %%I^) !VAR_NAME_%%I!
+    echo.
+    set /p "VPICK=Select variant [1-!VAR_COUNT!] (default 1): "
+    if not defined VPICK set "VPICK=1"
+    call set "PACK_DIR=%%VAR_!VPICK!%%"
+  )
 )
 
 if not exist "!PACK_DIR!\weights.bin" (
@@ -392,4 +434,12 @@ if exist "%VSWHERE%" (
     if not "%%I"=="" set "HAS_MSVC=1"
   )
 )
+goto :eof
+
+:strip_trailing_slash
+set "_V=!%~1!"
+if not defined _V goto :eof
+if "!_V:~-1!"=="\" if not "!_V:~-2!"==":\" set "_V=!_V:~0,-1!"
+if "!_V:~-1!"=="/" set "_V=!_V:~0,-1!"
+set "%~1=!_V!"
 goto :eof

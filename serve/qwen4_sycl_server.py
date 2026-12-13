@@ -41,6 +41,64 @@ PAT_STR = (
 )
 
 
+DEFAULT_QWEN4_SPECIAL_TOKENS: dict[int, str] = {
+    248044: "<|endoftext|>",
+    248045: "<|im_start|>",
+    248046: "<|im_end|>",
+    248047: "<|object_ref_start|>",
+    248048: "<|object_ref_end|>",
+    248049: "<|box_start|>",
+    248050: "<|box_end|>",
+    248051: "<|quad_start|>",
+    248052: "<|quad_end|>",
+    248053: "<|vision_start|>",
+    248054: "<|vision_end|>",
+    248055: "<|vision_pad|>",
+    248056: "<|image_pad|>",
+    248057: "<|video_pad|>",
+    248058: "<tool_call>",
+    248059: "</tool_call>",
+    248060: "<|fim_prefix|>",
+    248061: "<|fim_middle|>",
+    248062: "<|fim_suffix|>",
+    248063: "<|fim_pad|>",
+    248064: "<|repo_name|>",
+    248065: "<|file_sep|>",
+    248066: "<tool_response>",
+    248067: "</tool_response>",
+    248068: "<think>",
+    248069: "</think>",
+    248070: "<|audio_start|>",
+    248071: "<|audio_end|>",
+    248072: "<tts_pad>",
+    248073: "<tts_text_bos>",
+    248074: "<tts_text_eod>",
+    248075: "<tts_text_bos_single>",
+    248076: "<|audio_pad|>",
+}
+
+
+def _resolve_pack_dir(pack_dir: Path) -> Path:
+    p = pack_dir.resolve()
+    if (p / "index.txt").is_file() and (p / "weights.bin").is_file():
+        return p
+    if p.is_dir():
+        variants = sorted(
+            d for d in p.iterdir()
+            if d.is_dir() and (d / "index.txt").is_file() and (d / "weights.bin").is_file()
+        )
+        if len(variants) == 1:
+            print(f"[qwen4-server] auto-selected pack variant: {variants[0]}", flush=True)
+            return variants[0]
+        if len(variants) > 1:
+            names = ", ".join(v.name for v in variants)
+            raise SystemExit(
+                f"[qwen4-server] multiple XeStream pack variants found in {p} ({names}); "
+                f"pass --pack {variants[0]}"
+            )
+    return p
+
+
 def _resolve_pack_file(pack_dir: Path, name: str) -> Path:
     p = pack_dir / name
     if p.is_file():
@@ -56,9 +114,13 @@ class Qwen4TiktokenAdapter:
 
     def __init__(self, pack_dir: Path):
         vocab_file = _resolve_pack_file(pack_dir, "tiktoken.model")
-        cfg = json.loads(_resolve_pack_file(pack_dir, "tokenizer_config.json").read_text())
-        added = cfg.get("added_tokens_decoder", {})
-        known_specials = {int(k): v["content"] for k, v in added.items()}
+        tok_cfg_path = _resolve_pack_file(pack_dir, "tokenizer_config.json")
+        if tok_cfg_path.is_file():
+            cfg = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+            added = cfg.get("added_tokens_decoder", {})
+            known_specials = {int(k): v["content"] for k, v in added.items()}
+        else:
+            known_specials = dict(DEFAULT_QWEN4_SPECIAL_TOKENS)
         mergeable_ranks = load_tiktoken_bpe(str(vocab_file))
         first_special = len(mergeable_ranks)
         self.special_tokens = {
@@ -71,8 +133,8 @@ class Qwen4TiktokenAdapter:
             mergeable_ranks=mergeable_ranks,
             special_tokens=self.special_tokens,
         )
-        self.im_end_id = self.special_tokens.get("<|im_end|>", 151645)
-        self.eot_id = self.special_tokens.get("<|endoftext|>", 151643)
+        self.im_end_id = self.special_tokens.get("<|im_end|>", 248046)
+        self.eot_id = self.special_tokens.get("<|endoftext|>", 248044)
         self.think_close_id = self.special_tokens.get("</think>")
 
     def tokenize_segment(self, text: str, *, allow_special: bool = False) -> list[int]:
@@ -107,11 +169,13 @@ class EngineBackend:
     def __init__(self, args: argparse.Namespace):
         self.args = args
         self.lock = threading.Lock()
-        self.tok = Qwen4TiktokenAdapter(args.pack)
-        self.enc_mod = load_encoding_module(args.pack)
+        resolved_pack = _resolve_pack_dir(args.pack)
+        args.pack = resolved_pack
+        self.tok = Qwen4TiktokenAdapter(resolved_pack)
+        self.enc_mod = load_encoding_module(resolved_pack)
         self.chat_encoder = self.enc_mod.Qwen4ChatEncoder(self.tok)
 
-        pack_abs = os.path.abspath(str(args.pack))
+        pack_abs = os.path.abspath(str(resolved_pack))
         pack_parent = os.path.dirname(pack_abs)
         pack_in_container = f"/models/{os.path.basename(pack_abs)}" if args.podman_image else pack_abs
         sycl_args = [

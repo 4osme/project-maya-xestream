@@ -4456,8 +4456,56 @@ struct Engine::Impl {
     Counters stats;
 };
 
+namespace {
+std::filesystem::path resolve_pack_root(const std::filesystem::path& raw_pack) {
+    std::filesystem::path p = raw_pack.lexically_normal();
+    while (!p.empty() && p.filename().empty() && p.has_parent_path() && p.parent_path() != p) {
+        p = p.parent_path();
+    }
+    std::error_code ec;
+    auto canon = std::filesystem::weakly_canonical(p, ec);
+    if (!ec && !canon.empty()) {
+        p = canon;
+        while (!p.empty() && p.filename().empty() && p.has_parent_path() && p.parent_path() != p) {
+            p = p.parent_path();
+        }
+    }
+    if (std::filesystem::is_regular_file(p / "index.txt", ec) &&
+        std::filesystem::is_regular_file(p / "weights.bin", ec)) {
+        return p;
+    }
+    if (std::filesystem::is_directory(p, ec)) {
+        std::vector<std::filesystem::path> variants;
+        for (const auto& entry : std::filesystem::directory_iterator(p, ec)) {
+            if (!entry.is_directory(ec)) continue;
+            const auto sub = entry.path();
+            if (std::filesystem::is_regular_file(sub / "index.txt", ec) &&
+                std::filesystem::is_regular_file(sub / "weights.bin", ec)) {
+                variants.push_back(sub);
+            }
+        }
+        std::sort(variants.begin(), variants.end());
+        if (variants.size() == 1) {
+            std::cerr << "Qwen4 auto-selected pack variant " << variants[0] << " inside " << p << '\n';
+            return variants[0];
+        }
+        if (variants.size() > 1) {
+            std::string names;
+            for (std::size_t i = 0; i < variants.size(); ++i) {
+                if (i) names += ", ";
+                names += variants[i].filename().string();
+            }
+            throw std::invalid_argument(
+                "multiple XeStream pack variants found in " + p.string() + " (" + names +
+                "); pass --pack with a specific variant directory, e.g. --pack " + variants[0].string());
+        }
+    }
+    return p;
+}
+} // namespace
+
 Engine::Engine(const std::filesystem::path& pack, std::vector<sycl::device> devices, const Settings& settings)
-    : impl_(std::make_unique<Impl>(pack, std::move(devices), settings)) {}
+    : impl_(std::make_unique<Impl>(resolve_pack_root(pack), std::move(devices), settings)) {}
 Engine::~Engine() = default;
 
 std::vector<float> Engine::prefill(std::size_t sequence, std::span<const std::uint32_t> tokens, bool logits) {
