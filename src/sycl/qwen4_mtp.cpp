@@ -298,7 +298,8 @@ struct MtpModule::Impl {
             down_jobs_dev = alloc_dev<xmx::PreparedJob>(compute, owned, routes, &mem.scratch);
         }
         auto alloc_nr_scratch = [&](xmx::IntegerScratch& sc_int) {
-            const std::size_t nr_groups = 4u * (hc_width / xmx::group_k);
+            const std::size_t padded_rows = ((std::max<std::size_t>(6u, max_batch) + 7u) / 8u) * 8u;
+            const std::size_t nr_groups = padded_rows * (hc_width / xmx::group_k);
             sc_int.values = alloc_dev<std::int8_t>(compute, owned, nr_groups * xmx::group_k, &mem.scratch);
             sc_int.scales = alloc_dev<float>(compute, owned, nr_groups, &mem.scratch);
             sc_int.groups = nr_groups;
@@ -323,14 +324,21 @@ struct MtpModule::Impl {
     sycl::event matmul_i8(std::size_t rows, std::size_t outputs, std::size_t inputs,
                           const xmx::Activation* a_bf, const std::uint32_t* w_i8, float* out,
                           const Events& deps, xmx::IntegerScratch& sc_int, bool prequantized = false) {
-        if (rows <= 4 && (inputs % xmx::group_k) == 0) {
-            if (!prequantized) {
-                auto prep = xmx::prepare_integer(compute, rows, inputs, a_bf, sc_int, deps);
+        if ((inputs % xmx::group_k) == 0) {
+            if (rows <= 6) {
+                if (!prequantized) {
+                    auto prep = xmx::prepare_integer(compute, rows, inputs, a_bf, sc_int, deps);
+                    return xmx::multiply_g128_dp4a_gemv(compute, rows, outputs, inputs,
+                                                        w_i8, out, sc_int, {prep});
+                }
                 return xmx::multiply_g128_dp4a_gemv(compute, rows, outputs, inputs,
-                                                    w_i8, out, sc_int, {prep});
+                                                    w_i8, out, sc_int, deps);
             }
-            return xmx::multiply_g128_dp4a_gemv(compute, rows, outputs, inputs,
-                                                w_i8, out, sc_int, deps);
+            if (prequantized) {
+                return xmx::multiply_prepared(compute, xmx::Bits::i8, 1, rows, outputs, inputs,
+                                              w_i8, out, rows * outputs, deps, xmx::Dot::subbyte, sc_int);
+            }
+            return xmx::multiply(compute, xmx::Bits::i8, rows, outputs, inputs, a_bf, w_i8, out, deps, xmx::Dot::subbyte, &sc_int);
         }
         return xmx::multiply(compute, xmx::Bits::i8, rows, outputs, inputs, a_bf, w_i8, out, deps, xmx::Dot::bf16, nullptr);
     }
@@ -354,7 +362,7 @@ struct MtpModule::Impl {
     }
 
     sycl::event run_hc(const HcWeights& hc, std::size_t rows, const Events& deps, bool fuse_post = false) {
-        const bool use_dp4a = (rows <= 4);
+        const bool use_dp4a = (rows <= 6);
         auto n = rmsnorm_and_quantize(compute, hc_width, streams, hc.norm, hc_fp,
                                       use_dp4a ? nullptr : hc_bf,
                                       use_dp4a ? &nr_int_a : nullptr, rows, deps,
@@ -373,8 +381,8 @@ struct MtpModule::Impl {
         if (!rows || rows > max_batch) {
             throw std::invalid_argument("MTP batch size exceeds allocated max_batch");
         }
-        const bool dp4a_emb = (rows <= 4);
-        const bool dp4a_hid = (rows * hc_streams <= 4);
+        const bool dp4a_emb = (rows <= 6);
+        const bool dp4a_hid = (rows * hc_streams <= 6);
         auto ne = rmsnorm_and_quantize(compute, hidden, token_embs_dev, pre_fc_norm_emb,
                                        emb_norm_fp, dp4a_emb ? nullptr : emb_norm_bf,
                                        dp4a_emb ? &nr_int_a : nullptr, rows, deps);
@@ -401,7 +409,7 @@ struct MtpModule::Impl {
         });
 
         // MTP Layer 0 Attention Q/K/V + QSA KV cache append
-        const bool dp4a_att = (rows <= 4);
+        const bool dp4a_att = (rows <= 6);
         sycl::event pre_a;
         if (dp4a_att) {
             pre_a = run_hc_fused(hc_attn, rows, {init_streams}, false, nullptr, x_bf);
@@ -409,13 +417,13 @@ struct MtpModule::Impl {
             auto hc_a = run_hc(hc_attn, rows, {init_streams});
             pre_a = hc_pre_mix(compute, rows, hc_fp, hc_delta, hc_attn.inject, x, branch_scale, {hc_a}, x_bf);
         }
-        auto att_in = dp4a_att ? xmx::prepare_integer(compute, rows, hidden, x_bf, nr_int_a, {pre_a}) : pre_a;
-        auto pk = matmul_i8(rows, qsa_kv_width, hidden, x_bf, k_proj, k, {att_in}, nr_int_a, dp4a_att);
-        auto pv = matmul_i8(rows, qsa_kv_width, hidden, x_bf, v_proj, v, {att_in}, nr_int_a, dp4a_att);
-        auto pi = matmul_i8(rows, qsa_idx_qk_width, hidden, x_bf, idx_qk, idx_qk_out, {att_in}, nr_int_a, dp4a_att);
+        auto att_in = xmx::prepare_integer(compute, rows, hidden, x_bf, nr_int_a, {pre_a});
+        auto pk = matmul_i8(rows, qsa_kv_width, hidden, x_bf, k_proj, k, {att_in}, nr_int_a, true);
+        auto pv = matmul_i8(rows, qsa_kv_width, hidden, x_bf, v_proj, v, {att_in}, nr_int_a, true);
+        auto pi = matmul_i8(rows, qsa_idx_qk_width, hidden, x_bf, idx_qk, idx_qk_out, {att_in}, nr_int_a, true);
         Events app_deps{pk, pv, pi};
         if (need_q) {
-            app_deps.push_back(matmul_i8(rows, qsa_q_gate_width, hidden, x_bf, q_proj, q_gate, {att_in}, nr_int_a, dp4a_att));
+            app_deps.push_back(matmul_i8(rows, qsa_q_gate_width, hidden, x_bf, q_proj, q_gate, {att_in}, nr_int_a, true));
         }
         return qsa_append_q8(compute, position, rows, need_q ? q_gate : nullptr, k, v, idx_qk_out,
                              q_norm, k_norm, idx_q_norm, idx_k_norm, caches[sequence], app_deps);

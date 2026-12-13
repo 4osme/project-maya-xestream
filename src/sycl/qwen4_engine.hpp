@@ -98,8 +98,19 @@ public:
     SpeculativeGreedyStep decode_speculative_greedy(std::size_t sequence, std::uint32_t expected_token);
     using SpeculativeVerifyFn = std::function<std::pair<bool, std::uint32_t>(
         std::size_t step_idx, std::uint32_t draft_token, std::span<const float> logits)>;
+    struct FilteredCandidate {
+        float logit = 0.0f;
+        std::uint32_t id = 0;
+    };
+    using SpeculativeFilteredVerifyFn = std::function<std::pair<bool, std::uint32_t>(
+        std::size_t step_idx, std::uint32_t draft_token,
+        std::span<const FilteredCandidate> candidates, std::uint32_t best_id)>;
     SpeculativeGreedyStep decode_speculative_sampled(std::size_t sequence, std::uint32_t expected_token,
                                                      const SpeculativeVerifyFn& verify_fn);
+    SpeculativeGreedyStep decode_speculative_sampled_fast(std::size_t sequence, std::uint32_t expected_token,
+                                                          float filter_margin, std::size_t min_k,
+                                                          const SpeculativeFilteredVerifyFn& fast_verify_fn,
+                                                          const SpeculativeVerifyFn& fallback_verify_fn);
 
     // Encode preprocessed patches [N_patches, 1536] -> [N_merged_tokens, 2048] on GPU 0 (B70).
     std::vector<float> encode_vision(std::span<const float> patches,

@@ -660,6 +660,85 @@ std::pair<bool, std::uint32_t> verify_or_sample_mtp_serve(
     return {false, draw_from(rem_sum)};
 }
 
+std::pair<bool, std::uint32_t> verify_or_sample_candidates_serve(
+    std::span<const qwen4::Engine::FilteredCandidate> raw_cand, std::uint32_t best_id,
+    const ServeGenReq& req, std::uint32_t draft_token, std::mt19937_64& rng) {
+    if (raw_cand.empty()) {
+        return {draft_token == best_id, best_id};
+    }
+    std::vector<std::pair<float, std::uint32_t>> cand;
+    cand.reserve(raw_cand.size());
+    for (const auto& c : raw_cand) cand.emplace_back(c.logit, c.id);
+    const std::size_t tk = static_cast<std::size_t>(req.top_k);
+    if (tk > 0 && cand.size() > tk) {
+        std::nth_element(cand.begin(), cand.begin() + tk, cand.end(),
+                         [](const auto& a, const auto& b) { return a.first > b.first; });
+        cand.resize(tk);
+    }
+    std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+
+    const double inv_t = 1.0 / static_cast<double>(req.temperature);
+    const float cmax = cand[0].first;
+    if (req.min_p > 0.0f) {
+        const float min_logit = cmax + std::log(req.min_p);
+        std::size_t keep = 1;
+        while (keep < cand.size() && cand[keep].first >= min_logit) ++keep;
+        cand.resize(keep);
+    }
+    std::vector<double> probs(cand.size());
+    double sum = 0.0;
+    for (std::size_t i = 0; i < cand.size(); ++i) {
+        probs[i] = std::exp(static_cast<double>(cand[i].first - cmax) * inv_t);
+        sum += probs[i];
+    }
+    if (req.top_p > 0.0f && req.top_p < 1.0f && sum > 0.0) {
+        double cum = 0.0;
+        std::size_t keep = cand.size();
+        for (std::size_t i = 0; i < cand.size(); ++i) {
+            cum += probs[i] / sum;
+            if (cum >= static_cast<double>(req.top_p)) { keep = i + 1; break; }
+        }
+        cand.resize(keep);
+        probs.resize(keep);
+        sum = std::accumulate(probs.begin(), probs.end(), 0.0);
+    }
+    if (sum <= 0.0) {
+        return {draft_token == cand[0].second, cand[0].second};
+    }
+
+    auto draw_from = [&](double total) -> std::uint32_t {
+        if (total <= 0.0) return cand[0].second;
+        std::uniform_real_distribution<double> dist(0.0, total);
+        double r = dist(rng);
+        std::uint32_t picked = cand.back().second;
+        for (std::size_t i = 0; i < probs.size(); ++i) {
+            if (probs[i] <= 0.0) continue;
+            r -= probs[i];
+            if (r <= 0.0) { picked = cand[i].second; break; }
+        }
+        return picked;
+    };
+
+    if (draft_token == 0xFFFFFFFFu) {
+        return {true, draw_from(sum)};
+    }
+    std::size_t draft_idx = cand.size();
+    for (std::size_t i = 0; i < cand.size(); ++i) {
+        if (cand[i].second == draft_token) { draft_idx = i; break; }
+    }
+    const double p_draft = (draft_idx < cand.size()) ? (probs[draft_idx] / sum) : 0.0;
+    std::uniform_real_distribution<double> udist(0.0, 1.0);
+    if (udist(rng) < p_draft) {
+        return {true, draft_token};
+    }
+    double rem_sum = sum;
+    if (draft_idx < cand.size()) {
+        rem_sum -= probs[draft_idx];
+        probs[draft_idx] = 0.0;
+    }
+    return {false, draw_from(rem_sum)};
+}
+
 int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
                        const std::vector<std::uint32_t>& eos_ids) {
 #ifndef _WIN32
@@ -874,6 +953,13 @@ int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
                                  std::span<const float> row_logits) -> std::pair<bool, std::uint32_t> {
                 return verify_or_sample_mtp_serve(row_logits, req, draft_tok, rng);
             };
+            auto fast_verify_cb = [&](std::size_t /*step_idx*/, std::uint32_t draft_tok,
+                                      std::span<const qwen4::Engine::FilteredCandidate> cands,
+                                      std::uint32_t best_id) -> std::pair<bool, std::uint32_t> {
+                return verify_or_sample_candidates_serve(cands, best_id, req, draft_tok, rng);
+            };
+            const float filter_margin = (req.top_k > 0 ? 12.0f : 16.0f) * req.temperature;
+            const std::size_t filter_min_k = (req.top_k > 0) ? static_cast<std::size_t>(req.top_k) : 0;
             std::uint32_t expected = mtp_greedy
                 ? qwen4::greedy_token(logits)
                 : verify_or_sample_mtp_serve(logits, req, 0xFFFFFFFFu, rng).second;
@@ -917,7 +1003,8 @@ int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
                 }
                 auto step = mtp_greedy
                     ? engine.decode_speculative_greedy(0, expected)
-                    : engine.decode_speculative_sampled(0, expected, verify_cb);
+                    : engine.decode_speculative_sampled_fast(
+                          0, expected, filter_margin, filter_min_k, fast_verify_cb, verify_cb);
                 ++mtp_rounds;
                 bool done_loop = false;
                 for (std::size_t ci = 0; ci < step.committed.size(); ++ci) {

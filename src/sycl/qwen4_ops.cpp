@@ -2376,7 +2376,7 @@ sycl::event qsa_select_blocks_q8(sycl::queue& queue, std::size_t tokens, std::si
                                  std::size_t* selected_count, const Events& deps,
                                  QsaTopkScratch topk_scratch,
                                  QsaSelectProfile* prof) {
-    const bool per_row = (rows <= 4);
+    const bool per_row = (rows <= 6);
     const std::size_t active_rows = per_row ? rows : 1;
     const std::size_t max_num_blocks = tokens / qsa_block_tokens;
     const std::size_t keep = std::min(max_num_blocks, qsa_max_blocks);
@@ -2473,7 +2473,7 @@ sycl::event qsa_context_q8(sycl::queue& queue, std::size_t tokens, std::size_t r
     const float scale = 1.0f / std::sqrt(static_cast<float>(qsa_head_dim));
     const std::size_t tail_start = (tokens / qsa_block_tokens) * qsa_block_tokens;
     constexpr std::size_t elems_per_lane = qsa_head_dim / sg_width; // 256 / 16 = 16
-    if (rows <= 4 && split_out && split_ms && selected_count >= qsa_decode_splits) {
+    if (rows <= 6 && split_out && split_ms && selected_count >= qsa_decode_splits) {
         constexpr std::size_t num_splits = qsa_decode_splits;
         auto part = queue.submit([&](sycl::handler& handler) {
             handler.depends_on(deps);
@@ -3241,20 +3241,21 @@ sycl::event router_logits(sycl::queue& queue, std::size_t tokens, std::size_t in
                 });
         });
     }
-    if (tokens >= 1 && tokens <= 4 && input_width % 64 == 0) {
-        // ESIMD 256-byte LSC block-load FP32 router GEMV (+ optional fused shared_gate_dot) for Decode/MTP (rows=1..4):
+    if (tokens >= 1 && tokens <= 6 && input_width % 64 == 0) {
+        // ESIMD 256-byte LSC block-load FP32 router GEMV (+ optional fused shared_gate_dot) for Decode/MTP (rows=1..6):
         // 256 (+1) WGs x KS=8 K-split threads.
         constexpr std::size_t KS = 8;
         const std::size_t k_chunks = input_width / 64;
         const bool fuse_sg = (shared_gate_w != nullptr && shared_gate_out != nullptr);
         const std::size_t n_wgs = expert_count + (fuse_sg ? 1u : 0u);
         auto run_esimd = [&]<std::size_t R>() {
+            constexpr std::size_t r_pad = (R <= 4u) ? 4u : 8u;
             return queue.submit([&](sycl::handler& handler) {
                 handler.depends_on(deps);
                 handler.parallel_for(
                     sycl::nd_range<2>({n_wgs, KS}, {1, KS}),
                     [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-                        es::slm_init<static_cast<std::uint32_t>(KS * 4u * sizeof(float))>();
+                        es::slm_init<static_cast<std::uint32_t>(KS * r_pad * sizeof(float))>();
                         const std::size_t e = item.get_group(0);
                         const std::size_t ks = item.get_local_id(1);
                         const float* w_row = (e < expert_count) ? (weights + e * input_width) : shared_gate_w;
@@ -3272,7 +3273,7 @@ sycl::event router_logits(sycl::queue& queue, std::size_t tokens, std::size_t in
                             }
                         }
 
-                        es::simd<float, 4> partial(0.0f);
+                        es::simd<float, r_pad> partial(0.0f);
                         #pragma unroll
                         for (std::size_t r = 0; r < R; ++r) {
                             es::simd<float, 32> s32 = acc[r].template select<32, 1>(0).read() + acc[r].template select<32, 1>(32).read();
@@ -3281,14 +3282,14 @@ sycl::event router_logits(sycl::queue& queue, std::size_t tokens, std::size_t in
                             es::simd<float, 4>  s4  = s8.template select<4, 1>(0).read() + s8.template select<4, 1>(4).read();
                             partial[r] = (s4[0] + s4[1]) + (s4[2] + s4[3]);
                         }
-                        es::slm_block_store<float, 4>(static_cast<std::uint32_t>(ks * 16u), partial);
+                        es::slm_block_store<float, r_pad>(static_cast<std::uint32_t>(ks * r_pad * 4u), partial);
                         es::barrier();
 
                         if (ks == 0) {
-                            es::simd<float, 4> sum = partial;
+                            es::simd<float, r_pad> sum = partial;
                             #pragma unroll
                             for (std::size_t s = 1; s < KS; ++s) {
-                                sum += es::slm_block_load<float, 4>(static_cast<std::uint32_t>(s * 16u));
+                                sum += es::slm_block_load<float, r_pad>(static_cast<std::uint32_t>(s * r_pad * 4u));
                             }
                             if (e < expert_count) {
                                 #pragma unroll
@@ -3308,7 +3309,9 @@ sycl::event router_logits(sycl::queue& queue, std::size_t tokens, std::size_t in
         if (tokens == 1) return run_esimd.template operator()<1>();
         if (tokens == 2) return run_esimd.template operator()<2>();
         if (tokens == 3) return run_esimd.template operator()<3>();
-        return run_esimd.template operator()<4>();
+        if (tokens == 4) return run_esimd.template operator()<4>();
+        if (tokens == 5) return run_esimd.template operator()<5>();
+        return run_esimd.template operator()<6>();
     }
     if (input_width % 4 == 0) {
         const auto width4 = input_width / 4;

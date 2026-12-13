@@ -809,17 +809,30 @@ struct Layer {
 };
 
 struct Lane {
+    static sycl::property_list compute_queue_props(bool enable_profiling) {
+        const bool use_ooo = (std::getenv("MAYA_OOO_QUEUE") != nullptr);
+        if (use_ooo) {
+            return enable_profiling ? sycl::property_list{sycl::property::queue::enable_profiling{}}
+                                    : sycl::property_list{};
+        }
+        return enable_profiling
+            ? sycl::property_list{sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}}
+            : sycl::property_list{sycl::property::queue::in_order{}};
+    }
+
     Lane(const sycl::context& cards, const sycl::device& device, std::size_t context,
          bool has_qsa, bool has_ple, bool allow_offload, std::size_t budget, std::size_t host_budget,
          std::size_t rows, xmx::Dot math, bool enable_profiling = false, bool expert_hadamard = false,
          bool non_routed_hadamard = false)
-        : compute(cards, device,
-                  enable_profiling ? sycl::property_list{sycl::property::queue::enable_profiling{}}
-                                   : sycl::property_list{}),
-          copy(cards, device,
-               enable_profiling
-                   ? sycl::property_list{sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}}
-                   : sycl::property_list{sycl::property::queue::in_order{}}),
+        : compute(cards, device, compute_queue_props(enable_profiling)),
+          copy((!allow_offload && std::getenv("MAYA_SPLIT_COPY_QUEUE") == nullptr &&
+                std::getenv("MAYA_OOO_QUEUE") == nullptr)
+                   ? compute
+                   : sycl::queue(cards, device,
+                                 enable_profiling
+                                     ? sycl::property_list{sycl::property::queue::in_order{},
+                                                           sycl::property::queue::enable_profiling{}}
+                                     : sycl::property_list{sycl::property::queue::in_order{}})),
           vram(compute, false, budget), pinned(compute, true, host_budget), dot(math) {
         if (dot != xmx::Dot::bf16) {
             constexpr auto pitch = (hc_width + xmx::group_k - 1) / xmx::group_k; // 64 groups
@@ -891,11 +904,11 @@ struct Lane {
                 wy_chunks);
         }
         if (has_qsa) {
-            block_scores = vram.alloc<float>(4 * (context / qsa_block_tokens + 1));
-            selected_blocks = vram.alloc<std::uint32_t>(4 * qsa_max_blocks);
+            block_scores = vram.alloc<float>(6 * (context / qsa_block_tokens + 1));
+            selected_blocks = vram.alloc<std::uint32_t>(6 * qsa_max_blocks);
             qsa_topk_scratch = QsaTopkScratch::from_buffer(vram.alloc<std::uint32_t>(QsaTopkScratch::total_u32()));
-            qsa_split_out = vram.alloc<float>(4 * qsa_q_heads * qsa_decode_splits * qsa_head_dim);
-            qsa_split_ms = vram.alloc<float>(4 * qsa_q_heads * qsa_decode_splits * 2);
+            qsa_split_out = vram.alloc<float>(6 * qsa_q_heads * qsa_decode_splits * qsa_head_dim);
+            qsa_split_ms = vram.alloc<float>(6 * qsa_q_heads * qsa_decode_splits * 2);
         }
         if (has_ple) {
             ple_host = pinned.alloc<float>(rows * hidden);
@@ -910,6 +923,8 @@ struct Lane {
         logits = vram.alloc<float>(std::max<std::size_t>(logit_rows * vocab, rows * expert_count));
         argmax_ids = vram.alloc<std::uint32_t>(logit_rows);
         argmax_host = pinned.alloc<std::uint32_t>(logit_rows);
+        cand_host = pinned.alloc<Engine::FilteredCandidate>(logit_rows * filter_cap);
+        cand_cnt_host = pinned.alloc<std::uint32_t>(logit_rows);
         token_ids_dev = vram.alloc<std::uint32_t>(rows);
         token_ids_host = pinned.alloc<std::uint32_t>(rows);
         selection = vram.alloc<Selection>(rows);
@@ -1035,7 +1050,10 @@ struct Lane {
     float *qkv{}, *z{}, *a{}, *b{}, *k_qsa{}, *v_qsa{}, *idx_qk{}, *att_out{};
     xmx::Activation* att_bf{};
     float *block_scores{}, *qsa_split_out{}, *qsa_split_ms{};
+    static constexpr std::size_t filter_cap = 2048;
     std::uint32_t *selected_blocks{}, *argmax_ids{}, *argmax_host{}, *token_ids_dev{}, *token_ids_host{};
+    Engine::FilteredCandidate* cand_host{};
+    std::uint32_t* cand_cnt_host{};
     QsaTopkScratch qsa_topk_scratch{};
     GdnChunkScratch gdn_wy_scratch{};
     float *ple_host{}, *ple_in{}, *ple_key_out{}, *ple_val_out{};
@@ -1617,7 +1635,7 @@ struct Engine::Impl {
                                       fuse_post ? lane.branch_out : nullptr,
                                       fuse_post ? lane.branch_scale : nullptr,
                                       inject_w, lane.hc_branch_partial, streams_bf);
-        auto down = (rows <= 4 && down_p.bits == xmx::Bits::i8)
+        auto down = (rows <= 6 && down_p.bits == xmx::Bits::i8)
             ? xmx::multiply_g128_dp4a_gemv(lane.compute, rows, hc_lowrank, hc_width,
                                            down_p.packed, lane.hc_mid, lane.integer, {n})
             : xmx::multiply_prepared(lane.compute, down_p.bits, 1, rows, hc_lowrank, hc_width,
@@ -2307,7 +2325,8 @@ struct Engine::Impl {
     std::vector<float> forward_impl(std::size_t sequence, std::span<const std::uint32_t> tokens,
                                     std::span<const float> vision_embeds, std::size_t logits_rows,
                                     bool save_gdn_after_row0 = false,
-                                    std::vector<std::uint32_t>* out_argmax = nullptr) {
+                                    std::vector<std::uint32_t>* out_argmax = nullptr,
+                                    float filter_margin = -1.0f) {
         const auto rows = tokens.size();
         if (sequence >= settings.sequences || !rows || rows > settings.prefill_batch ||
             positions[sequence] + rows > settings.context || logits_rows > rows) {
@@ -2532,7 +2551,7 @@ struct Engine::Impl {
                     pb.hc_up_ms += ev_ms(hc_a_prof.up);
                 }
 
-                const bool nr_xve = non_routed_hadamard && (rows <= 4);
+                const bool nr_xve = non_routed_hadamard && (rows <= 6);
                 const auto is_dp4a_bits = [](unsigned b) { return b == 4u || b == 8u; };
                 const bool att_dp4a = nr_xve && (qsa_layer(l)
                     ? (is_dp4a_bits(m.q_gate->bits) && is_dp4a_bits(m.k->bits) &&
@@ -2619,7 +2638,7 @@ struct Engine::Impl {
                                                     lane.idx_qk, seq.qsa, lane.block_scores,
                                                     lane.selected_blocks, &sel_cnt, {app},
                                                     lane.qsa_topk_scratch, prof ? &qprof : nullptr);
-                    const std::size_t sel_stride = (rows <= 4) ? qsa_max_blocks : 0;
+                    const std::size_t sel_stride = (rows <= 6) ? qsa_max_blocks : 0;
                     auto ctx = qsa_context_q8(lane.compute, positions[sequence] + rows, rows,
                                               lane.qkv, seq.qsa, lane.selected_blocks, sel_cnt,
                                               nullptr, lane.att_bf, {sel},
@@ -2812,10 +2831,10 @@ struct Engine::Impl {
                     pb.hc_up_ms += ev_ms(hc_m_prof.up);
                 }
 
-                const bool decode_moe_dp4a = gpu_decode_moe && expert_hadamard && (rows <= 4) &&
+                const bool decode_moe_dp4a = gpu_decode_moe && expert_hadamard && (rows <= 6) &&
                                              lane.pc_in_q && lane.pc_in_sc && lane.pc_mid_q && lane.pc_mid_sc;
                 const bool fuse_sel_build = decode_moe_dp4a && !prof;
-                const bool fuse_sg_router = (rows >= 1 && rows <= 4 && hidden % 64 == 0);
+                const bool fuse_sg_router = (rows >= 1 && rows <= 6 && hidden % 64 == 0);
                 auto gate = router_logits(lane.compute, rows, hidden, lane.x, fp(w, m.router), lane.logits, {prep_m},
                                           fuse_sg_router ? fp(w, m.shared_gate) : nullptr,
                                           fuse_sg_router ? lane.shared_gate : nullptr);
@@ -3102,10 +3121,10 @@ struct Engine::Impl {
                                                     }
                                                 }
                                             } else if (lid == 0) {
-                                                std::uint32_t uniq_e[32];
-                                                std::uint8_t uniq_cnt[32];
-                                                std::uint8_t uniq_in[32][4];
-                                                std::uint8_t uniq_out[32][4];
+                                                std::uint32_t uniq_e[48];
+                                                std::uint8_t uniq_cnt[48];
+                                                std::uint8_t uniq_in[48][4];
+                                                std::uint8_t uniq_out[48][4];
                                                 std::size_t n_uniq = 0;
                                                 for (std::size_t r = 0; r < rows; ++r) {
                                                     for (std::size_t s = 0; s < routes; ++s) {
@@ -3113,7 +3132,7 @@ struct Engine::Impl {
                                                         const std::uint8_t slot = static_cast<std::uint8_t>(r * routes + s);
                                                         std::size_t found = n_uniq;
                                                         for (std::size_t u = 0; u < n_uniq; ++u) {
-                                                            if (uniq_e[u] == e) { found = u; break; }
+                                                            if (uniq_e[u] == e && uniq_cnt[u] < 4) { found = u; break; }
                                                         }
                                                         if (found == n_uniq) {
                                                             uniq_e[n_uniq] = e;
@@ -3121,7 +3140,7 @@ struct Engine::Impl {
                                                             uniq_in[n_uniq][0] = static_cast<std::uint8_t>(r);
                                                             uniq_out[n_uniq][0] = slot;
                                                             ++n_uniq;
-                                                        } else if (uniq_cnt[found] < 4) {
+                                                        } else {
                                                             const auto c = uniq_cnt[found]++;
                                                             uniq_in[found][c] = static_cast<std::uint8_t>(r);
                                                             uniq_out[found][c] = slot;
@@ -3205,10 +3224,10 @@ struct Engine::Impl {
                                 build_multi = lane.compute.submit([&](sycl::handler& h) {
                                     h.depends_on(sel);
                                     h.single_task([=]() {
-                                        std::uint32_t uniq_e[32];
-                                        std::uint8_t uniq_cnt[32];
-                                        std::uint8_t uniq_in[32][4];
-                                        std::uint8_t uniq_out[32][4];
+                                        std::uint32_t uniq_e[48];
+                                        std::uint8_t uniq_cnt[48];
+                                        std::uint8_t uniq_in[48][4];
+                                        std::uint8_t uniq_out[48][4];
                                         std::size_t n_uniq = 0;
                                         for (std::size_t r = 0; r < rows; ++r) {
                                             for (std::size_t s = 0; s < routes; ++s) {
@@ -3216,7 +3235,7 @@ struct Engine::Impl {
                                                 const std::uint8_t slot = static_cast<std::uint8_t>(r * routes + s);
                                                 std::size_t found = n_uniq;
                                                 for (std::size_t u = 0; u < n_uniq; ++u) {
-                                                    if (uniq_e[u] == e) { found = u; break; }
+                                                    if (uniq_e[u] == e && uniq_cnt[u] < 4) { found = u; break; }
                                                 }
                                                 if (found == n_uniq) {
                                                     uniq_e[n_uniq] = e;
@@ -3224,7 +3243,7 @@ struct Engine::Impl {
                                                     uniq_in[n_uniq][0] = static_cast<std::uint8_t>(r);
                                                     uniq_out[n_uniq][0] = slot;
                                                     ++n_uniq;
-                                                } else if (uniq_cnt[found] < 4) {
+                                                } else {
                                                     const auto c = uniq_cnt[found]++;
                                                     uniq_in[found][c] = static_cast<std::uint8_t>(r);
                                                     uniq_out[found][c] = slot;
@@ -4087,7 +4106,7 @@ struct Engine::Impl {
         auto collapsed = hc_final_collapse(last.compute, rows, last.hc_fp, last.hc_delta, last.x, {hc_f_delta});
         const float* tail_x = last.x + (rows - logits_rows) * hidden;
         const bool head_quant = last.dot != xmx::Dot::bf16;
-        const bool head_xve = head_quant && (logits_rows <= 4) &&
+        const bool head_xve = head_quant && (logits_rows <= 6) &&
                               (lm_head.bits == xmx::Bits::i4 || lm_head.bits == xmx::Bits::i8);
         sycl::event head_in_ready;
         if (rms) {
@@ -4101,7 +4120,7 @@ struct Engine::Impl {
         }
         if (out_argmax && head_xve) {
             float* scratch_vals = last.logits;
-            auto* scratch_ids = reinterpret_cast<std::uint32_t*>(last.logits + 4 * 4096);
+            auto* scratch_ids = reinterpret_cast<std::uint32_t*>(last.logits + 6 * 4096);
             auto am = xmx::multiply_xve_gemv_argmax(last.compute, lm_head.bits, logits_rows, vocab, hidden,
                                                     last.norm, lm_head.packed, last.argmax_ids,
                                                     scratch_vals, scratch_ids, {head_in_ready});
@@ -4124,6 +4143,113 @@ struct Engine::Impl {
             auto am = argmax_rows(last.compute, logits_rows, vocab, last.logits, last.argmax_ids, {h});
             last.copy.memcpy(last.argmax_host, last.argmax_ids, logits_rows * sizeof(std::uint32_t), am).wait_and_throw();
             out_argmax->assign(last.argmax_host, last.argmax_host + logits_rows);
+            if (prof) pb.lm_head_ms += elapsed_ms(t0);
+            return {};
+        }
+        if (filter_margin >= 0.0f) {
+            // 2-stage multi-WG GPU threshold filter (16 WGs/row = 64-96 WGs) using unused last.expert_out as scratch
+            constexpr std::size_t wg_sz = 256;
+            constexpr std::size_t parts = 16;
+            const float* lg_dev = last.logits;
+            auto* cand_out = last.cand_host;
+            auto* cnt_out = last.cand_cnt_host;
+            auto* best_out = last.argmax_host;
+            float* part_max = last.expert_out;
+            auto* part_id = reinterpret_cast<std::uint32_t*>(last.expert_out + 256);
+            auto* dev_cnt = reinterpret_cast<std::uint32_t*>(last.expert_out + 512);
+            const std::size_t v_size = vocab;
+            const std::size_t slice = (v_size + parts - 1) / parts;
+            const std::size_t cap = Lane::filter_cap;
+            const float margin = filter_margin;
+
+            auto s1 = last.compute.submit([&](sycl::handler& handler) {
+                handler.depends_on(h);
+                sycl::local_accessor<float, 1> smax(wg_sz, handler);
+                sycl::local_accessor<std::uint32_t, 1> sidx(wg_sz, handler);
+                handler.parallel_for(
+                    sycl::nd_range<1>(logits_rows * parts * wg_sz, wg_sz),
+                    [=](sycl::nd_item<1> item) {
+                        const std::size_t g = item.get_group(0);
+                        const std::size_t r = g / parts;
+                        const std::size_t p = g % parts;
+                        const std::size_t lid = item.get_local_id(0);
+                        if (p == 0 && lid == 0) dev_cnt[r] = 0;
+                        const std::size_t begin_i = p * slice;
+                        const std::size_t end_i = sycl::min(begin_i + slice, v_size);
+                        const float* row_ptr = lg_dev + r * v_size;
+                        float loc_max = -std::numeric_limits<float>::infinity();
+                        std::uint32_t loc_id = 0;
+                        for (std::size_t i = begin_i + lid; i < end_i; i += wg_sz) {
+                            const float v = row_ptr[i];
+                            if (sycl::isfinite(v) && v > loc_max) {
+                                loc_max = v;
+                                loc_id = static_cast<std::uint32_t>(i);
+                            }
+                        }
+                        smax[lid] = loc_max;
+                        sidx[lid] = loc_id;
+                        sycl::group_barrier(item.get_group());
+                        for (std::size_t step = wg_sz / 2; step > 0; step >>= 1) {
+                            if (lid < step) {
+                                const float ov = smax[lid + step];
+                                const std::uint32_t oi = sidx[lid + step];
+                                if (ov > smax[lid] || (ov == smax[lid] && oi < sidx[lid])) {
+                                    smax[lid] = ov;
+                                    sidx[lid] = oi;
+                                }
+                            }
+                            sycl::group_barrier(item.get_group());
+                        }
+                        if (lid == 0) {
+                            part_max[r * parts + p] = smax[0];
+                            part_id[r * parts + p] = sidx[0];
+                        }
+                    });
+            });
+            auto s2 = last.compute.submit([&](sycl::handler& handler) {
+                handler.depends_on(s1);
+                handler.parallel_for(
+                    sycl::nd_range<1>(logits_rows * parts * wg_sz, wg_sz),
+                    [=](sycl::nd_item<1> item) {
+                        const std::size_t g = item.get_group(0);
+                        const std::size_t r = g / parts;
+                        const std::size_t p = g % parts;
+                        const std::size_t lid = item.get_local_id(0);
+                        float row_max = -std::numeric_limits<float>::infinity();
+                        std::uint32_t row_best = 0;
+                        for (std::size_t k = 0; k < parts; ++k) {
+                            const float mv = part_max[r * parts + k];
+                            const std::uint32_t mi = part_id[r * parts + k];
+                            if (mv > row_max || (mv == row_max && mi < row_best)) {
+                                row_max = mv;
+                                row_best = mi;
+                            }
+                        }
+                        if (p == 0 && lid == 0) {
+                            best_out[r] = row_best;
+                            if (!sycl::isfinite(row_max)) dev_cnt[r] = static_cast<std::uint32_t>(cap + 1);
+                        }
+                        if (!sycl::isfinite(row_max)) return;
+                        const float thresh = row_max - margin;
+                        const std::size_t begin_i = p * slice;
+                        const std::size_t end_i = sycl::min(begin_i + slice, v_size);
+                        const float* row_ptr = lg_dev + r * v_size;
+                        auto* dst = cand_out + r * cap;
+                        auto gcnt = sycl::atomic_ref<std::uint32_t, sycl::memory_order::relaxed,
+                            sycl::memory_scope::device,
+                            sycl::access::address_space::global_space>(dev_cnt[r]);
+                        for (std::size_t i = begin_i + lid; i < end_i; i += wg_sz) {
+                            const float v = row_ptr[i];
+                            if (sycl::isfinite(v) && v >= thresh) {
+                                const std::uint32_t pos = gcnt.fetch_add(1u);
+                                if (pos < cap) {
+                                    dst[pos] = Engine::FilteredCandidate{v, static_cast<std::uint32_t>(i)};
+                                }
+                            }
+                        }
+                    });
+            });
+            last.copy.memcpy(cnt_out, dev_cnt, logits_rows * sizeof(std::uint32_t), s2).wait_and_throw();
             if (prof) pb.lm_head_ms += elapsed_ms(t0);
             return {};
         }
@@ -4496,6 +4622,87 @@ struct Engine::Impl {
         return {std::move(committed), next_tok};
     }
 
+    SpeculativeGreedyStep decode_speculative_sampled_fast(
+        std::size_t sequence, std::uint32_t expected_token,
+        float filter_margin, std::size_t min_k,
+        const Engine::SpeculativeFilteredVerifyFn& fast_verify_fn,
+        const Engine::SpeculativeVerifyFn& fallback_verify_fn) {
+        if (!mtp || !mtp->active() || positions[sequence] + 2 > settings.context) {
+            auto logits = forward_impl(sequence, {&expected_token, 1}, {}, 1, false);
+            auto [_, next_tok] = fallback_verify_fn(0, 0xFFFFFFFFu, logits);
+            return {{expected_token}, next_tok};
+        }
+        const std::size_t k_steps = std::min<std::size_t>(
+            std::clamp<std::size_t>(settings.mtp_steps, 1, 5),
+            settings.context - positions[sequence] - 1);
+        const std::size_t start_pos = positions[sequence];
+        const std::size_t mpos0 = mtp_positions[sequence];
+        const auto td0 = settings.profile ? Clock::now() : Clock::time_point{};
+        std::array<std::uint32_t, 6> batch{};
+        batch[0] = expected_token;
+        for (std::size_t s = 0; s < k_steps; ++s) {
+            batch[s + 1] = predict_mtp_draft(sequence, batch[s], true,
+                                             s == 0 ? nullptr : mtp->streams_dev());
+        }
+        if (settings.profile) prof_decode.mtp_draft_ms += elapsed_ms(td0);
+        stats.mtp_drafts += k_steps;
+
+        forward_impl(sequence, std::span<const std::uint32_t>(batch.data(), k_steps + 1),
+                     {}, k_steps + 1, true, nullptr, filter_margin);
+        auto& last = *lanes.back();
+        std::vector<float> fallback_row;
+        auto verify_row = [&](std::size_t r, std::uint32_t draft_tok) -> std::pair<bool, std::uint32_t> {
+            const std::uint32_t cnt = last.cand_cnt_host[r];
+            if (cnt > 0 && cnt <= Lane::filter_cap && (min_k == 0 || cnt >= min_k)) {
+                auto span = std::span<const Engine::FilteredCandidate>(
+                    last.cand_host + r * Lane::filter_cap, cnt);
+                return fast_verify_fn(r, draft_tok, span, last.argmax_host[r]);
+            }
+            fallback_row.resize(vocab);
+            last.copy.memcpy(fallback_row.data(), last.logits + r * vocab,
+                             vocab * sizeof(float)).wait_and_throw();
+            return fallback_verify_fn(r, draft_tok, fallback_row);
+        };
+
+        std::size_t accepted = 0;
+        std::uint32_t next_tok = 0;
+        bool rejected = false;
+        for (std::size_t s = 0; s < k_steps; ++s) {
+            auto [ok, replacement] = verify_row(s, batch[s + 1]);
+            if (ok) {
+                ++accepted;
+            } else {
+                next_tok = replacement;
+                rejected = true;
+                break;
+            }
+        }
+        if (!rejected) {
+            auto [_, bonus] = verify_row(k_steps, 0xFFFFFFFFu);
+            next_tok = bonus;
+        }
+        stats.mtp_accepted += accepted;
+        if (accepted < k_steps) {
+            restore_gdn_checkpoint(sequence, accepted);
+            positions[sequence] = start_pos + accepted + 1;
+        }
+        const auto td1 = settings.profile ? Clock::now() : Clock::time_point{};
+        mtp_positions[sequence] = mpos0 + 1;
+        if (accepted > 0) {
+            prime_mtp_accepted(sequence, mpos0 + 1, std::span<const std::uint32_t>(batch.data() + 1, accepted));
+            mtp_positions[sequence] = mpos0 + 1 + accepted;
+        }
+        mtp_streams_ready = last.copy.memcpy(mtp_last_streams,
+                                             mtp_prefill_streams + accepted * hc_width,
+                                             hc_width * sizeof(float));
+        if (settings.profile) {
+            mtp_streams_ready->wait_and_throw();
+            prof_decode.mtp_draft_ms += elapsed_ms(td1);
+        }
+        std::vector<std::uint32_t> committed(batch.begin(), batch.begin() + accepted + 1);
+        return {std::move(committed), next_tok};
+    }
+
     void reset_sequence(std::size_t sequence) {
         if (sequence >= settings.sequences) throw std::invalid_argument("invalid Qwen4 sequence");
         Events resets;
@@ -4745,6 +4952,15 @@ SpeculativeGreedyStep Engine::decode_speculative_greedy(std::size_t sequence, st
 SpeculativeGreedyStep Engine::decode_speculative_sampled(std::size_t sequence, std::uint32_t expected_token,
                                                          const SpeculativeVerifyFn& verify_fn) {
     return impl_->decode_speculative_sampled(sequence, expected_token, verify_fn);
+}
+
+SpeculativeGreedyStep Engine::decode_speculative_sampled_fast(
+    std::size_t sequence, std::uint32_t expected_token,
+    float filter_margin, std::size_t min_k,
+    const SpeculativeFilteredVerifyFn& fast_verify_fn,
+    const SpeculativeVerifyFn& fallback_verify_fn) {
+    return impl_->decode_speculative_sampled_fast(
+        sequence, expected_token, filter_margin, min_k, fast_verify_fn, fallback_verify_fn);
 }
 
 std::vector<float> Engine::encode_vision(std::span<const float> patches,

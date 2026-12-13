@@ -2613,7 +2613,7 @@ sycl::event submit_hc_up_pre_mix_dp4a(
     float* layer_in, Activation* bf_out,
     const IntegerScratch& in_scratch,
     const std::vector<sycl::event>& deps) {
-    static_assert(R >= 1 && R <= 4);
+    static_assert(R >= 1 && R <= 6);
     constexpr std::size_t block_words = tile_n * (1u + group_k / 4u); // 16 + 512 = 528 u32s
     const std::size_t in_groups = blocks(inputs, group_k);
     const std::size_t n_tiles = hidden / tile_n; // 128 tiles x 4 streams = 512 threads (4 WGs/Xe2-core)
@@ -2934,11 +2934,13 @@ sycl::event dispatch_hc_up_pre_mix_quant(sycl::queue& queue, Bits bits, std::siz
         throw std::invalid_argument("XMX fused HC scratch out of bounds");
     }
     if constexpr (std::is_same_v<HcNormT, float>) {
-        if (skip_quant && rows <= 4 && bits == Bits::i8 && hc_streams == 4) {
+        if (skip_quant && rows <= 6 && bits == Bits::i8 && hc_streams == 4) {
             if (rows == 1) return submit_hc_up_pre_mix_dp4a<1>(queue, hidden, hc_streams, inputs, up_weights, hc_normed, layer_in, bf_out, in_scratch, deps);
             if (rows == 2) return submit_hc_up_pre_mix_dp4a<2>(queue, hidden, hc_streams, inputs, up_weights, hc_normed, layer_in, bf_out, in_scratch, deps);
             if (rows == 3) return submit_hc_up_pre_mix_dp4a<3>(queue, hidden, hc_streams, inputs, up_weights, hc_normed, layer_in, bf_out, in_scratch, deps);
-            return submit_hc_up_pre_mix_dp4a<4>(queue, hidden, hc_streams, inputs, up_weights, hc_normed, layer_in, bf_out, in_scratch, deps);
+            if (rows == 4) return submit_hc_up_pre_mix_dp4a<4>(queue, hidden, hc_streams, inputs, up_weights, hc_normed, layer_in, bf_out, in_scratch, deps);
+            if (rows == 5) return submit_hc_up_pre_mix_dp4a<5>(queue, hidden, hc_streams, inputs, up_weights, hc_normed, layer_in, bf_out, in_scratch, deps);
+            return submit_hc_up_pre_mix_dp4a<6>(queue, hidden, hc_streams, inputs, up_weights, hc_normed, layer_in, bf_out, in_scratch, deps);
         }
     }
     auto dispatch = [&]<unsigned B, bool DoQ>() {
@@ -3175,12 +3177,32 @@ sycl::event submit_xve_gemv(sycl::queue& queue, std::size_t rows, std::size_t ou
     });
 }
 
+namespace {
+template <unsigned B, std::size_t M>
+sycl::event submit_esimd_dp4a_gemv(
+    sycl::queue& queue, std::size_t outputs, std::size_t inputs,
+    const Activation* a, const std::uint32_t* b, float* c,
+    const std::vector<sycl::event>& deps);
+} // namespace
+
 sycl::event multiply_xve_gemv(sycl::queue& queue, Bits bits, std::size_t rows,
                               std::size_t outputs, std::size_t inputs,
                               const Activation* a, const std::uint32_t* b, float* c,
                               const std::vector<sycl::event>& deps) {
-    if (!rows || rows > 4 || !outputs || !inputs || !a || !b || !c) {
+    if (!rows || rows > 6 || !outputs || !inputs || !a || !b || !c) {
         throw std::invalid_argument("invalid XVE GEMV arguments");
+    }
+    if (inputs == 2048u && (bits == Bits::i4 || bits == Bits::i8)) {
+        auto dispatch_esimd = [&]<unsigned B>() {
+            if (rows == 1) return submit_esimd_dp4a_gemv<B, 1>(queue, outputs, inputs, a, b, c, deps);
+            if (rows == 2) return submit_esimd_dp4a_gemv<B, 2>(queue, outputs, inputs, a, b, c, deps);
+            if (rows == 3) return submit_esimd_dp4a_gemv<B, 3>(queue, outputs, inputs, a, b, c, deps);
+            if (rows == 4) return submit_esimd_dp4a_gemv<B, 4>(queue, outputs, inputs, a, b, c, deps);
+            if (rows == 5) return submit_esimd_dp4a_gemv<B, 5>(queue, outputs, inputs, a, b, c, deps);
+            return submit_esimd_dp4a_gemv<B, 6>(queue, outputs, inputs, a, b, c, deps);
+        };
+        if (bits == Bits::i4) return dispatch_esimd.template operator()<4>();
+        return dispatch_esimd.template operator()<8>();
     }
     const bool use_ks1 = blocks(outputs, tile_n) >= 256;
     auto dispatch = [&]<unsigned B>() {
@@ -3188,12 +3210,16 @@ sycl::event multiply_xve_gemv(sycl::queue& queue, Bits bits, std::size_t rows,
             if (rows == 1) return submit_xve_gemv<B, 1, 1>(queue, rows, outputs, inputs, a, b, c, deps);
             if (rows == 2) return submit_xve_gemv<B, 2, 1>(queue, rows, outputs, inputs, a, b, c, deps);
             if (rows == 3) return submit_xve_gemv<B, 3, 1>(queue, rows, outputs, inputs, a, b, c, deps);
-            return submit_xve_gemv<B, 4, 1>(queue, rows, outputs, inputs, a, b, c, deps);
+            if (rows == 4) return submit_xve_gemv<B, 4, 1>(queue, rows, outputs, inputs, a, b, c, deps);
+            if (rows == 5) return submit_xve_gemv<B, 5, 1>(queue, rows, outputs, inputs, a, b, c, deps);
+            return submit_xve_gemv<B, 6, 1>(queue, rows, outputs, inputs, a, b, c, deps);
         }
         if (rows == 1) return submit_xve_gemv<B, 1, 8>(queue, rows, outputs, inputs, a, b, c, deps);
         if (rows == 2) return submit_xve_gemv<B, 2, 8>(queue, rows, outputs, inputs, a, b, c, deps);
         if (rows == 3) return submit_xve_gemv<B, 3, 8>(queue, rows, outputs, inputs, a, b, c, deps);
-        return submit_xve_gemv<B, 4, 8>(queue, rows, outputs, inputs, a, b, c, deps);
+        if (rows == 4) return submit_xve_gemv<B, 4, 8>(queue, rows, outputs, inputs, a, b, c, deps);
+        if (rows == 5) return submit_xve_gemv<B, 5, 8>(queue, rows, outputs, inputs, a, b, c, deps);
+        return submit_xve_gemv<B, 6, 8>(queue, rows, outputs, inputs, a, b, c, deps);
     };
     if (bits == Bits::i4) return dispatch.template operator()<4>();
     if (bits == Bits::i8) return dispatch.template operator()<8>();
@@ -3401,7 +3427,7 @@ sycl::event multiply_xve_gemv_argmax(sycl::queue& queue, Bits bits, std::size_t 
                                      std::uint32_t* out_ids,
                                      float* scratch_vals, std::uint32_t* scratch_ids,
                                      const std::vector<sycl::event>& deps) {
-    if (!rows || rows > 4 || !outputs || !inputs || !a || !b || !out_ids || !scratch_vals || !scratch_ids) {
+    if (!rows || rows > 6 || !outputs || !inputs || !a || !b || !out_ids || !scratch_vals || !scratch_ids) {
         throw std::invalid_argument("invalid XVE GEMV argmax arguments");
     }
     if (inputs == 2048u && (bits == Bits::i4 || bits == Bits::i8)) {
@@ -3409,7 +3435,9 @@ sycl::event multiply_xve_gemv_argmax(sycl::queue& queue, Bits bits, std::size_t 
             if (rows == 1) return submit_esimd_dp4a_gemv_argmax<B, 1>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
             if (rows == 2) return submit_esimd_dp4a_gemv_argmax<B, 2>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
             if (rows == 3) return submit_esimd_dp4a_gemv_argmax<B, 3>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
-            return submit_esimd_dp4a_gemv_argmax<B, 4>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
+            if (rows == 4) return submit_esimd_dp4a_gemv_argmax<B, 4>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
+            if (rows == 5) return submit_esimd_dp4a_gemv_argmax<B, 5>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
+            return submit_esimd_dp4a_gemv_argmax<B, 6>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
         };
         if (bits == Bits::i4) return dispatch_esimd.template operator()<4>();
         return dispatch_esimd.template operator()<8>();
@@ -3418,7 +3446,9 @@ sycl::event multiply_xve_gemv_argmax(sycl::queue& queue, Bits bits, std::size_t 
         if (rows == 1) return submit_xve_gemv_argmax<B, 1>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
         if (rows == 2) return submit_xve_gemv_argmax<B, 2>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
         if (rows == 3) return submit_xve_gemv_argmax<B, 3>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
-        return submit_xve_gemv_argmax<B, 4>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
+        if (rows == 4) return submit_xve_gemv_argmax<B, 4>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
+        if (rows == 5) return submit_xve_gemv_argmax<B, 5>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
+        return submit_xve_gemv_argmax<B, 6>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
     };
     if (bits == Bits::i4) return dispatch.template operator()<4>();
     if (bits == Bits::i8) return dispatch.template operator()<8>();
@@ -6614,7 +6644,7 @@ sycl::event submit_pc_esimd_dp4a(
     const std::uint32_t* weights, float* c,
     const std::vector<sycl::event>& deps) {
     static_assert(B == 4 || B == 8);
-    static_assert(R >= 1 && R <= 4);
+    static_assert(R >= 1 && R <= 6);
     constexpr std::size_t per_word = 32u / B;
     const std::size_t tiles = blocks(outputs, tile_n);
     const std::size_t k_pad = blocks(inputs, 32) * 32;
@@ -6739,7 +6769,7 @@ sycl::event submit_pc_esimd_dp4a_multi4(
     const std::int8_t* a_q, const float* a_scale,
     const PcXveProj& p0, const PcXveProj& p1, const PcXveProj& p2, const PcXveProj& p3,
     const std::vector<sycl::event>& deps) {
-    static_assert(R >= 1 && R <= 4);
+    static_assert(R >= 1 && R <= 6);
     const std::size_t t0 = blocks(p0.outputs, tile_n);
     const std::size_t t1 = blocks(p1.outputs, tile_n);
     const std::size_t t2 = blocks(p2.outputs, tile_n);
@@ -7302,7 +7332,7 @@ sycl::event submit_fused_swiglu_pc_dp4a_gemv(
     const std::uint32_t* gate_weights, const std::uint32_t* up_weights,
     Activation* mid_bf, const std::vector<sycl::event>& deps) {
     static_assert(B == 4 || B == 8);
-    static_assert(R >= 1 && R <= 4);
+    static_assert(R >= 1 && R <= 6);
     constexpr std::size_t per_word = 32u / B;
     const std::size_t tiles = blocks(intermediate, tile_n);
     const std::size_t k_pad = blocks(inputs, 32) * 32;
@@ -7440,7 +7470,7 @@ sycl::event fused_swiglu_pc_dp4a_gemv(
     const std::int8_t* a_q, const float* a_scale,
     const std::uint32_t* gate_weights, const std::uint32_t* up_weights,
     Activation* mid_bf, const std::vector<sycl::event>& deps) {
-    if (!rows || rows > 4 || !intermediate || !inputs || (inputs % 32) != 0 ||
+    if (!rows || rows > 6 || !intermediate || !inputs || (inputs % 32) != 0 ||
         !a_q || !a_scale || !gate_weights || !up_weights || !mid_bf ||
         (bits != Bits::i4 && bits != Bits::i8)) {
         throw std::invalid_argument("invalid fused_swiglu_pc_dp4a_gemv arguments");
@@ -7449,7 +7479,9 @@ sycl::event fused_swiglu_pc_dp4a_gemv(
         if (rows == 1) return submit_fused_swiglu_pc_dp4a_gemv<B, 1>(queue, intermediate, inputs, a_q, a_scale, gate_weights, up_weights, mid_bf, deps);
         if (rows == 2) return submit_fused_swiglu_pc_dp4a_gemv<B, 2>(queue, intermediate, inputs, a_q, a_scale, gate_weights, up_weights, mid_bf, deps);
         if (rows == 3) return submit_fused_swiglu_pc_dp4a_gemv<B, 3>(queue, intermediate, inputs, a_q, a_scale, gate_weights, up_weights, mid_bf, deps);
-        return submit_fused_swiglu_pc_dp4a_gemv<B, 4>(queue, intermediate, inputs, a_q, a_scale, gate_weights, up_weights, mid_bf, deps);
+        if (rows == 4) return submit_fused_swiglu_pc_dp4a_gemv<B, 4>(queue, intermediate, inputs, a_q, a_scale, gate_weights, up_weights, mid_bf, deps);
+        if (rows == 5) return submit_fused_swiglu_pc_dp4a_gemv<B, 5>(queue, intermediate, inputs, a_q, a_scale, gate_weights, up_weights, mid_bf, deps);
+        return submit_fused_swiglu_pc_dp4a_gemv<B, 6>(queue, intermediate, inputs, a_q, a_scale, gate_weights, up_weights, mid_bf, deps);
     };
     if (bits == Bits::i4) return dispatch_b.template operator()<4>();
     return dispatch_b.template operator()<8>();
@@ -7460,7 +7492,7 @@ sycl::event multiply_per_channel_dp4a_gemv(
     const std::int8_t* a_q, const float* a_scale,
     const std::uint32_t* weights, float* c,
     const std::vector<sycl::event>& deps, Bits bits) {
-    if (!rows || rows > 4 || !outputs || !inputs || (inputs % 32) != 0 || !a_q || !a_scale || !weights || !c ||
+    if (!rows || rows > 6 || !outputs || !inputs || (inputs % 32) != 0 || !a_q || !a_scale || !weights || !c ||
         (bits != Bits::i4 && bits != Bits::i8)) {
         throw std::invalid_argument("invalid multiply_per_channel_dp4a_gemv arguments");
     }
@@ -7474,7 +7506,9 @@ sycl::event multiply_per_channel_dp4a_gemv(
         if (rows == 1) return dispatch.template operator()<1>();
         if (rows == 2) return dispatch.template operator()<2>();
         if (rows == 3) return dispatch.template operator()<3>();
-        return dispatch.template operator()<4>();
+        if (rows == 4) return dispatch.template operator()<4>();
+        if (rows == 5) return dispatch.template operator()<5>();
+        return dispatch.template operator()<6>();
     };
     if (bits == Bits::i4) return dispatch_b.template operator()<4>();
     return dispatch_b.template operator()<8>();
@@ -7486,7 +7520,7 @@ sycl::event multiply_per_channel_dp4a_gemv_multi4(
     const PcXveProj& p0, const PcXveProj& p1,
     const PcXveProj& p2, const PcXveProj& p3,
     const std::vector<sycl::event>& deps) {
-    if (!rows || rows > 4 || !inputs || (inputs % 32) != 0 || !a_q || !a_scale ||
+    if (!rows || rows > 6 || !inputs || (inputs % 32) != 0 || !a_q || !a_scale ||
         !p0.weights || !p1.weights || !p2.weights || !p3.weights ||
         !p0.out || !p1.out || !p2.out || !p3.out ||
         !p0.outputs || !p1.outputs || !p2.outputs || !p3.outputs) {
@@ -7495,7 +7529,9 @@ sycl::event multiply_per_channel_dp4a_gemv_multi4(
     if (rows == 1) return submit_pc_esimd_dp4a_multi4<1>(queue, inputs, a_q, a_scale, p0, p1, p2, p3, deps);
     if (rows == 2) return submit_pc_esimd_dp4a_multi4<2>(queue, inputs, a_q, a_scale, p0, p1, p2, p3, deps);
     if (rows == 3) return submit_pc_esimd_dp4a_multi4<3>(queue, inputs, a_q, a_scale, p0, p1, p2, p3, deps);
-    return submit_pc_esimd_dp4a_multi4<4>(queue, inputs, a_q, a_scale, p0, p1, p2, p3, deps);
+    if (rows == 4) return submit_pc_esimd_dp4a_multi4<4>(queue, inputs, a_q, a_scale, p0, p1, p2, p3, deps);
+    if (rows == 5) return submit_pc_esimd_dp4a_multi4<5>(queue, inputs, a_q, a_scale, p0, p1, p2, p3, deps);
+    return submit_pc_esimd_dp4a_multi4<6>(queue, inputs, a_q, a_scale, p0, p1, p2, p3, deps);
 }
 
 sycl::event fused_swiglu_pc_dp4a_multi_dev(
@@ -7539,19 +7575,187 @@ sycl::event multiply_indirect_pc_dp4a_multi_dev(
 namespace {
 
 template <unsigned B, std::size_t M>
+sycl::event submit_esimd_dp4a_gemv(
+    sycl::queue& queue, std::size_t outputs, std::size_t inputs,
+    const Activation* a, const std::uint32_t* b, float* c,
+    const std::vector<sycl::event>& deps) {
+    static_assert(B == 4 || B == 8);
+    static_assert(M >= 1 && M <= 6);
+    constexpr std::size_t per_word = 32u / B;
+    constexpr std::size_t k_words = group_k / per_word;
+    constexpr std::size_t block_words = (1u + k_words) * tile_n;
+    constexpr std::size_t k_chunks = k_words / 4u;
+    constexpr std::size_t tiles_per_wg = 8u;
+    constexpr std::size_t groups = 2048u / group_k;
+
+    const std::size_t tiles = blocks(outputs, tile_n);
+    const std::size_t tile_wgs = blocks(tiles, tiles_per_wg);
+
+    return queue.submit([&](sycl::handler& handler) {
+        handler.depends_on(deps);
+        handler.parallel_for(
+            sycl::nd_range<1>({tile_wgs * tiles_per_wg}, {tiles_per_wg}),
+            [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+                constexpr std::uint32_t OFF_AQ = 0u;
+                constexpr std::uint32_t OFF_AS = static_cast<std::uint32_t>(M * 2048u);
+                constexpr std::uint32_t TOTAL_SLM = OFF_AS + static_cast<std::uint32_t>(M * groups * 4u);
+                es::slm_init<TOTAL_SLM>();
+
+                const std::size_t wg_id = item.get_group(0);
+                const std::size_t tid = item.get_local_id(0);
+                const std::size_t nt = wg_id * tiles_per_wg + tid;
+
+                if (tid < 4u) {
+                    #pragma unroll
+                    for (std::size_t m = 0; m < M; ++m) {
+                        es::simd<float, 4> sc4(0.0f);
+                        #pragma unroll
+                        for (std::size_t lg = 0; lg < 4u; ++lg) {
+                            const std::size_t g = tid * 4u + lg;
+                            const Activation* ap = a + m * inputs + g * group_k;
+                            es::simd<float, 64> f0 = es::block_load<Activation, 64>(ap);
+                            es::simd<float, 64> f1 = es::block_load<Activation, 64>(ap + 64);
+                            const float p0 = es::hmax<float>(es::abs(f0));
+                            const float p1 = es::hmax<float>(es::abs(f1));
+                            const float peak = p0 > p1 ? p0 : p1;
+                            const bool valid_p = (peak > 0.0f) && (peak < 1e30f);
+                            const float inv = valid_p ? (127.0f / peak) : 0.0f;
+                            es::simd<std::int8_t, 64> q0(0), q1(0);
+                            if (valid_p) {
+                                q0 = es::rnde<float>(es::min(es::max(f0 * inv, -127.0f), 127.0f));
+                                q1 = es::rnde<float>(es::min(es::max(f1 * inv, -127.0f), 127.0f));
+                            }
+                            const std::uint32_t q_off = OFF_AQ + static_cast<std::uint32_t>(m * 2048u + g * group_k);
+                            es::slm_block_store<std::uint32_t, 16>(q_off, q0.template bit_cast_view<std::uint32_t>().read());
+                            es::slm_block_store<std::uint32_t, 16>(q_off + 64u, q1.template bit_cast_view<std::uint32_t>().read());
+                            sc4[lg] = valid_p ? (peak / 127.0f) : 0.0f;
+                        }
+                        es::slm_block_store<float, 4>(
+                            OFF_AS + static_cast<std::uint32_t>((m * groups + tid * 4u) * 4u), sc4);
+                    }
+                }
+                es::barrier();
+
+                if (nt >= tiles) return;
+
+                es::simd<float, 16> acc[M];
+                es::simd<float, 16> a_sc[M];
+                #pragma unroll
+                for (std::size_t m = 0; m < M; ++m) {
+                    acc[m] = 0.0f;
+                    a_sc[m] = es::slm_block_load<float, 16>(OFF_AS + static_cast<std::uint32_t>(m * groups * 4u));
+                }
+                const std::uint32_t* tile_base = b + (nt * groups) * block_words;
+
+                for (std::size_t g = 0; g < groups; ++g) {
+                    const std::uint32_t* blk = tile_base + g * block_words;
+                    auto ws = es::block_load<float, 16>(reinterpret_cast<const float*>(blk));
+                    const std::uint32_t* w_data = blk + tile_n;
+
+                    es::simd<std::int32_t, 16> g_acc[M];
+                    std::int32_t sum_a[M];
+                    #pragma unroll
+                    for (std::size_t m = 0; m < M; ++m) {
+                        g_acc[m] = 0;
+                        sum_a[m] = 0;
+                    }
+
+                    if constexpr (B == 8) {
+                        const std::int32_t* w_i32 = reinterpret_cast<const std::int32_t*>(w_data);
+                        #pragma unroll
+                        for (std::size_t ch = 0; ch < k_chunks; ++ch) {
+                            auto w64 = es::block_load<std::int32_t, 64>(w_i32 + ch * 64u);
+                            auto w0 = w64.template select<16, 1>(0).read();
+                            auto w1 = w64.template select<16, 1>(16).read();
+                            auto w2 = w64.template select<16, 1>(32).read();
+                            auto w3 = w64.template select<16, 1>(48).read();
+                            #pragma unroll
+                            for (std::size_t m = 0; m < M; ++m) {
+                                auto a4 = es::slm_block_load<std::int32_t, 4>(
+                                    OFF_AQ + static_cast<std::uint32_t>(m * 2048u + g * group_k + ch * 16u));
+                                g_acc[m] = es::dp4a<std::int32_t, std::int32_t, std::int32_t, std::int32_t, 16>(
+                                    g_acc[m], w0, es::simd<std::int32_t, 16>(static_cast<std::int32_t>(a4[0])));
+                                g_acc[m] = es::dp4a<std::int32_t, std::int32_t, std::int32_t, std::int32_t, 16>(
+                                    g_acc[m], w1, es::simd<std::int32_t, 16>(static_cast<std::int32_t>(a4[1])));
+                                g_acc[m] = es::dp4a<std::int32_t, std::int32_t, std::int32_t, std::int32_t, 16>(
+                                    g_acc[m], w2, es::simd<std::int32_t, 16>(static_cast<std::int32_t>(a4[2])));
+                                g_acc[m] = es::dp4a<std::int32_t, std::int32_t, std::int32_t, std::int32_t, 16>(
+                                    g_acc[m], w3, es::simd<std::int32_t, 16>(static_cast<std::int32_t>(a4[3])));
+                            }
+                        }
+                        #pragma unroll
+                        for (std::size_t m = 0; m < M; ++m) {
+                            acc[m] += es::simd<float, 16>(g_acc[m]) * (ws * static_cast<float>(a_sc[m][g]));
+                        }
+                    } else {
+                        #pragma unroll
+                        for (std::size_t ch = 0; ch < k_chunks; ++ch) {
+                            auto w64 = es::block_load<std::uint32_t, 64>(w_data + ch * 64u);
+                            std::int32_t ae[M][4], ao[M][4];
+                            #pragma unroll
+                            for (std::size_t m = 0; m < M; ++m) {
+                                auto a8 = es::slm_block_load<std::uint32_t, 8>(
+                                    OFF_AQ + static_cast<std::uint32_t>(m * 2048u + g * group_k + ch * 32u));
+                                #pragma unroll
+                                for (std::size_t w = 0; w < 4u; ++w) {
+                                    pack_i4_act_pair(a8[w * 2u], a8[w * 2u + 1u], ae[m][w], ao[m][w], sum_a[m]);
+                                }
+                            }
+                            #pragma unroll
+                            for (std::size_t w = 0; w < 4u; ++w) {
+                                es::simd<std::uint32_t, 16> wx = w64.template select<16, 1>(w * 16u).read() ^ 0x88888888u;
+                                es::simd<std::int32_t, 16> we = es::simd<std::int32_t, 16>(wx & 0x0F0F0F0Fu);
+                                es::simd<std::int32_t, 16> wo = es::simd<std::int32_t, 16>((wx >> 4) & 0x0F0F0F0Fu);
+                                #pragma unroll
+                                for (std::size_t m = 0; m < M; ++m) {
+                                    g_acc[m] = es::dp4a<std::int32_t, std::int32_t, std::int32_t, std::int32_t, 16>(
+                                        g_acc[m], we, es::simd<std::int32_t, 16>(ae[m][w]));
+                                    g_acc[m] = es::dp4a<std::int32_t, std::int32_t, std::int32_t, std::int32_t, 16>(
+                                        g_acc[m], wo, es::simd<std::int32_t, 16>(ao[m][w]));
+                                }
+                            }
+                        }
+                        #pragma unroll
+                        for (std::size_t m = 0; m < M; ++m) {
+                            es::simd<std::int32_t, 16> corr = g_acc[m] - 8 * sum_a[m];
+                            acc[m] += es::simd<float, 16>(corr) * (ws * static_cast<float>(a_sc[m][g]));
+                        }
+                    }
+                }
+
+                const std::size_t base_col = nt * tile_n;
+                if (base_col + tile_n <= outputs) {
+                    #pragma unroll
+                    for (std::size_t m = 0; m < M; ++m) {
+                        es::block_store<float, 16>(c + m * outputs + base_col, acc[m]);
+                    }
+                } else {
+                    #pragma unroll
+                    for (std::size_t m = 0; m < M; ++m) {
+                        for (std::size_t i = 0; i < tile_n && base_col + i < outputs; ++i) {
+                            c[m * outputs + base_col + i] = static_cast<float>(acc[m][i]);
+                        }
+                    }
+                }
+            });
+    });
+}
+
+template <unsigned B, std::size_t M>
 sycl::event submit_esimd_dp4a_gemv_argmax(
     sycl::queue& queue, std::size_t outputs, std::size_t inputs,
     const Activation* a, const std::uint32_t* b,
     std::uint32_t* out_ids, float* scratch_vals, std::uint32_t* scratch_ids,
     const std::vector<sycl::event>& deps) {
     static_assert(B == 4 || B == 8);
-    static_assert(M >= 1 && M <= 4);
+    static_assert(M >= 1 && M <= 6);
     constexpr std::size_t per_word = 32u / B;
     constexpr std::size_t k_words = group_k / per_word;        // i4: 16, i8: 32
     constexpr std::size_t block_words = (1u + k_words) * tile_n;
     constexpr std::size_t k_chunks = k_words / 4u;             // i4: 4, i8: 8 (64 u32 = 256B per load)
     constexpr std::size_t tiles_per_wg = 8u;
     constexpr std::size_t groups = 2048u / group_k;            // 16
+    constexpr std::size_t rv_pad = (M <= 4u) ? 4u : 8u;
 
     const std::size_t tiles = blocks(outputs, tile_n);
     const std::size_t tile_wgs = blocks(tiles, tiles_per_wg);
@@ -7564,13 +7768,13 @@ sycl::event submit_esimd_dp4a_gemv_argmax(
                 // SLM layout (all 16B aligned, only slm_block_load/store):
                 // [0 .. M*2048): int8 quantized activations [M][16][128]
                 // [OFF_AS .. OFF_AS + M*64): float scales [M][16]
-                // [OFF_RV .. OFF_RV + 8*16): float per-thread max [8][4]
-                // [OFF_RI .. OFF_RI + 8*16): uint32 per-thread argmax [8][4]
+                // [OFF_RV .. OFF_RV + 8*rv_pad*4): float per-thread max [8][rv_pad]
+                // [OFF_RI .. OFF_RI + 8*rv_pad*4): uint32 per-thread argmax [8][rv_pad]
                 constexpr std::uint32_t OFF_AQ = 0u;
                 constexpr std::uint32_t OFF_AS = static_cast<std::uint32_t>(M * 2048u);
                 constexpr std::uint32_t OFF_RV = OFF_AS + static_cast<std::uint32_t>(M * groups * 4u);
-                constexpr std::uint32_t OFF_RI = OFF_RV + static_cast<std::uint32_t>(tiles_per_wg * 16u);
-                constexpr std::uint32_t TOTAL_SLM = OFF_RI + static_cast<std::uint32_t>(tiles_per_wg * 16u);
+                constexpr std::uint32_t OFF_RI = OFF_RV + static_cast<std::uint32_t>(tiles_per_wg * rv_pad * 4u);
+                constexpr std::uint32_t TOTAL_SLM = OFF_RI + static_cast<std::uint32_t>(tiles_per_wg * rv_pad * 4u);
                 es::slm_init<TOTAL_SLM>();
 
                 const std::size_t wg_id = item.get_group(0);
@@ -7700,8 +7904,8 @@ sycl::event submit_esimd_dp4a_gemv_argmax(
 
                 // Local 16-lane argmax per thread -> SLM (16B aligned) -> WG argmax.
                 const std::size_t base_row = nt * tile_n;
-                es::simd<float, 4> tv(-1e38f);
-                es::simd<std::uint32_t, 4> ti(static_cast<std::uint32_t>(outputs));
+                es::simd<float, rv_pad> tv(-1e38f);
+                es::simd<std::uint32_t, rv_pad> ti(static_cast<std::uint32_t>(outputs));
                 #pragma unroll
                 for (std::size_t m = 0; m < M; ++m) {
                     float best_v = -1e38f;
@@ -7722,17 +7926,17 @@ sycl::event submit_esimd_dp4a_gemv_argmax(
                     tv[m] = best_v;
                     ti[m] = best_i;
                 }
-                es::slm_block_store<float, 4>(OFF_RV + static_cast<std::uint32_t>(tid * 16u), tv);
-                es::slm_block_store<std::uint32_t, 4>(OFF_RI + static_cast<std::uint32_t>(tid * 16u), ti);
+                es::slm_block_store<float, rv_pad>(OFF_RV + static_cast<std::uint32_t>(tid * rv_pad * 4u), tv);
+                es::slm_block_store<std::uint32_t, rv_pad>(OFF_RI + static_cast<std::uint32_t>(tid * rv_pad * 4u), ti);
                 es::barrier();
 
                 if (tid == 0) {
-                    es::simd<float, 4> bv = es::slm_block_load<float, 4>(OFF_RV);
-                    es::simd<std::uint32_t, 4> bi = es::slm_block_load<std::uint32_t, 4>(OFF_RI);
+                    es::simd<float, rv_pad> bv = es::slm_block_load<float, rv_pad>(OFF_RV);
+                    es::simd<std::uint32_t, rv_pad> bi = es::slm_block_load<std::uint32_t, rv_pad>(OFF_RI);
                     #pragma unroll
                     for (std::size_t s = 1; s < tiles_per_wg; ++s) {
-                        auto sv = es::slm_block_load<float, 4>(OFF_RV + static_cast<std::uint32_t>(s * 16u));
-                        auto si = es::slm_block_load<std::uint32_t, 4>(OFF_RI + static_cast<std::uint32_t>(s * 16u));
+                        auto sv = es::slm_block_load<float, rv_pad>(OFF_RV + static_cast<std::uint32_t>(s * rv_pad * 4u));
+                        auto si = es::slm_block_load<std::uint32_t, rv_pad>(OFF_RI + static_cast<std::uint32_t>(s * rv_pad * 4u));
                         #pragma unroll
                         for (std::size_t m = 0; m < M; ++m) {
                             const float v = static_cast<float>(sv[m]);
@@ -7809,7 +8013,7 @@ sycl::event submit_g128_dp4a_gemv(
     const std::uint32_t* weights, float* c,
     const IntegerScratch& scratch,
     const std::vector<sycl::event>& deps) {
-    static_assert(R >= 1 && R <= 4);
+    static_assert(R >= 1 && R <= 6);
     const std::size_t tiles = blocks(outputs, tile_n);
     const std::size_t groups = blocks(inputs, group_k);
     constexpr std::size_t k_words = group_k / 4u; // 32
@@ -7915,7 +8119,7 @@ sycl::event multiply_g128_dp4a_gemv(sycl::queue& queue, std::size_t rows,
                                     const std::uint32_t* weights, float* c,
                                     const IntegerScratch& scratch,
                                     const std::vector<sycl::event>& deps) {
-    if (!rows || rows > 4 || !outputs || !inputs || !weights || !c || !scratch.values || !scratch.scales) {
+    if (!rows || rows > 6 || !outputs || !inputs || !weights || !c || !scratch.values || !scratch.scales) {
         throw std::invalid_argument("invalid multiply_g128_dp4a_gemv arguments");
     }
     const std::size_t tiles = blocks(outputs, tile_n);
@@ -7924,7 +8128,9 @@ sycl::event multiply_g128_dp4a_gemv(sycl::queue& queue, std::size_t rows,
         if (rows == 1) return submit_g128_dp4a_gemv<1, KS>(queue, outputs, inputs, weights, c, scratch, deps);
         if (rows == 2) return submit_g128_dp4a_gemv<2, KS>(queue, outputs, inputs, weights, c, scratch, deps);
         if (rows == 3) return submit_g128_dp4a_gemv<3, KS>(queue, outputs, inputs, weights, c, scratch, deps);
-        return submit_g128_dp4a_gemv<4, KS>(queue, outputs, inputs, weights, c, scratch, deps);
+        if (rows == 4) return submit_g128_dp4a_gemv<4, KS>(queue, outputs, inputs, weights, c, scratch, deps);
+        if (rows == 5) return submit_g128_dp4a_gemv<5, KS>(queue, outputs, inputs, weights, c, scratch, deps);
+        return submit_g128_dp4a_gemv<6, KS>(queue, outputs, inputs, weights, c, scratch, deps);
     };
     if (tiles <= 32u && groups >= 16u) return dispatch.template operator()<16>();
     if (tiles <= 128u && groups >= 8u) return dispatch.template operator()<8>();
