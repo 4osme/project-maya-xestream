@@ -34,7 +34,8 @@ public:
     void release_payload() noexcept;
     bool expert_per_channel() const noexcept { return expert_per_channel_; }
     bool non_routed_per_channel() const noexcept { return non_routed_per_channel_; }
-    bool i2_odd() const noexcept { return i2_odd_; }
+    bool i2_odd() const noexcept { return i2_mode_ == 1; }
+    int i2_mode() const noexcept { return i2_mode_; }
     std::size_t hadamard_gate_up() const noexcept { return hadamard_gate_up_; }
     std::size_t hadamard_down() const noexcept { return hadamard_down_; }
     std::size_t hadamard_non_routed() const noexcept { return hadamard_non_routed_; }
@@ -48,7 +49,7 @@ private:
     std::unordered_map<std::string, Tensor> index_;
     bool expert_per_channel_ = false;
     bool non_routed_per_channel_ = false;
-    bool i2_odd_ = false;
+    int i2_mode_ = 0; // 0 = even, 1 = odd, 2 = vq4d
     std::size_t hadamard_gate_up_ = 0;
     std::size_t hadamard_down_ = 0;
     std::size_t hadamard_non_routed_ = 0;

@@ -16,6 +16,11 @@ from pathlib import Path
 import numpy as np
 
 from ling_sycl_pack import Checkpoint, Spec, TILE, Writer, byte_count, load_factor, pack_matrix, quantized_chunks
+from vq4d_lut import VQ4D_CODEBOOK_F32, VQ4D_SCALE
+
+_VQ4D_C = np.ascontiguousarray(VQ4D_CODEBOOK_F32, dtype=np.float32)
+_VQ4D_C_T = np.ascontiguousarray(_VQ4D_C.T, dtype=np.float32)
+_VQ4D_C_NORM2 = np.sum(_VQ4D_C * _VQ4D_C, axis=1).astype(np.float32)
 
 LAYERS, HIDDEN, VOCAB = 40, 2048, 248320
 EXPERTS, EXP_INTER, SHARED_INTER = 256, 512, 512
@@ -38,11 +43,11 @@ PLE_WIDTH = 8192
 PLE_CONV_TAPS = 4
 
 
-def specs(expert_bits=4, hot_bits=4, hot=frozenset(), proj_bits=8, include_norm=False, non_routed_w4=False, selective_nr_w4=False, keep_gdn_o_w8=False):
+def specs(expert_bits=4, hot_bits=4, hot=frozenset(), proj_bits=8, include_norm=False, non_routed_w4=False, selective_nr_w4=False, keep_gdn_o_w8=False, keep_shared_w8=False):
     large_nr_bits = 4 if non_routed_w4 else proj_bits
     gdn_nr_bits = 4 if (non_routed_w4 or selective_nr_w4) else proj_bits
     gdn_o_bits = proj_bits if keep_gdn_o_w8 else gdn_nr_bits
-    shared_nr_bits = 4 if (non_routed_w4 or selective_nr_w4) else proj_bits
+    shared_nr_bits = proj_bits if keep_shared_w8 else (4 if (non_routed_w4 or selective_nr_w4) else proj_bits)
     yield Spec("emb", ("model.language_model.embed_tokens.weight",), VOCAB, HIDDEN, 8)
     yield Spec("head", ("lm_head.weight",), VOCAB, HIDDEN, 8)
     if include_norm:
@@ -443,15 +448,78 @@ def gptq_per_channel(w: np.ndarray, bits: int, inverse_cholesky: np.ndarray,
     return codes, scales
 
 
+def gptq_vq4d_per_channel(w: np.ndarray, inverse_cholesky: np.ndarray | None,
+                          block_size: int = 128) -> tuple[np.ndarray, np.ndarray]:
+    """Per-channel 4D Vector Quantization (2.00 bpw, 256 int8 codewords) + 4D Block-GPTQ."""
+    rows, cols = w.shape
+    if cols % 4 != 0:
+        raise ValueError(f"vq4d requires cols divisible by 4, got {cols}")
+    if inverse_cholesky is not None:
+        if inverse_cholesky.shape != (cols, cols) or not np.isfinite(inverse_cholesky).all() or \
+                np.any(np.diag(inverse_cholesky) <= 0):
+            raise ValueError(f"invalid inverse Hessian Cholesky factor shape {inverse_cholesky.shape} for cols={cols}")
+    if not np.isfinite(w).all():
+        raise ValueError("non-finite VQ4D source weights")
+
+    work = w.astype(np.float32, copy=True)
+    row_std = np.sqrt(np.mean(work * work, axis=1)).astype(np.float32)
+    safe_std = np.where(row_std > 0, row_std, np.float32(1.0))
+    work /= safe_std[:, None]
+
+    indices = np.empty((rows, cols // 4), dtype=np.uint8)
+    if inverse_cholesky is None:
+        for b in range(0, cols, 4):
+            blk = work[:, b:b + 4]
+            scores = _VQ4D_C_NORM2[None, :] - np.float32(2.0) * (blk @ _VQ4D_C_T)
+            indices[:, b >> 2] = np.argmin(scores, axis=1).astype(np.uint8)
+    else:
+        for begin in range(0, cols, block_size):
+            end = min(begin + block_size, cols)
+            deltas = np.zeros((rows, end - begin), dtype=np.float32)
+            for b in range(begin, end, 4):
+                blk = work[:, b:b + 4]
+                scores = _VQ4D_C_NORM2[None, :] - np.float32(2.0) * (blk @ _VQ4D_C_T)
+                idx = np.argmin(scores, axis=1).astype(np.uint8)
+                indices[:, b >> 2] = idx
+                err = blk - _VQ4D_C[idx]
+                u_bb_inv = np.linalg.inv(inverse_cholesky[b:b + 4, b:b + 4]).astype(np.float32, copy=False)
+                delta = err @ u_bb_inv
+                deltas[:, b - begin:b - begin + 4] = delta
+                if b + 4 < end:
+                    work[:, b + 4:end] -= delta @ inverse_cholesky[b:b + 4, b + 4:end]
+            if end < cols:
+                work[:, end:] -= deltas @ inverse_cholesky[begin:end, end:]
+        if not np.isfinite(work).all():
+            raise ValueError("non-finite weight after 4D Block-GPTQ correction")
+
+    scales = row_std / np.float32(VQ4D_SCALE)
+    return indices, scales
+
+
 def pack_matrix_per_channel(w: np.ndarray, bits: int, mse_clip: bool = False,
                             inverse_cholesky: np.ndarray | None = None,
-                            i2_odd: bool = False) -> np.ndarray:
+                            i2_mode: int = 0) -> np.ndarray:
     rows, cols = w.shape
     if not np.isfinite(w).all():
         raise ValueError("non-finite source weights")
     tiles = (rows + TILE - 1) // TILE
     k_pad = ((cols + 31) // 32) * 32
     per_word = 32 // bits
+
+    if bits == 2 and i2_mode == 2:
+        idx_u8 = np.zeros((tiles * TILE, k_pad // 4), dtype=np.uint8)
+        scales = np.zeros(tiles * TILE, dtype=np.float32)
+        q_idx, sc = gptq_vq4d_per_channel(w, inverse_cholesky)
+        idx_u8[:rows, :cols // 4] = q_idx
+        scales[:rows] = sc
+        u = idx_u8.reshape(tiles, TILE, k_pad // 16, 4).astype(np.uint32)
+        words = u[..., 0] | (u[..., 1] << 8) | (u[..., 2] << 16) | (u[..., 3] << 24)
+        payload = np.empty((tiles, 1 + k_pad // 16, TILE), dtype="<u4")
+        payload[:, 0, :] = scales.astype("<f4", copy=False).view("<u4").reshape(tiles, TILE)
+        payload[:, 1:, :] = words.transpose(0, 2, 1)
+        return payload
+
+    i2_odd = (i2_mode == 1)
     qmin, qmax = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
 
     codes = np.zeros((tiles * TILE, k_pad), dtype=np.int8)
@@ -502,14 +570,14 @@ def pack_matrix_per_channel(w: np.ndarray, bits: int, mse_clip: bool = False,
     return payload
 
 
-def _expert_payload(s: Spec, factor_path: Path | None, mse_clip: bool, hadamard: bool = False, i2_odd: bool = False):
+def _expert_payload(s: Spec, factor_path: Path | None, mse_clip: bool, hadamard: bool = False, i2_mode: int = 0):
     arr = _worker_ckpt.get(s)
     factor = load_factor(factor_path) if factor_path is not None else None
     if hadamard:
         chunks = []
         for m in range(s.matrices):
             w_rot = fwht_rows(arr[m])
-            chunks.append(pack_matrix_per_channel(w_rot, s.bits, mse_clip=mse_clip, inverse_cholesky=factor, i2_odd=i2_odd).tobytes())
+            chunks.append(pack_matrix_per_channel(w_rot, s.bits, mse_clip=mse_clip, inverse_cholesky=factor, i2_mode=i2_mode).tobytes())
         return b"".join(chunks)
     return b"".join(quantized_chunks(s, arr, factor, mse_clip=mse_clip))
 
@@ -519,6 +587,7 @@ def convert(args):
     hot = load_hot_json(args.hot_json) if args.hot_json else load_hot(args.hot_profile, args.hot_per_layer)
     ckpt = Qwen4Checkpoint(args.checkpoint)
     include_norm = "model.language_model.norm.weight" in ckpt.index
+    i2_mode = 2 if args.i2_vq4d else (1 if args.i2_odd else 0)
     writer = Writer(args.output, checksum=True)
     if args.hadamard:
         if args.non_routed_hadamard:
@@ -541,7 +610,9 @@ def convert(args):
                 f"meta hadamard_gate_up {HIDDEN}\n",
                 f"meta hadamard_down {EXP_INTER}\n",
             ]
-        if args.i2_odd:
+        if i2_mode == 2:
+            writer.lines.append("meta i2_grid vq4d\n")
+        elif i2_mode == 1:
             writer.lines.append("meta i2_grid odd\n")
     pool = None
     pending = deque()
@@ -569,7 +640,8 @@ def convert(args):
         )
         for s in specs(args.expert_bits, args.hot_bits, hot, args.proj_bits,
                        include_norm=include_norm, non_routed_w4=args.non_routed_w4,
-                       selective_nr_w4=args.selective_nr_w4, keep_gdn_o_w8=args.keep_gdn_o_w8):
+                       selective_nr_w4=args.selective_nr_w4, keep_gdn_o_w8=args.keep_gdn_o_w8,
+                       keep_shared_w8=args.keep_shared_w8):
             layer = s.name.partition(".")[2].partition(".")[0] if s.name.startswith("l.") else s.name
             if last_layer != layer:
                 print(f"packing {s.name} ...", flush=True)
@@ -591,7 +663,7 @@ def convert(args):
                     raise ValueError(f"missing GPTQ factor for {s.name}")
             if pool is not None and is_expert:
                 expected = byte_count_per_channel(s) if use_hadamard else byte_count(s)
-                pending.append((s, pool.submit(_expert_payload, s, factor_path, args.mse_clip, use_hadamard, args.i2_odd), expected))
+                pending.append((s, pool.submit(_expert_payload, s, factor_path, args.mse_clip, use_hadamard, i2_mode), expected))
                 if len(pending) >= 2 * args.jobs:
                     flush_one()
             else:
@@ -601,7 +673,7 @@ def convert(args):
                 if use_hadamard:
                     arr = ckpt.get(s)
                     payload = b"".join(
-                        pack_matrix_per_channel(fwht_rows(arr[m]), s.bits, mse_clip=args.mse_clip, inverse_cholesky=factor, i2_odd=args.i2_odd).tobytes()
+                        pack_matrix_per_channel(fwht_rows(arr[m]), s.bits, mse_clip=args.mse_clip, inverse_cholesky=factor, i2_mode=i2_mode).tobytes()
                         for m in range(s.matrices)
                     )
                     write_raw_payload(s, payload, byte_count_per_channel(s))
@@ -648,11 +720,15 @@ def main():
                      help="quantize tolerant GDN (qkv/z/o_proj) and shared FFN to INT4 while keeping QSA/HC/head INT8")
     cli.add_argument("--keep-gdn-o-w8", action="store_true",
                      help="keep GDN out_proj (attn.o) at INT8 for maximum accuracy with --selective-nr-w4")
+    cli.add_argument("--keep-shared-w8", action="store_true",
+                     help="keep shared expert FFN (ff.g/u/d) at INT8 with --selective-nr-w4 or --non-routed-w4")
     cli.add_argument("--hessian-dir", type=Path, help="precomputed inverse-Hessian upper Cholesky factors (.npy)")
     cli.add_argument("--require-gptq", action="store_true")
     cli.add_argument("--mse-clip", action="store_true")
     cli.add_argument("--i2-odd", action="store_true",
                      help="use symmetric odd 2-bit grid {-3,-1,+1,+3} (w = s*(2q+1)) for per-channel INT2")
+    cli.add_argument("--i2-vq4d", action="store_true",
+                     help="use 4D Direct int8 LUT Vector Quantization (2.00 bpw, 256 codewords) + 4D Block-GPTQ")
     cli.add_argument("--allow-uncalibrated-int2", action="store_true")
     cli.add_argument("--pack-sidecars", action="store_true",
                      help="also export mtp_bf16.{bin,json} and vision_bf16.{bin,json}")
@@ -682,6 +758,8 @@ def main():
         cli.error(f"--hot-per-layer must be in [0, {EXPERTS}]")
     if not 1 <= args.jobs <= 32:
         cli.error("--jobs must be in [1, 32]")
+    if args.i2_odd and args.i2_vq4d:
+        cli.error("--i2-odd and --i2-vq4d are mutually exclusive")
     if not args.synthetic and args.expert_bits == 2 and not (args.hessian_dir or args.allow_uncalibrated_int2):
         cli.error("int2 requires --hessian-dir or explicit --allow-uncalibrated-int2")
 

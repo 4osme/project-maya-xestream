@@ -658,6 +658,7 @@ struct GpuExpertEntry {
     const std::uint32_t* up;
     const std::uint32_t* down;
     std::uint8_t bits;
+    std::uint8_t down_bits;
 };
 
 struct Layer {
@@ -665,7 +666,8 @@ struct Layer {
     std::vector<std::array<void*, 3>> experts;
     std::vector<bool> hot;
     bool all_hot = false;
-    std::uint8_t expert_bits_mask = 0; // bit 0: i2, bit 1: i4, bit 2: i8
+    std::uint8_t expert_bits_mask = 0; // bit 0: i2, bit 1: i4, bit 2: i8 (gate/up)
+    std::uint8_t down_bits_mask = 0;   // bit 0: i2, bit 1: i4, bit 2: i8 (down)
     GpuExpertEntry* gpu_experts_dev = nullptr;
     struct Sequence {
         float *history{}, *state{};
@@ -990,7 +992,7 @@ struct Engine::Impl {
         final_norm = optional_tensor(pack, "norm", 1, hidden, f32);
         expert_hadamard = pack.expert_per_channel();
         non_routed_hadamard = pack.non_routed_per_channel();
-        i2_odd = pack.i2_odd();
+        i2_mode = pack.i2_mode();
         if (expert_hadamard || non_routed_hadamard) {
             std::cerr << "Qwen4 XMX-Hadamard mode enabled (format=" << pack.format_name()
                       << ", expert_quant=" << (expert_hadamard ? "per_channel" : "group128")
@@ -1002,7 +1004,8 @@ struct Engine::Impl {
                           << ", H_o=" << pack.hadamard_o_proj()
                           << ", H_sh=" << pack.hadamard_shared_down();
             }
-            if (i2_odd) std::cerr << ", i2_grid=odd";
+            if (i2_mode == 1) std::cerr << ", i2_grid=odd";
+            else if (i2_mode == 2) std::cerr << ", i2_grid=vq4d";
             std::cerr << ")\n";
         }
         hc_final_norm = need(pack, "hc.final.norm", 1, hc_width, f32);
@@ -1206,6 +1209,7 @@ struct Engine::Impl {
                 bool all_hot = true;
                 bool uniform_per_expert = true;
                 std::uint8_t bits_mask = 0;
+                std::uint8_t down_bits_mask = 0;
                 for (std::size_t e = 0; e < expert_count; ++e) {
                     if (!layer[l].hot[e]) all_hot = false;
                     if (!layer[l].hot[e] && s.coalesce_cold_dma) {
@@ -1219,16 +1223,20 @@ struct Engine::Impl {
                     }
                     layer[l].experts.push_back(res);
                     const auto b0 = meta[l].experts[e][0]->bits;
-                    if (meta[l].experts[e][1]->bits != b0 || meta[l].experts[e][2]->bits != b0 ||
-                        (b0 != 2 && b0 != 4 && b0 != 8)) {
+                    const auto bd = meta[l].experts[e][2]->bits;
+                    if (meta[l].experts[e][1]->bits != b0 ||
+                        (b0 != 2 && b0 != 4 && b0 != 8) ||
+                        (bd != 2 && bd != 4 && bd != 8)) {
                         uniform_per_expert = false;
                     } else {
                         bits_mask |= static_cast<std::uint8_t>(b0 == 2 ? 1 : (b0 == 4 ? 2 : 4));
+                        down_bits_mask |= static_cast<std::uint8_t>(bd == 2 ? 1 : (bd == 4 ? 2 : 4));
                     }
                 }
                 layer[l].all_hot = all_hot;
-                if (all_hot && uniform_per_expert && bits_mask) {
+                if (all_hot && uniform_per_expert && bits_mask && down_bits_mask) {
                     layer[l].expert_bits_mask = bits_mask;
+                    layer[l].down_bits_mask = down_bits_mask;
                     layer[l].gpu_experts_dev = lane.vram.alloc<GpuExpertEntry>(expert_count);
                     std::array<GpuExpertEntry, expert_count> host_tbl{};
                     for (std::size_t e = 0; e < expert_count; ++e) {
@@ -1237,6 +1245,7 @@ struct Engine::Impl {
                             static_cast<const std::uint32_t*>(layer[l].experts[e][1]),
                             static_cast<const std::uint32_t*>(layer[l].experts[e][2]),
                             static_cast<std::uint8_t>(meta[l].experts[e][0]->bits),
+                            static_cast<std::uint8_t>(meta[l].experts[e][2]->bits),
                         };
                     }
                     lane.copy.memcpy(layer[l].gpu_experts_dev, host_tbl.data(),
@@ -1676,14 +1685,9 @@ struct Engine::Impl {
                             float* gate_out = bf16_gate
                                 ? reinterpret_cast<float*>(gate_bf_base + (r_off + pos) * expert_intermediate)
                                 : (lane.pc_gate + (r_off + pos) * expert_intermediate);
-                            float* down_out = bf16_pool
-                                ? reinterpret_cast<float*>(pool_bf_base + (r_off + pos) * hidden)
-                                : (pool_base + (r_off + pos) * hidden);
                             sjh[cur] = {static_cast<const std::uint32_t*>(ptrs[0]),
                                         static_cast<const std::uint32_t*>(ptrs[1]),
                                         gate_out, r_off + pos, slice};
-                            djh[cur] = {static_cast<const std::uint32_t*>(ptrs[2]),
-                                        down_out, r_off + pos, slice};
                             b_max_rows[bk] = std::max(b_max_rows[bk], slice);
                             ++cur;
                             ++b_count[bk];
@@ -1693,10 +1697,56 @@ struct Engine::Impl {
                 }
             }
         }
+        std::array<std::size_t, 9> db_start{}, db_count{}, db_max_rows{};
+        std::size_t dcur = 0;
+        for (std::size_t bi = 0; bi < 3; ++bi) {
+            const std::size_t max_tile = (bi <= 1) ? 64u : 32u;
+            for (std::size_t ti = 0; ti < 3; ++ti) {
+                if (bi == 2 && ti == 2) continue;
+                if (!small_batch && ti == 0) continue;
+                const std::size_t bk = bi * 3 + ti;
+                db_start[bk] = dcur;
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto e = wave[i]->expert;
+                    const auto& refs = schema.experts[e];
+                    const std::size_t live = wave[i]->count;
+                    if (refs[2]->bits != bit_vals[bi]) continue;
+                    const auto& ptrs = hot ? weights.experts[e] : staged[i];
+                    const std::size_t r_off = pool_offsets[i];
+                    std::size_t pos = 0;
+                    while (pos < live) {
+                        const std::size_t rem = live - pos;
+                        std::size_t slice = 0;
+                        std::size_t slice_ti = 0;
+                        if (bi <= 1 && rem > 32) {
+                            slice = std::min<std::size_t>(rem, max_tile);
+                            slice_ti = 2;
+                        } else if (!small_batch || rem > 8) {
+                            slice = std::min<std::size_t>(rem, 32u);
+                            slice_ti = 1;
+                        } else {
+                            slice = rem;
+                            slice_ti = 0;
+                        }
+                        if (slice_ti == ti) {
+                            float* down_out = bf16_pool
+                                ? reinterpret_cast<float*>(pool_bf_base + (r_off + pos) * hidden)
+                                : (pool_base + (r_off + pos) * hidden);
+                            djh[dcur] = {static_cast<const std::uint32_t*>(ptrs[2]),
+                                         down_out, r_off + pos, slice};
+                            db_max_rows[bk] = std::max(db_max_rows[bk], slice);
+                            ++dcur;
+                            ++db_count[bk];
+                        }
+                        pos += slice;
+                    }
+                }
+            }
+        }
         Events gu_deps = {gather_ev};
         gu_deps.insert(gu_deps.end(), dma.begin(), dma.end());
         auto sjcp = lane.compute.memcpy(sjd, sjh, cur * sizeof(xmx::PcSwigluDpasJob));
-        auto djcp = lane.compute.memcpy(djd, djh, cur * sizeof(xmx::PcDpasJob));
+        auto djcp = lane.compute.memcpy(djd, djh, dcur * sizeof(xmx::PcDpasJob));
         gu_deps.push_back(sjcp);
 
         if (cap) ++cap->waves;
@@ -1705,7 +1755,7 @@ struct Engine::Impl {
             if (!b_count[bk]) continue;
             auto ge = xmx::fused_swiglu_indirect_pc_dpas_dev(
                 lane.compute, bit_enums[bk / 3], b_max_rows[bk], expert_intermediate, hidden,
-                sjd + b_start[bk], b_count[bk], lane.pc_gather_q, lane.pc_gather_sc, gu_deps, bf16_gate, i2_odd);
+                sjd + b_start[bk], b_count[bk], lane.pc_gather_q, lane.pc_gather_sc, gu_deps, bf16_gate, i2_mode);
             gu_done.push_back(ge);
             if (cap) {
                 ++cap->buckets;
@@ -1727,10 +1777,10 @@ struct Engine::Impl {
         }
         Events dn_done;
         for (std::size_t bk = 0; bk < 9; ++bk) {
-            if (!b_count[bk]) continue;
+            if (!db_count[bk]) continue;
             auto de = xmx::multiply_indirect_per_channel_dpas_dev(
-                lane.compute, bit_enums[bk / 3], b_max_rows[bk], hidden, expert_intermediate,
-                djd + b_start[bk], b_count[bk], lane.pc_mid_q, lane.pc_mid_sc, {sw_ev, djcp}, bf16_pool, i2_odd);
+                lane.compute, bit_enums[bk / 3], db_max_rows[bk], hidden, expert_intermediate,
+                djd + db_start[bk], db_count[bk], lane.pc_mid_q, lane.pc_mid_sc, {sw_ev, djcp}, bf16_pool, i2_mode);
             dn_done.push_back(de);
             if (cap) cap->ffn.down.push_back(de);
         }
@@ -2641,7 +2691,7 @@ struct Engine::Impl {
                                       lane.shared_gate, {prep_m});
 
                 const bool gpu_prefill_moe = !gpu_decode_moe && (rows > 32) && expert_hadamard &&
-                    w.all_hot && w.gpu_experts_dev && (w.expert_bits_mask == 2) &&
+                    w.all_hot && w.gpu_experts_dev && (w.expert_bits_mask == 2) && (w.down_bits_mask == 2) &&
                     (lane.dot == xmx::Dot::subbyte) && lane.pc_jobs_dev && lane.pc_tok_dev &&
                     lane.scatter_dst_dev && lane.expert_partial_pool && lane.gpu_exp_cursor &&
                     (rows * routes <= lane.pc_pool_stride);
@@ -2782,10 +2832,12 @@ struct Engine::Impl {
 
                     std::array<xmx::Bits, 3> bit_list{};
                     std::array<std::uint8_t, 3> bit_codes{};
+                    std::array<std::uint8_t, 3> bit_flags{};
                     std::size_t n_bits = 0;
-                    if (w.expert_bits_mask & 1) { bit_list[n_bits] = xmx::Bits::i2; bit_codes[n_bits++] = 2; }
-                    if (w.expert_bits_mask & 2) { bit_list[n_bits] = xmx::Bits::i4; bit_codes[n_bits++] = 4; }
-                    if (w.expert_bits_mask & 4) { bit_list[n_bits] = xmx::Bits::i8; bit_codes[n_bits++] = 8; }
+                    const std::uint8_t union_bits_mask = w.expert_bits_mask | w.down_bits_mask;
+                    if (union_bits_mask & 1) { bit_list[n_bits] = xmx::Bits::i2; bit_codes[n_bits] = 2; bit_flags[n_bits++] = 1; }
+                    if (union_bits_mask & 2) { bit_list[n_bits] = xmx::Bits::i4; bit_codes[n_bits] = 4; bit_flags[n_bits++] = 2; }
+                    if (union_bits_mask & 4) { bit_list[n_bits] = xmx::Bits::i8; bit_codes[n_bits] = 8; bit_flags[n_bits++] = 4; }
 
                     std::array<xmx::FusedSwigluJob*, 3> fjobs{};
                     std::array<xmx::PreparedJob*, 3> djobs{};
@@ -2896,6 +2948,10 @@ struct Engine::Impl {
                                                             sj.in_slot[0] = 0;
                                                             sj.out_slot[0] = static_cast<std::uint8_t>(s);
                                                             mjobs[bi][s] = sj;
+                                                        } else {
+                                                            mjobs[bi][s] = {};
+                                                        }
+                                                        if (ent.down_bits == bit_codes[bi]) {
                                                             xmx::XveMultiDownJob dj{};
                                                             dj.down_weights = ent.down;
                                                             dj.count = 1;
@@ -2903,7 +2959,6 @@ struct Engine::Impl {
                                                             dj.out_slot[0] = static_cast<std::uint8_t>(s);
                                                             mdjobs[bi][s] = dj;
                                                         } else {
-                                                            mjobs[bi][s] = {};
                                                             mdjobs[bi][s] = {};
                                                         }
                                                     }
@@ -2949,6 +3004,10 @@ struct Engine::Impl {
                                                                     sj.out_slot[c] = uniq_out[u][c];
                                                                 }
                                                                 mjobs[bi][u] = sj;
+                                                            } else {
+                                                                mjobs[bi][u] = {};
+                                                            }
+                                                            if (ent.down_bits == bit_codes[bi]) {
                                                                 xmx::XveMultiDownJob dj{};
                                                                 dj.down_weights = ent.down;
                                                                 dj.count = uniq_cnt[u];
@@ -2958,7 +3017,6 @@ struct Engine::Impl {
                                                                 }
                                                                 mdjobs[bi][u] = dj;
                                                             } else {
-                                                                mjobs[bi][u] = {};
                                                                 mdjobs[bi][u] = {};
                                                             }
                                                         }
@@ -2989,6 +3047,10 @@ struct Engine::Impl {
                                                 sj.in_slot[0] = 0;
                                                 sj.out_slot[0] = static_cast<std::uint8_t>(s);
                                                 mjobs[bi][s] = sj;
+                                            } else {
+                                                mjobs[bi][s] = {};
+                                            }
+                                            if (ent.down_bits == bit_codes[bi]) {
                                                 xmx::XveMultiDownJob dj{};
                                                 dj.down_weights = ent.down;
                                                 dj.count = 1;
@@ -2996,7 +3058,6 @@ struct Engine::Impl {
                                                 dj.out_slot[0] = static_cast<std::uint8_t>(s);
                                                 mdjobs[bi][s] = dj;
                                             } else {
-                                                mjobs[bi][s] = {};
                                                 mdjobs[bi][s] = {};
                                             }
                                         }
@@ -3046,6 +3107,10 @@ struct Engine::Impl {
                                                             sj.out_slot[c] = uniq_out[u][c];
                                                         }
                                                         mjobs[bi][u] = sj;
+                                                    } else {
+                                                        mjobs[bi][u] = {};
+                                                    }
+                                                    if (ent.down_bits == bit_codes[bi]) {
                                                         xmx::XveMultiDownJob dj{};
                                                         dj.down_weights = ent.down;
                                                         dj.count = uniq_cnt[u];
@@ -3055,7 +3120,6 @@ struct Engine::Impl {
                                                         }
                                                         mdjobs[bi][u] = dj;
                                                     } else {
-                                                        mjobs[bi][u] = {};
                                                         mdjobs[bi][u] = {};
                                                     }
                                                 }
@@ -3071,9 +3135,10 @@ struct Engine::Impl {
                             }
                             Events fe_list;
                             for (std::size_t bi = 0; bi < n_bits; ++bi) {
+                                if (!(w.expert_bits_mask & bit_flags[bi])) continue;
                                 auto fe = xmx::fused_swiglu_pc_dp4a_multi_dev(
                                     lane.compute, bit_list[bi], expert_intermediate, hidden,
-                                    mjobs[bi], total_jobs, lane.pc_in_q, lane.pc_in_sc, mid_bf, {build_multi, f0}, i2_odd);
+                                    mjobs[bi], total_jobs, lane.pc_in_q, lane.pc_in_sc, mid_bf, {build_multi, f0}, i2_mode);
                                 fe_list.push_back(fe);
                                 if (cap_ptr) cap_ptr->ffn.swiglu.push_back(fe);
                             }
@@ -3092,9 +3157,10 @@ struct Engine::Impl {
                                     sh.down.packed, shared_out, {f1}, sh.down.bits));
                             }
                             for (std::size_t bi = 0; bi < n_bits; ++bi) {
+                                if (!(w.down_bits_mask & bit_flags[bi])) continue;
                                 auto de = xmx::multiply_indirect_pc_dp4a_multi_dev(
                                     lane.compute, bit_list[bi], hidden, expert_intermediate,
-                                    mdjobs[bi], total_jobs, lane.pc_mid_q, lane.pc_mid_sc, exp_out, {f1}, i2_odd);
+                                    mdjobs[bi], total_jobs, lane.pc_mid_q, lane.pc_mid_sc, exp_out, {f1}, i2_mode);
                                 ffn_done.push_back(de);
                                 if (cap_ptr) cap_ptr->ffn.down.push_back(de);
                             }
@@ -3233,6 +3299,7 @@ struct Engine::Impl {
                             if (cap_ptr) cap_ptr->map.push_back(build_xve);
                         }
                     } else if (settings.xve_decode && rows == 1 && n_bits == 1 &&
+                        w.expert_bits_mask == w.down_bits_mask &&
                         (bit_list[0] == xmx::Bits::i4 || bit_list[0] == xmx::Bits::i8)) {
                         auto* xjobs = reinterpret_cast<xmx::XveSwigluJob*>(fjobs[0]);
                         auto* xdjobs = reinterpret_cast<xmx::XveDownJob*>(djobs[0]);
@@ -4257,7 +4324,7 @@ struct Engine::Impl {
     Settings settings;
     bool expert_hadamard = false;
     bool non_routed_hadamard = false;
-    bool i2_odd = false;
+    int i2_mode = 0;
     PleSsdReader ple_reader;
     std::unique_ptr<VisionEncoder> vision;
     std::unique_ptr<MtpModule> mtp;

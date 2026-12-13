@@ -1,4 +1,5 @@
 #include "xmx_quant.hpp"
+#include "xmx_vq4d_lut.hpp"
 
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
 #include <sycl/ext/intel/esimd.hpp>
@@ -4125,7 +4126,22 @@ SYCL_ESIMD_FUNCTION inline std::int32_t sum_i8_32(es::simd<std::uint32_t, 8> wor
     return s2[0] + s2[1];
 }
 
-template <unsigned B, int M_DPAS, int MR, int NR, bool Indirect, bool OutBF16 = false, bool Odd = false>
+SYCL_ESIMD_FUNCTION inline es::simd<std::uint32_t, 128> unpack_vq4d_to_s8_tile(
+    es::simd<std::uint32_t, 32> bw, std::uint32_t lut_slm_off) {
+    es::simd<std::uint32_t, 128> out;
+    es::simd<std::uint32_t, 16> w0 = bw.template select<16, 1>(0).read();
+    es::simd<std::uint32_t, 16> w1 = bw.template select<16, 1>(16).read();
+    #pragma unroll
+    for (std::uint32_t p = 0; p < 4u; ++p) {
+        out.template select<16, 1>(p * 16u) =
+            es::slm_gather<std::uint32_t, 16>(((w0 >> (p * 8u)) & 0xFFu) * 4u + lut_slm_off);
+        out.template select<16, 1>((4u + p) * 16u) =
+            es::slm_gather<std::uint32_t, 16>(((w1 >> (p * 8u)) & 0xFFu) * 4u + lut_slm_off);
+    }
+    return out;
+}
+
+template <unsigned B, int M_DPAS, int MR, int NR, bool Indirect, bool OutBF16 = false, int I2Mode = 0>
 sycl::event submit_per_channel_dpas(
     sycl::queue& queue, std::size_t job_count, std::size_t max_rows,
     std::size_t outputs, std::size_t inputs,
@@ -4141,7 +4157,9 @@ sycl::event submit_per_channel_dpas(
     constexpr int b_words = (k_tile / values_per_word) * tile_n; // i2: 32, i4: 64, i8: 128
     constexpr int m_block = MR * M_DPAS;
     using Precision = es::xmx::dpas_argument_type;
-    constexpr auto precision = (B == 2) ? Precision::s2 : (B == 4) ? Precision::s4 : Precision::s8;
+    constexpr bool is_vq4d = (B == 2 && I2Mode == 2);
+    constexpr auto precision = (B == 2) ? (is_vq4d ? Precision::s8 : Precision::s2)
+                             : (B == 4) ? Precision::s4 : Precision::s8;
 
     const std::size_t k_pad = blocks(inputs, 32) * 32;
     const std::size_t k_steps = k_pad / k_tile;
@@ -4157,6 +4175,18 @@ sycl::event submit_per_channel_dpas(
         handler.parallel_for(
             sycl::nd_range<3>({job_count, m_blocks, n_blocks}, {1, 1, wg_n}),
             [=](sycl::nd_item<3> item) SYCL_ESIMD_KERNEL {
+                if constexpr (is_vq4d) {
+                    es::slm_init<1024u>();
+                    const std::uint32_t tid = static_cast<std::uint32_t>(item.get_local_id(2));
+                    const std::uint32_t lsz = static_cast<std::uint32_t>(item.get_local_range(2));
+                    for (std::uint32_t base = tid * 16u; base < 256u; base += lsz * 16u) {
+                        es::simd<std::uint32_t, 16> chunk;
+                        #pragma unroll
+                        for (std::uint32_t i = 0; i < 16u; ++i) chunk[i] = k_vq4d_lut[base + i];
+                        es::slm_block_store<std::uint32_t, 16>(base * 4u, chunk);
+                    }
+                    es::barrier();
+                }
                 const std::size_t ji = item.get_group(0);
                 const std::size_t row = item.get_group(1) * m_block;
                 std::size_t live_rows = max_rows;
@@ -4192,7 +4222,7 @@ sycl::event submit_per_channel_dpas(
                                         a_q + (row_off + rb + r) * inputs + col_k);
                                     auto av = es::block_load<std::uint32_t, a_words>(src);
                                     ax.template select<a_words, 1>((m * M_DPAS + r) * a_words) = av;
-                                    if constexpr (B == 2 && Odd) {
+                                    if constexpr (B == 2 && I2Mode == 1) {
                                         sum_a[m * M_DPAS + r] = sum_a[m * M_DPAS + r] + sum_i8_32(av);
                                     }
                                 }
@@ -4205,7 +4235,7 @@ sycl::event submit_per_channel_dpas(
                         const std::size_t nt = nt_base + n;
                         if (nt < n_tiles) {
                             const std::uint32_t* blk = b + nt * tile_words + tile_n + ks * b_words;
-                            auto bw = load_b_tile<b_words>(blk);
+                            auto bw_raw = load_b_tile<b_words>(blk);
                             #pragma unroll
                             for (int m = 0; m < MR; ++m) {
                                 if (m == 0 || has_hi) {
@@ -4213,10 +4243,18 @@ sycl::event submit_per_channel_dpas(
                                         (m * NR + n) * M_DPAS * tile_n);
                                     auto a_slice = ax.template select<M_DPAS * a_words, 1>(
                                         m * M_DPAS * a_words);
-                                    c_slice = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
-                                                            std::uint32_t, std::uint32_t,
-                                                            precision, Precision::s8>(
-                                        c_slice.read(), bw, a_slice.read());
+                                    if constexpr (is_vq4d) {
+                                        auto bw_s8 = unpack_vq4d_to_s8_tile(bw_raw, 0u);
+                                        c_slice = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                                                std::uint32_t, std::uint32_t,
+                                                                Precision::s8, Precision::s8>(
+                                            c_slice.read(), bw_s8, a_slice.read());
+                                    } else {
+                                        c_slice = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                                                std::uint32_t, std::uint32_t,
+                                                                precision, Precision::s8>(
+                                            c_slice.read(), bw_raw, a_slice.read());
+                                    }
                                 }
                             }
                         }
@@ -4259,7 +4297,7 @@ sycl::event submit_per_channel_dpas(
                             if (rb + r >= live_rows) break;
                             const int idx = ((m * NR + n) * M_DPAS + r) * tile_n;
                             es::simd<std::int32_t, tile_n> iv = acc.template select<tile_n, 1>(idx).read();
-                            if constexpr (B == 2 && Odd) {
+                            if constexpr (B == 2 && I2Mode == 1) {
                                 iv = iv * 2 + static_cast<std::int32_t>(sum_a[m * M_DPAS + r]);
                             }
                             es::simd<float, tile_n> val = iv;
@@ -4287,7 +4325,7 @@ sycl::event submit_per_channel_dpas(
 // High-throughput SLM double-buffered + software-pipelined Per-Channel XMX INT32 DPAS kernel.
 // WG = WG_M x 4 (8 or 16 threads), tile = (WG_M*16) x 128 (MR=2, M_DPAS=8, NR=2).
 // WG_M=4 (64x128) doubles B-weight reuse for prefill batches (avg ~64 rows/expert at M=2048).
-template <unsigned B, int WG_M, bool Indirect, bool OutBF16 = false, bool Odd = false>
+template <unsigned B, int WG_M, bool Indirect, bool OutBF16 = false, int I2Mode = 0>
 sycl::event submit_per_channel_dpas_slm(
     sycl::queue& queue, std::size_t job_count, std::size_t max_rows,
     std::size_t outputs, std::size_t inputs,
@@ -4313,10 +4351,13 @@ sycl::event submit_per_channel_dpas_slm(
     constexpr std::uint32_t a_slm_bytes = K_UNROLL * a_step_bytes;
     constexpr std::uint32_t b_slm_bytes = K_UNROLL * b_step_bytes;
     constexpr std::uint32_t buf_stride = a_slm_bytes + b_slm_bytes;
-    constexpr std::uint32_t total_slm = 2u * buf_stride;
+    constexpr bool is_vq4d = (B == 2 && I2Mode == 2);
+    constexpr std::uint32_t lut_slm_off = 2u * buf_stride;
+    constexpr std::uint32_t total_slm = 2u * buf_stride + (is_vq4d ? 1024u : 0u);
 
     using Precision = es::xmx::dpas_argument_type;
-    constexpr auto precision = (B == 2) ? Precision::s2 : (B == 4) ? Precision::s4 : Precision::s8;
+    constexpr auto precision = (B == 2) ? (is_vq4d ? Precision::s8 : Precision::s2)
+                             : (B == 4) ? Precision::s4 : Precision::s8;
 
     const std::size_t k_pad = blocks(inputs, 32) * 32;
     const std::size_t k_steps = k_pad / k_tile;
@@ -4356,6 +4397,17 @@ sycl::event submit_per_channel_dpas_slm(
                     c = job.output;
                 }
                 if (!b || !c || row_wg >= live_rows) return;
+                if constexpr (is_vq4d) {
+                    constexpr std::uint32_t wg_threads = WG_M * WG_N;
+                    constexpr std::uint32_t per_t = 256u / wg_threads;
+                    es::simd<std::uint32_t, per_t> chunk;
+                    #pragma unroll
+                    for (std::uint32_t i = 0; i < per_t; ++i) {
+                        chunk[i] = k_vq4d_lut[static_cast<std::uint32_t>(tid) * per_t + i];
+                    }
+                    es::slm_block_store<std::uint32_t, per_t>(
+                        lut_slm_off + static_cast<std::uint32_t>(tid) * per_t * 4u, chunk);
+                }
                 const bool active_row = row < live_rows;
                 const bool has_hi = row + M_DPAS < live_rows;
 
@@ -4440,7 +4492,7 @@ sycl::event submit_per_channel_dpas_slm(
                                 a_hi = es::slm_block_load<std::uint32_t, M_DPAS * a_words>(
                                     a_off + static_cast<std::uint32_t>((tm * m_block + M_DPAS) * a_words * 4u));
                             }
-                            if constexpr (B == 2 && Odd) {
+                            if constexpr (B == 2 && I2Mode == 1) {
                                 #pragma unroll
                                 for (int r = 0; r < M_DPAS; ++r) {
                                     sum_a[r] = sum_a[r] + sum_i8_32(a_lo.template select<a_words, 1>(r * a_words).read());
@@ -4456,17 +4508,30 @@ sycl::event submit_per_channel_dpas_slm(
                             for (int n = 0; n < NR; ++n) {
                                 const std::size_t nt = nt_base + n;
                                 if (nt < n_tiles) {
-                                    auto bw = slm_load_b_tile<b_words>(
+                                    auto bw_raw = slm_load_b_tile<b_words>(
                                         b_off + static_cast<std::uint32_t>((tn * NR + n) * b_words * 4u));
                                     auto c0 = acc.template select<M_DPAS * tile_n, 1>(n * M_DPAS * tile_n);
-                                    c0 = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
-                                                       std::uint32_t, std::uint32_t,
-                                                       precision, Precision::s8>(c0.read(), bw, a_lo);
-                                    if (has_hi) {
-                                        auto c1 = acc.template select<M_DPAS * tile_n, 1>((NR + n) * M_DPAS * tile_n);
-                                        c1 = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                    if constexpr (is_vq4d) {
+                                        auto bw_s8 = unpack_vq4d_to_s8_tile(bw_raw, lut_slm_off);
+                                        c0 = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
                                                            std::uint32_t, std::uint32_t,
-                                                           precision, Precision::s8>(c1.read(), bw, a_hi);
+                                                           Precision::s8, Precision::s8>(c0.read(), bw_s8, a_lo);
+                                        if (has_hi) {
+                                            auto c1 = acc.template select<M_DPAS * tile_n, 1>((NR + n) * M_DPAS * tile_n);
+                                            c1 = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                                               std::uint32_t, std::uint32_t,
+                                                               Precision::s8, Precision::s8>(c1.read(), bw_s8, a_hi);
+                                        }
+                                    } else {
+                                        c0 = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                                           std::uint32_t, std::uint32_t,
+                                                           precision, Precision::s8>(c0.read(), bw_raw, a_lo);
+                                        if (has_hi) {
+                                            auto c1 = acc.template select<M_DPAS * tile_n, 1>((NR + n) * M_DPAS * tile_n);
+                                            c1 = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                                               std::uint32_t, std::uint32_t,
+                                                               precision, Precision::s8>(c1.read(), bw_raw, a_hi);
+                                        }
                                     }
                                 }
                             }
@@ -4514,7 +4579,7 @@ sycl::event submit_per_channel_dpas_slm(
                             if (rb + r >= live_rows) break;
                             const int idx = ((m * NR + n) * M_DPAS + r) * tile_n;
                             es::simd<std::int32_t, tile_n> iv = acc.template select<tile_n, 1>(idx).read();
-                            if constexpr (B == 2 && Odd) {
+                            if constexpr (B == 2 && I2Mode == 1) {
                                 iv = iv * 2 + static_cast<std::int32_t>(sum_a[m * M_DPAS + r]);
                             }
                             es::simd<float, tile_n> val = iv;
@@ -4539,7 +4604,7 @@ sycl::event submit_per_channel_dpas_slm(
     });
 }
 
-template <unsigned B, bool Indirect, bool OutBF16 = false, bool Odd = false>
+template <unsigned B, bool Indirect, bool OutBF16 = false, int I2Mode = 0>
 sycl::event dispatch_per_channel_dpas(
     sycl::queue& queue, std::size_t job_count, std::size_t max_rows,
     std::size_t outputs, std::size_t inputs,
@@ -4548,30 +4613,30 @@ sycl::event dispatch_per_channel_dpas(
     const PcDpasJob* jobs_dev,
     const std::vector<sycl::event>& deps) {
     if (!Indirect && max_rows > 32 && outputs <= 128) {
-        return submit_per_channel_dpas_slm<B, 2, Indirect, OutBF16, Odd>(
+        return submit_per_channel_dpas_slm<B, 2, Indirect, OutBF16, I2Mode>(
             queue, job_count, max_rows, outputs, inputs, a_q, a_scale, weights, c_base, jobs_dev, deps);
     }
     if (max_rows > 32) {
-        return submit_per_channel_dpas_slm<B, 4, Indirect, OutBF16, Odd>(
+        return submit_per_channel_dpas_slm<B, 4, Indirect, OutBF16, I2Mode>(
             queue, job_count, max_rows, outputs, inputs, a_q, a_scale, weights, c_base, jobs_dev, deps);
     }
     if (max_rows > 8) {
-        return submit_per_channel_dpas_slm<B, 2, Indirect, OutBF16, Odd>(
+        return submit_per_channel_dpas_slm<B, 2, Indirect, OutBF16, I2Mode>(
             queue, job_count, max_rows, outputs, inputs, a_q, a_scale, weights, c_base, jobs_dev, deps);
     }
     if (max_rows == 1) {
-        return submit_per_channel_dpas<B, 1, 1, 2, Indirect, OutBF16, Odd>(
+        return submit_per_channel_dpas<B, 1, 1, 2, Indirect, OutBF16, I2Mode>(
             queue, job_count, max_rows, outputs, inputs, a_q, a_scale, weights, c_base, jobs_dev, deps);
     }
     if (max_rows <= 4) {
-        return submit_per_channel_dpas<B, 4, 1, 2, Indirect, OutBF16, Odd>(
+        return submit_per_channel_dpas<B, 4, 1, 2, Indirect, OutBF16, I2Mode>(
             queue, job_count, max_rows, outputs, inputs, a_q, a_scale, weights, c_base, jobs_dev, deps);
     }
     if (max_rows <= 8) {
-        return submit_per_channel_dpas<B, 8, 1, 2, Indirect, OutBF16, Odd>(
+        return submit_per_channel_dpas<B, 8, 1, 2, Indirect, OutBF16, I2Mode>(
             queue, job_count, max_rows, outputs, inputs, a_q, a_scale, weights, c_base, jobs_dev, deps);
     }
-    return submit_per_channel_dpas<B, 8, 2, 2, Indirect, OutBF16, Odd>(
+    return submit_per_channel_dpas<B, 8, 2, 2, Indirect, OutBF16, I2Mode>(
         queue, job_count, max_rows, outputs, inputs, a_q, a_scale, weights, c_base, jobs_dev, deps);
 }
 
@@ -4798,14 +4863,14 @@ sycl::event multiply_per_channel_dpas(sycl::queue& queue, Bits bits, std::size_t
                                       const std::int8_t* a_q, const float* a_scale,
                                       const std::uint32_t* weights, float* c,
                                       const std::vector<sycl::event>& deps,
-                                      bool i2_odd) {
+                                      int i2_mode) {
     if (!rows || !outputs || !inputs || !a_q || !a_scale || !weights || !c) {
         throw std::invalid_argument("invalid multiply_per_channel_dpas arguments");
     }
     if (bits == Bits::i2) {
-        return i2_odd
-            ? dispatch_per_channel_dpas<2, false, false, true>(queue, 1, rows, outputs, inputs, a_q, a_scale, weights, c, nullptr, deps)
-            : dispatch_per_channel_dpas<2, false, false, false>(queue, 1, rows, outputs, inputs, a_q, a_scale, weights, c, nullptr, deps);
+        if (i2_mode == 2) return dispatch_per_channel_dpas<2, false, false, 2>(queue, 1, rows, outputs, inputs, a_q, a_scale, weights, c, nullptr, deps);
+        if (i2_mode == 1) return dispatch_per_channel_dpas<2, false, false, 1>(queue, 1, rows, outputs, inputs, a_q, a_scale, weights, c, nullptr, deps);
+        return dispatch_per_channel_dpas<2, false, false, 0>(queue, 1, rows, outputs, inputs, a_q, a_scale, weights, c, nullptr, deps);
     }
     if (bits == Bits::i4) {
         return dispatch_per_channel_dpas<4, false>(queue, 1, rows, outputs, inputs, a_q, a_scale, weights, c, nullptr, deps);
@@ -4821,19 +4886,24 @@ sycl::event multiply_indirect_per_channel_dpas_dev(
     const PcDpasJob* jobs_dev, std::size_t job_count,
     const std::int8_t* a_q, const float* a_scale,
     const std::vector<sycl::event>& deps,
-    bool bf16_out, bool i2_odd) {
+    bool bf16_out, int i2_mode) {
     if (!job_count || !max_rows || !outputs || !inputs || !jobs_dev || !a_q || !a_scale) {
         throw std::invalid_argument("invalid multiply_indirect_per_channel_dpas_dev arguments");
     }
     if (bits == Bits::i2) {
-        if (i2_odd) {
+        if (i2_mode == 2) {
             return bf16_out
-                ? dispatch_per_channel_dpas<2, true, true, true>(queue, job_count, max_rows, outputs, inputs, a_q, a_scale, nullptr, nullptr, jobs_dev, deps)
-                : dispatch_per_channel_dpas<2, true, false, true>(queue, job_count, max_rows, outputs, inputs, a_q, a_scale, nullptr, nullptr, jobs_dev, deps);
+                ? dispatch_per_channel_dpas<2, true, true, 2>(queue, job_count, max_rows, outputs, inputs, a_q, a_scale, nullptr, nullptr, jobs_dev, deps)
+                : dispatch_per_channel_dpas<2, true, false, 2>(queue, job_count, max_rows, outputs, inputs, a_q, a_scale, nullptr, nullptr, jobs_dev, deps);
+        }
+        if (i2_mode == 1) {
+            return bf16_out
+                ? dispatch_per_channel_dpas<2, true, true, 1>(queue, job_count, max_rows, outputs, inputs, a_q, a_scale, nullptr, nullptr, jobs_dev, deps)
+                : dispatch_per_channel_dpas<2, true, false, 1>(queue, job_count, max_rows, outputs, inputs, a_q, a_scale, nullptr, nullptr, jobs_dev, deps);
         }
         return bf16_out
-            ? dispatch_per_channel_dpas<2, true, true, false>(queue, job_count, max_rows, outputs, inputs, a_q, a_scale, nullptr, nullptr, jobs_dev, deps)
-            : dispatch_per_channel_dpas<2, true, false, false>(queue, job_count, max_rows, outputs, inputs, a_q, a_scale, nullptr, nullptr, jobs_dev, deps);
+            ? dispatch_per_channel_dpas<2, true, true, 0>(queue, job_count, max_rows, outputs, inputs, a_q, a_scale, nullptr, nullptr, jobs_dev, deps)
+            : dispatch_per_channel_dpas<2, true, false, 0>(queue, job_count, max_rows, outputs, inputs, a_q, a_scale, nullptr, nullptr, jobs_dev, deps);
     }
     if (bits == Bits::i4) {
         return bf16_out
@@ -4884,7 +4954,7 @@ namespace {
 
 // Fused Gate + Up + SwiGLU Per-Channel XMX INT32 DPAS (Prefill).
 // Shares A loads across both Gate and Up weights, eliminating half of A traffic and pc_gate/pc_up VRAM traffic.
-template <unsigned B, int M_DPAS, int MR, bool OutBF16 = false, bool Odd = false>
+template <unsigned B, int M_DPAS, int MR, bool OutBF16 = false, int I2Mode = 0>
 sycl::event submit_fused_swiglu_pc_dpas(
     sycl::queue& queue, std::size_t job_count, std::size_t max_rows,
     std::size_t intermediate, std::size_t inputs,
@@ -4899,7 +4969,9 @@ sycl::event submit_fused_swiglu_pc_dpas(
     constexpr int b_words = (k_tile / values_per_word) * tile_n; // i2: 32, i4: 64, i8: 128
     constexpr int m_block = MR * M_DPAS;
     using Precision = es::xmx::dpas_argument_type;
-    constexpr auto precision = (B == 2) ? Precision::s2 : (B == 4) ? Precision::s4 : Precision::s8;
+    constexpr bool is_vq4d = (B == 2 && I2Mode == 2);
+    constexpr auto precision = (B == 2) ? (is_vq4d ? Precision::s8 : Precision::s2)
+                             : (B == 4) ? Precision::s4 : Precision::s8;
 
     const std::size_t k_pad = blocks(inputs, 32) * 32;
     const std::size_t k_steps = k_pad / k_tile;
@@ -4917,6 +4989,18 @@ sycl::event submit_fused_swiglu_pc_dpas(
         handler.parallel_for(
             sycl::nd_range<3>({job_count, m_blocks, n_tiles}, {1, 1, wg_n}), grf256,
             [=](sycl::nd_item<3> item) SYCL_ESIMD_KERNEL {
+                if constexpr (is_vq4d) {
+                    es::slm_init<1024u>();
+                    const std::uint32_t tid = static_cast<std::uint32_t>(item.get_local_id(2));
+                    const std::uint32_t lsz = static_cast<std::uint32_t>(item.get_local_range(2));
+                    for (std::uint32_t base = tid * 16u; base < 256u; base += lsz * 16u) {
+                        es::simd<std::uint32_t, 16> chunk;
+                        #pragma unroll
+                        for (std::uint32_t i = 0; i < 16u; ++i) chunk[i] = k_vq4d_lut[base + i];
+                        es::slm_block_store<std::uint32_t, 16>(base * 4u, chunk);
+                    }
+                    es::barrier();
+                }
                 const std::size_t ji = item.get_group(0);
                 const std::size_t row = item.get_group(1) * m_block;
                 const auto job = jobs_dev[ji];
@@ -4946,27 +5030,46 @@ sycl::event submit_fused_swiglu_pc_dpas(
                                         a_q + (job.row_offset + rb + r) * inputs + col_k);
                                     auto av = es::block_load<std::uint32_t, a_words>(src);
                                     ax.template select<a_words, 1>((m * M_DPAS + r) * a_words) = av;
-                                    if constexpr (B == 2 && Odd) {
+                                    if constexpr (B == 2 && I2Mode == 1) {
                                         sum_a[m * M_DPAS + r] = sum_a[m * M_DPAS + r] + sum_i8_32(av);
                                     }
                                 }
                             }
                         }
                     }
-                    auto bwg = load_b_tile<b_words>(bg_data + ks * b_words);
-                    auto bwu = load_b_tile<b_words>(bu_data + ks * b_words);
-                    #pragma unroll
-                    for (int m = 0; m < MR; ++m) {
-                        if (m == 0 || has_hi) {
-                            auto a_slice = ax.template select<M_DPAS * a_words, 1>(m * M_DPAS * a_words).read();
-                            auto cg = acc_g.template select<M_DPAS * tile_n, 1>(m * M_DPAS * tile_n);
-                            auto cu = acc_u.template select<M_DPAS * tile_n, 1>(m * M_DPAS * tile_n);
-                            cg = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
-                                               std::uint32_t, std::uint32_t,
-                                               precision, Precision::s8>(cg.read(), bwg, a_slice);
-                            cu = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
-                                               std::uint32_t, std::uint32_t,
-                                               precision, Precision::s8>(cu.read(), bwu, a_slice);
+                    auto bwg_raw = load_b_tile<b_words>(bg_data + ks * b_words);
+                    auto bwu_raw = load_b_tile<b_words>(bu_data + ks * b_words);
+                    if constexpr (is_vq4d) {
+                        auto bwg_s8 = unpack_vq4d_to_s8_tile(bwg_raw, 0u);
+                        auto bwu_s8 = unpack_vq4d_to_s8_tile(bwu_raw, 0u);
+                        #pragma unroll
+                        for (int m = 0; m < MR; ++m) {
+                            if (m == 0 || has_hi) {
+                                auto a_slice = ax.template select<M_DPAS * a_words, 1>(m * M_DPAS * a_words).read();
+                                auto cg = acc_g.template select<M_DPAS * tile_n, 1>(m * M_DPAS * tile_n);
+                                auto cu = acc_u.template select<M_DPAS * tile_n, 1>(m * M_DPAS * tile_n);
+                                cg = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                                   std::uint32_t, std::uint32_t,
+                                                   Precision::s8, Precision::s8>(cg.read(), bwg_s8, a_slice);
+                                cu = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                                   std::uint32_t, std::uint32_t,
+                                                   Precision::s8, Precision::s8>(cu.read(), bwu_s8, a_slice);
+                            }
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int m = 0; m < MR; ++m) {
+                            if (m == 0 || has_hi) {
+                                auto a_slice = ax.template select<M_DPAS * a_words, 1>(m * M_DPAS * a_words).read();
+                                auto cg = acc_g.template select<M_DPAS * tile_n, 1>(m * M_DPAS * tile_n);
+                                auto cu = acc_u.template select<M_DPAS * tile_n, 1>(m * M_DPAS * tile_n);
+                                cg = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                                   std::uint32_t, std::uint32_t,
+                                                   precision, Precision::s8>(cg.read(), bwg_raw, a_slice);
+                                cu = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                                   std::uint32_t, std::uint32_t,
+                                                   precision, Precision::s8>(cu.read(), bwu_raw, a_slice);
+                            }
                         }
                     }
                 }
@@ -4993,7 +5096,7 @@ sycl::event submit_fused_swiglu_pc_dpas(
                         const int idx = (m * M_DPAS + r) * tile_n;
                         es::simd<std::int32_t, tile_n> ivg = acc_g.template select<tile_n, 1>(idx).read();
                         es::simd<std::int32_t, tile_n> ivu = acc_u.template select<tile_n, 1>(idx).read();
-                        if constexpr (B == 2 && Odd) {
+                        if constexpr (B == 2 && I2Mode == 1) {
                             const std::int32_t sa = static_cast<std::int32_t>(sum_a[m * M_DPAS + r]);
                             ivg = ivg * 2 + sa;
                             ivu = ivu * 2 + sa;
@@ -5024,7 +5127,7 @@ sycl::event submit_fused_swiglu_pc_dpas(
 
 // High-throughput SLM double-buffered Fused Gate + Up + SwiGLU Per-Channel DPAS (for max_rows > 8).
 // WG = WG_M x 4 (8 or 16 threads), tile = (WG_M*16) x 64 (MR=2, M_DPAS=8, NR=1 for gate+up pair).
-template <unsigned B, int WG_M, bool OutBF16 = false, bool Odd = false>
+template <unsigned B, int WG_M, bool OutBF16 = false, int I2Mode = 0>
 sycl::event submit_fused_swiglu_pc_dpas_slm(
     sycl::queue& queue, std::size_t job_count, std::size_t max_rows,
     std::size_t intermediate, std::size_t inputs,
@@ -5049,10 +5152,13 @@ sycl::event submit_fused_swiglu_pc_dpas_slm(
     constexpr std::uint32_t a_slm_bytes = K_UNROLL * a_step_bytes;
     constexpr std::uint32_t b_slm_bytes = K_UNROLL * b_step_bytes;
     constexpr std::uint32_t buf_stride = a_slm_bytes + b_slm_bytes;
-    constexpr std::uint32_t total_slm = 2u * buf_stride;
+    constexpr bool is_vq4d = (B == 2 && I2Mode == 2);
+    constexpr std::uint32_t lut_slm_off = 2u * buf_stride;
+    constexpr std::uint32_t total_slm = 2u * buf_stride + (is_vq4d ? 1024u : 0u);
 
     using Precision = es::xmx::dpas_argument_type;
-    constexpr auto precision = (B == 2) ? Precision::s2 : (B == 4) ? Precision::s4 : Precision::s8;
+    constexpr auto precision = (B == 2) ? (is_vq4d ? Precision::s8 : Precision::s2)
+                             : (B == 4) ? Precision::s4 : Precision::s8;
 
     const std::size_t k_pad = blocks(inputs, 32) * 32;
     const std::size_t k_steps = k_pad / k_tile;
@@ -5082,6 +5188,17 @@ sycl::event submit_fused_swiglu_pc_dpas_slm(
 
                 const auto job = jobs_dev[ji];
                 if (!job.gate_weights || !job.up_weights || !job.output || row_wg >= job.rows) return;
+                if constexpr (is_vq4d) {
+                    constexpr std::uint32_t wg_threads = WG_M * WG_N;
+                    constexpr std::uint32_t per_t = 256u / wg_threads;
+                    es::simd<std::uint32_t, per_t> chunk;
+                    #pragma unroll
+                    for (std::uint32_t i = 0; i < per_t; ++i) {
+                        chunk[i] = k_vq4d_lut[static_cast<std::uint32_t>(tid) * per_t + i];
+                    }
+                    es::slm_block_store<std::uint32_t, per_t>(
+                        lut_slm_off + static_cast<std::uint32_t>(tid) * per_t * 4u, chunk);
+                }
                 const bool active_row = row < job.rows;
                 const bool has_hi = row + M_DPAS < job.rows;
 
@@ -5169,7 +5286,7 @@ sycl::event submit_fused_swiglu_pc_dpas_slm(
                                 a_hi = es::slm_block_load<std::uint32_t, M_DPAS * a_words>(
                                     a_off + static_cast<std::uint32_t>((tm * m_block + M_DPAS) * a_words * 4u));
                             }
-                            if constexpr (B == 2 && Odd) {
+                            if constexpr (B == 2 && I2Mode == 1) {
                                 #pragma unroll
                                 for (int r = 0; r < M_DPAS; ++r) {
                                     sum_a[r] = sum_a[r] + sum_i8_32(a_lo.template select<a_words, 1>(r * a_words).read());
@@ -5185,27 +5302,48 @@ sycl::event submit_fused_swiglu_pc_dpas_slm(
                             for (int n = 0; n < NR; ++n) {
                                 const std::size_t nt = nt_base + n;
                                 if (nt < n_tiles) {
-                                    auto bwg = slm_load_b_tile<b_words>(
+                                    auto bwg_raw = slm_load_b_tile<b_words>(
                                         b_off + static_cast<std::uint32_t>((tn * NR + n) * b_words * 4u));
-                                    auto bwu = slm_load_b_tile<b_words>(
+                                    auto bwu_raw = slm_load_b_tile<b_words>(
                                         b_off + static_cast<std::uint32_t>((wg_ntiles + tn * NR + n) * b_words * 4u));
                                     auto cg0 = acc_g.template select<M_DPAS * tile_n, 1>(n * M_DPAS * tile_n);
                                     auto cu0 = acc_u.template select<M_DPAS * tile_n, 1>(n * M_DPAS * tile_n);
-                                    cg0 = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
-                                                        std::uint32_t, std::uint32_t,
-                                                        precision, Precision::s8>(cg0.read(), bwg, a_lo);
-                                    cu0 = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
-                                                        std::uint32_t, std::uint32_t,
-                                                        precision, Precision::s8>(cu0.read(), bwu, a_lo);
-                                    if (has_hi) {
-                                        auto cg1 = acc_g.template select<M_DPAS * tile_n, 1>((NR + n) * M_DPAS * tile_n);
-                                        auto cu1 = acc_u.template select<M_DPAS * tile_n, 1>((NR + n) * M_DPAS * tile_n);
-                                        cg1 = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                    if constexpr (is_vq4d) {
+                                        auto bwg_s8 = unpack_vq4d_to_s8_tile(bwg_raw, lut_slm_off);
+                                        auto bwu_s8 = unpack_vq4d_to_s8_tile(bwu_raw, lut_slm_off);
+                                        cg0 = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
                                                             std::uint32_t, std::uint32_t,
-                                                            precision, Precision::s8>(cg1.read(), bwg, a_hi);
-                                        cu1 = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                                            Precision::s8, Precision::s8>(cg0.read(), bwg_s8, a_lo);
+                                        cu0 = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
                                                             std::uint32_t, std::uint32_t,
-                                                            precision, Precision::s8>(cu1.read(), bwu, a_hi);
+                                                            Precision::s8, Precision::s8>(cu0.read(), bwu_s8, a_lo);
+                                        if (has_hi) {
+                                            auto cg1 = acc_g.template select<M_DPAS * tile_n, 1>((NR + n) * M_DPAS * tile_n);
+                                            auto cu1 = acc_u.template select<M_DPAS * tile_n, 1>((NR + n) * M_DPAS * tile_n);
+                                            cg1 = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                                                std::uint32_t, std::uint32_t,
+                                                                Precision::s8, Precision::s8>(cg1.read(), bwg_s8, a_hi);
+                                            cu1 = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                                                std::uint32_t, std::uint32_t,
+                                                                Precision::s8, Precision::s8>(cu1.read(), bwu_s8, a_hi);
+                                        }
+                                    } else {
+                                        cg0 = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                                            std::uint32_t, std::uint32_t,
+                                                            precision, Precision::s8>(cg0.read(), bwg_raw, a_lo);
+                                        cu0 = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                                            std::uint32_t, std::uint32_t,
+                                                            precision, Precision::s8>(cu0.read(), bwu_raw, a_lo);
+                                        if (has_hi) {
+                                            auto cg1 = acc_g.template select<M_DPAS * tile_n, 1>((NR + n) * M_DPAS * tile_n);
+                                            auto cu1 = acc_u.template select<M_DPAS * tile_n, 1>((NR + n) * M_DPAS * tile_n);
+                                            cg1 = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                                                std::uint32_t, std::uint32_t,
+                                                                precision, Precision::s8>(cg1.read(), bwg_raw, a_hi);
+                                            cu1 = es::xmx::dpas<8, M_DPAS, std::int32_t, std::int32_t,
+                                                                std::uint32_t, std::uint32_t,
+                                                                precision, Precision::s8>(cu1.read(), bwu_raw, a_hi);
+                                        }
                                     }
                                 }
                             }
@@ -5244,7 +5382,7 @@ sycl::event submit_fused_swiglu_pc_dpas_slm(
                             const int idx = ((m * NR + n) * M_DPAS + r) * tile_n;
                             es::simd<std::int32_t, tile_n> ivg = acc_g.template select<tile_n, 1>(idx).read();
                             es::simd<std::int32_t, tile_n> ivu = acc_u.template select<tile_n, 1>(idx).read();
-                            if constexpr (B == 2 && Odd) {
+                            if constexpr (B == 2 && I2Mode == 1) {
                                 const std::int32_t sa = static_cast<std::int32_t>(sum_a[m * M_DPAS + r]);
                                 ivg = ivg * 2 + sa;
                                 ivu = ivu * 2 + sa;
@@ -5274,7 +5412,7 @@ sycl::event submit_fused_swiglu_pc_dpas_slm(
     });
 }
 
-template <unsigned B, bool OutBF16 = false, bool Odd = false>
+template <unsigned B, bool OutBF16 = false, int I2Mode = 0>
 sycl::event dispatch_fused_swiglu_pc_dpas(
     sycl::queue& queue, std::size_t job_count, std::size_t max_rows,
     std::size_t intermediate, std::size_t inputs,
@@ -5282,22 +5420,22 @@ sycl::event dispatch_fused_swiglu_pc_dpas(
     const std::int8_t* a_q, const float* a_scale,
     const std::vector<sycl::event>& deps) {
     if (max_rows > 32) {
-        return submit_fused_swiglu_pc_dpas_slm<B, 4, OutBF16, Odd>(
+        return submit_fused_swiglu_pc_dpas_slm<B, 4, OutBF16, I2Mode>(
             queue, job_count, max_rows, intermediate, inputs, jobs_dev, a_q, a_scale, deps);
     }
     if (max_rows > 8) {
-        return submit_fused_swiglu_pc_dpas_slm<B, 2, OutBF16, Odd>(
+        return submit_fused_swiglu_pc_dpas_slm<B, 2, OutBF16, I2Mode>(
             queue, job_count, max_rows, intermediate, inputs, jobs_dev, a_q, a_scale, deps);
     }
     if (max_rows == 1) {
-        return submit_fused_swiglu_pc_dpas<B, 1, 1, OutBF16, Odd>(
+        return submit_fused_swiglu_pc_dpas<B, 1, 1, OutBF16, I2Mode>(
             queue, job_count, max_rows, intermediate, inputs, jobs_dev, a_q, a_scale, deps);
     }
     if (max_rows <= 4) {
-        return submit_fused_swiglu_pc_dpas<B, 4, 1, OutBF16, Odd>(
+        return submit_fused_swiglu_pc_dpas<B, 4, 1, OutBF16, I2Mode>(
             queue, job_count, max_rows, intermediate, inputs, jobs_dev, a_q, a_scale, deps);
     }
-    return submit_fused_swiglu_pc_dpas<B, 8, 1, OutBF16, Odd>(
+    return submit_fused_swiglu_pc_dpas<B, 8, 1, OutBF16, I2Mode>(
         queue, job_count, max_rows, intermediate, inputs, jobs_dev, a_q, a_scale, deps);
 }
 
@@ -5308,19 +5446,24 @@ sycl::event fused_swiglu_indirect_pc_dpas_dev(
     const PcSwigluDpasJob* jobs_dev, std::size_t job_count,
     const std::int8_t* a_q, const float* a_scale,
     const std::vector<sycl::event>& deps,
-    bool bf16_out, bool i2_odd) {
+    bool bf16_out, int i2_mode) {
     if (!job_count || !max_rows || !intermediate || !inputs || !jobs_dev || !a_q || !a_scale) {
         throw std::invalid_argument("invalid fused_swiglu_indirect_pc_dpas_dev arguments");
     }
     if (bits == Bits::i2) {
-        if (i2_odd) {
+        if (i2_mode == 2) {
             return bf16_out
-                ? dispatch_fused_swiglu_pc_dpas<2, true, true>(queue, job_count, max_rows, intermediate, inputs, jobs_dev, a_q, a_scale, deps)
-                : dispatch_fused_swiglu_pc_dpas<2, false, true>(queue, job_count, max_rows, intermediate, inputs, jobs_dev, a_q, a_scale, deps);
+                ? dispatch_fused_swiglu_pc_dpas<2, true, 2>(queue, job_count, max_rows, intermediate, inputs, jobs_dev, a_q, a_scale, deps)
+                : dispatch_fused_swiglu_pc_dpas<2, false, 2>(queue, job_count, max_rows, intermediate, inputs, jobs_dev, a_q, a_scale, deps);
+        }
+        if (i2_mode == 1) {
+            return bf16_out
+                ? dispatch_fused_swiglu_pc_dpas<2, true, 1>(queue, job_count, max_rows, intermediate, inputs, jobs_dev, a_q, a_scale, deps)
+                : dispatch_fused_swiglu_pc_dpas<2, false, 1>(queue, job_count, max_rows, intermediate, inputs, jobs_dev, a_q, a_scale, deps);
         }
         return bf16_out
-            ? dispatch_fused_swiglu_pc_dpas<2, true, false>(queue, job_count, max_rows, intermediate, inputs, jobs_dev, a_q, a_scale, deps)
-            : dispatch_fused_swiglu_pc_dpas<2, false, false>(queue, job_count, max_rows, intermediate, inputs, jobs_dev, a_q, a_scale, deps);
+            ? dispatch_fused_swiglu_pc_dpas<2, true, 0>(queue, job_count, max_rows, intermediate, inputs, jobs_dev, a_q, a_scale, deps)
+            : dispatch_fused_swiglu_pc_dpas<2, false, 0>(queue, job_count, max_rows, intermediate, inputs, jobs_dev, a_q, a_scale, deps);
     }
     if (bits == Bits::i4) {
         return bf16_out
@@ -6702,7 +6845,7 @@ sycl::event submit_pc_esimd_dp4a_multi4(
     });
 }
 
-template <unsigned B, std::size_t KS = 8, bool Odd = false>
+template <unsigned B, std::size_t KS = 8, int I2Mode = 0>
 sycl::event submit_fused_swiglu_pc_dp4a_multi_dev(
     sycl::queue& queue, std::size_t intermediate, std::size_t inputs,
     const XveMultiSwigluJob* jobs_dev, std::size_t job_count,
@@ -6711,6 +6854,7 @@ sycl::event submit_fused_swiglu_pc_dp4a_multi_dev(
     const std::vector<sycl::event>& deps) {
     static_assert(B == 2 || B == 4 || B == 8);
     constexpr std::size_t per_word = 32u / B;
+    constexpr bool is_vq4d = (B == 2 && I2Mode == 2);
     const std::size_t tiles = blocks(intermediate, tile_n);
     const std::size_t k_pad = blocks(inputs, 32) * 32;
     const std::size_t k_words = k_pad / per_word;
@@ -6723,7 +6867,9 @@ sycl::event submit_fused_swiglu_pc_dp4a_multi_dev(
             sycl::nd_range<3>({job_count, tiles, KS}, {1, 1, KS}),
             [=](sycl::nd_item<3> item) SYCL_ESIMD_KERNEL {
                 constexpr std::uint32_t slm_bytes = static_cast<std::uint32_t>(KS * 8u * tile_n * sizeof(std::int32_t));
-                es::slm_init<slm_bytes>();
+                constexpr std::uint32_t lut_slm_off = slm_bytes;
+                constexpr std::uint32_t total_slm = slm_bytes + (is_vq4d ? 1024u : 0u);
+                es::slm_init<total_slm>();
 
                 const std::size_t j = item.get_group(0);
                 const std::size_t nt = item.get_group(1);
@@ -6731,6 +6877,18 @@ sycl::event submit_fused_swiglu_pc_dp4a_multi_dev(
                 const XveMultiSwigluJob job = jobs_dev[j];
                 const std::size_t cnt = job.count;
                 if (!job.gate_weights || !job.up_weights || !cnt) return;
+
+                if constexpr (is_vq4d) {
+                    constexpr std::uint32_t per_t = static_cast<std::uint32_t>(256u / KS);
+                    es::simd<std::uint32_t, per_t> chunk;
+                    #pragma unroll
+                    for (std::uint32_t i = 0; i < per_t; ++i) {
+                        chunk[i] = k_vq4d_lut[static_cast<std::uint32_t>(ks) * per_t + i];
+                    }
+                    es::slm_block_store<std::uint32_t, per_t>(
+                        lut_slm_off + static_cast<std::uint32_t>(ks) * per_t * 4u, chunk);
+                    es::barrier();
+                }
 
                 const std::uint32_t* g_tile = job.gate_weights + nt * tile_words;
                 const std::uint32_t* u_tile = job.up_weights + nt * tile_words;
@@ -6748,7 +6906,37 @@ sycl::event submit_fused_swiglu_pc_dp4a_multi_dev(
                         sum_a[r] = 0;
                     }
 
-                    if constexpr (B == 2) {
+                    if constexpr (is_vq4d) {
+                        for (std::size_t ch = ks; ch < k_chunks; ch += KS) {
+                            auto gw64 = es::block_load<std::uint32_t, 64>(g_data + ch * 64u);
+                            auto uw64 = es::block_load<std::uint32_t, 64>(u_data + ch * 64u);
+                            es::simd<std::int32_t, 16> a16[R];
+                            #pragma unroll
+                            for (std::size_t r = 0; r < R; ++r) {
+                                const std::size_t in_r = job.in_slot[r];
+                                a16[r] = es::block_load<std::int32_t, 16>(
+                                    reinterpret_cast<const std::int32_t*>(a_q_slots + in_r * inputs + ch * 64u));
+                            }
+                            #pragma unroll
+                            for (std::size_t w = 0; w < 4; ++w) {
+                                es::simd<std::uint32_t, 16> gw = gw64.template select<16, 1>(w * 16u).read();
+                                es::simd<std::uint32_t, 16> uw = uw64.template select<16, 1>(w * 16u).read();
+                                #pragma unroll
+                                for (std::size_t p = 0; p < 4; ++p) {
+                                    es::simd<std::uint32_t, 16> g_off = ((gw >> (p * 8u)) & 0xFFu) * 4u + lut_slm_off;
+                                    es::simd<std::uint32_t, 16> u_off = ((uw >> (p * 8u)) & 0xFFu) * 4u + lut_slm_off;
+                                    es::simd<std::int32_t, 16> gp = es::slm_gather<std::int32_t, 16>(g_off);
+                                    es::simd<std::int32_t, 16> up = es::slm_gather<std::int32_t, 16>(u_off);
+                                    #pragma unroll
+                                    for (std::size_t r = 0; r < R; ++r) {
+                                        auto av = es::simd<std::int32_t, 16>(static_cast<std::int32_t>(a16[r][w * 4u + p]));
+                                        g_acc[r] = es::dp4a<std::int32_t, std::int32_t, std::int32_t, std::int32_t, 16>(g_acc[r], gp, av);
+                                        u_acc[r] = es::dp4a<std::int32_t, std::int32_t, std::int32_t, std::int32_t, 16>(u_acc[r], up, av);
+                                    }
+                                }
+                            }
+                        }
+                    } else if constexpr (B == 2) {
                         for (std::size_t ch = ks; ch < k_chunks; ch += KS) {
                             auto gw64 = es::block_load<std::uint32_t, 64>(g_data + ch * 64u);
                             auto uw64 = es::block_load<std::uint32_t, 64>(u_data + ch * 64u);
@@ -6783,7 +6971,7 @@ sycl::event submit_fused_swiglu_pc_dp4a_multi_dev(
                         }
                         #pragma unroll
                         for (std::size_t r = 0; r < R; ++r) {
-                            if constexpr (Odd) {
+                            if constexpr (I2Mode == 1) {
                                 const std::int32_t corr = 3 * sum_a[r];
                                 g_acc[r] = g_acc[r] * 2 - corr;
                                 u_acc[r] = u_acc[r] * 2 - corr;
@@ -6904,7 +7092,7 @@ sycl::event submit_fused_swiglu_pc_dp4a_multi_dev(
     });
 }
 
-template <unsigned B, bool Odd = false>
+template <unsigned B, int I2Mode = 0>
 sycl::event submit_multiply_indirect_pc_dp4a_multi_dev(
     sycl::queue& queue, std::size_t outputs, std::size_t inputs,
     const XveMultiDownJob* jobs_dev, std::size_t job_count,
@@ -6913,6 +7101,7 @@ sycl::event submit_multiply_indirect_pc_dp4a_multi_dev(
     const std::vector<sycl::event>& deps) {
     static_assert(B == 2 || B == 4 || B == 8);
     constexpr std::size_t per_word = 32u / B;
+    constexpr bool is_vq4d = (B == 2 && I2Mode == 2);
     const std::size_t tiles = blocks(outputs, tile_n);
     const std::size_t k_pad = blocks(inputs, 32) * 32;
     const std::size_t k_words = k_pad / per_word;
@@ -6926,6 +7115,18 @@ sycl::event submit_multiply_indirect_pc_dp4a_multi_dev(
         handler.parallel_for(
             sycl::nd_range<2>({job_count, tile_wgs * tiles_per_wg}, {1, tiles_per_wg}),
             [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+                if constexpr (is_vq4d) {
+                    es::slm_init<1024u>();
+                    const std::uint32_t lid = static_cast<std::uint32_t>(item.get_local_id(1));
+                    constexpr std::uint32_t per_t = static_cast<std::uint32_t>(256u / tiles_per_wg);
+                    es::simd<std::uint32_t, per_t> chunk;
+                    #pragma unroll
+                    for (std::uint32_t i = 0; i < per_t; ++i) {
+                        chunk[i] = k_vq4d_lut[lid * per_t + i];
+                    }
+                    es::slm_block_store<std::uint32_t, per_t>(lid * per_t * 4u, chunk);
+                    es::barrier();
+                }
                 const std::size_t j = item.get_group(0);
                 const std::size_t nt = item.get_global_id(1);
                 if (nt >= tiles) return;
@@ -6945,7 +7146,32 @@ sycl::event submit_multiply_indirect_pc_dp4a_multi_dev(
                         sum_a[r] = 0;
                     }
 
-                    if constexpr (B == 2) {
+                    if constexpr (is_vq4d) {
+                        for (std::size_t ch = 0; ch < k_chunks; ++ch) {
+                            auto w64 = es::block_load<std::uint32_t, 64>(w_data + ch * 64u);
+                            es::simd<std::int32_t, 16> a16[R];
+                            #pragma unroll
+                            for (std::size_t r = 0; r < R; ++r) {
+                                const std::size_t in_r = job.in_slot[r];
+                                a16[r] = es::block_load<std::int32_t, 16>(
+                                    reinterpret_cast<const std::int32_t*>(mid_q_slots + in_r * inputs + ch * 64u));
+                            }
+                            #pragma unroll
+                            for (std::size_t w = 0; w < 4; ++w) {
+                                es::simd<std::uint32_t, 16> ww = w64.template select<16, 1>(w * 16u).read();
+                                #pragma unroll
+                                for (std::size_t p = 0; p < 4; ++p) {
+                                    es::simd<std::uint32_t, 16> w_off = ((ww >> (p * 8u)) & 0xFFu) * 4u;
+                                    es::simd<std::int32_t, 16> wp = es::slm_gather<std::int32_t, 16>(w_off);
+                                    #pragma unroll
+                                    for (std::size_t r = 0; r < R; ++r) {
+                                        acc[r] = es::dp4a<std::int32_t, std::int32_t, std::int32_t, std::int32_t, 16>(
+                                            acc[r], wp, es::simd<std::int32_t, 16>(static_cast<std::int32_t>(a16[r][w * 4u + p])));
+                                    }
+                                }
+                            }
+                        }
+                    } else if constexpr (B == 2) {
                         for (std::size_t ch = 0; ch < k_chunks; ++ch) {
                             auto w64 = es::block_load<std::uint32_t, 64>(w_data + ch * 64u);
                             std::int32_t ap[R][4][4];
@@ -6976,7 +7202,7 @@ sycl::event submit_multiply_indirect_pc_dp4a_multi_dev(
                         }
                         #pragma unroll
                         for (std::size_t r = 0; r < R; ++r) {
-                            if constexpr (Odd) {
+                            if constexpr (I2Mode == 1) {
                                 acc[r] = acc[r] * 2 - 3 * sum_a[r];
                             } else {
                                 acc[r] -= 2 * sum_a[r];
@@ -7264,14 +7490,14 @@ sycl::event fused_swiglu_pc_dp4a_multi_dev(
     const XveMultiSwigluJob* jobs_dev, std::size_t job_count,
     const std::int8_t* a_q_slots, const float* a_scale_slots,
     Activation* mid_bf_slots,
-    const std::vector<sycl::event>& deps, bool i2_odd) {
+    const std::vector<sycl::event>& deps, int i2_mode) {
     if (!job_count || !intermediate || !inputs || (inputs % 32) != 0 || !jobs_dev || !a_q_slots || !a_scale_slots || !mid_bf_slots) {
         throw std::invalid_argument("invalid fused_swiglu_pc_dp4a_multi_dev arguments");
     }
     if (bits == Bits::i2) {
-        return i2_odd
-            ? submit_fused_swiglu_pc_dp4a_multi_dev<2, 8, true>(queue, intermediate, inputs, jobs_dev, job_count, a_q_slots, a_scale_slots, mid_bf_slots, deps)
-            : submit_fused_swiglu_pc_dp4a_multi_dev<2, 8, false>(queue, intermediate, inputs, jobs_dev, job_count, a_q_slots, a_scale_slots, mid_bf_slots, deps);
+        if (i2_mode == 2) return submit_fused_swiglu_pc_dp4a_multi_dev<2, 8, 2>(queue, intermediate, inputs, jobs_dev, job_count, a_q_slots, a_scale_slots, mid_bf_slots, deps);
+        if (i2_mode == 1) return submit_fused_swiglu_pc_dp4a_multi_dev<2, 8, 1>(queue, intermediate, inputs, jobs_dev, job_count, a_q_slots, a_scale_slots, mid_bf_slots, deps);
+        return submit_fused_swiglu_pc_dp4a_multi_dev<2, 8, 0>(queue, intermediate, inputs, jobs_dev, job_count, a_q_slots, a_scale_slots, mid_bf_slots, deps);
     }
     if (bits == Bits::i4) return submit_fused_swiglu_pc_dp4a_multi_dev<4>(queue, intermediate, inputs, jobs_dev, job_count, a_q_slots, a_scale_slots, mid_bf_slots, deps);
     if (bits == Bits::i8) return submit_fused_swiglu_pc_dp4a_multi_dev<8>(queue, intermediate, inputs, jobs_dev, job_count, a_q_slots, a_scale_slots, mid_bf_slots, deps);
@@ -7283,14 +7509,14 @@ sycl::event multiply_indirect_pc_dp4a_multi_dev(
     const XveMultiDownJob* jobs_dev, std::size_t job_count,
     const std::int8_t* mid_q_slots, const float* mid_scale_slots,
     float* exp_out_base,
-    const std::vector<sycl::event>& deps, bool i2_odd) {
+    const std::vector<sycl::event>& deps, int i2_mode) {
     if (!job_count || !outputs || !inputs || (inputs % 32) != 0 || !jobs_dev || !mid_q_slots || !mid_scale_slots || !exp_out_base) {
         throw std::invalid_argument("invalid multiply_indirect_pc_dp4a_multi_dev arguments");
     }
     if (bits == Bits::i2) {
-        return i2_odd
-            ? submit_multiply_indirect_pc_dp4a_multi_dev<2, true>(queue, outputs, inputs, jobs_dev, job_count, mid_q_slots, mid_scale_slots, exp_out_base, deps)
-            : submit_multiply_indirect_pc_dp4a_multi_dev<2, false>(queue, outputs, inputs, jobs_dev, job_count, mid_q_slots, mid_scale_slots, exp_out_base, deps);
+        if (i2_mode == 2) return submit_multiply_indirect_pc_dp4a_multi_dev<2, 2>(queue, outputs, inputs, jobs_dev, job_count, mid_q_slots, mid_scale_slots, exp_out_base, deps);
+        if (i2_mode == 1) return submit_multiply_indirect_pc_dp4a_multi_dev<2, 1>(queue, outputs, inputs, jobs_dev, job_count, mid_q_slots, mid_scale_slots, exp_out_base, deps);
+        return submit_multiply_indirect_pc_dp4a_multi_dev<2, 0>(queue, outputs, inputs, jobs_dev, job_count, mid_q_slots, mid_scale_slots, exp_out_base, deps);
     }
     if (bits == Bits::i4) return submit_multiply_indirect_pc_dp4a_multi_dev<4>(queue, outputs, inputs, jobs_dev, job_count, mid_q_slots, mid_scale_slots, exp_out_base, deps);
     if (bits == Bits::i8) return submit_multiply_indirect_pc_dp4a_multi_dev<8>(queue, outputs, inputs, jobs_dev, job_count, mid_q_slots, mid_scale_slots, exp_out_base, deps);
