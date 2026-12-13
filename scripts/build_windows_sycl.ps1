@@ -1,6 +1,6 @@
 param(
     [string]$BuildDir = "build-sycl-win",
-    [string]$Devices = "bmg-g21,bmg-g31",
+    [string]$Devices = "bmg-g21,bmg-g31,lnl-m,arl-h",
     [switch]$NoAot
 )
 

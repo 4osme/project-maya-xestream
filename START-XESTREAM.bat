@@ -412,7 +412,7 @@ echo   XESTREAM_CONTEXT        Max context length ^(default: 65536^)
 echo   XESTREAM_PREFILL_BATCH  Prefill batch size ^(default: 2048^)
 echo   XESTREAM_EFFORT         Default reasoning_effort: xhigh^|high^|low^|off ^(default: high^)
 echo   XESTREAM_EXTRA_ARGS     Extra engine flags ^(default: --gpus 0 --mtp --mtp-quant w4 --mtp-steps 2^)
-echo   XESTREAM_BMG_DEVICES    AOT target list when building ^(default: bmg-g21,bmg-g31^)
+echo   XESTREAM_BMG_DEVICES    AOT target list when building ^(default: bmg-g21,bmg-g31,lnl-m,arl-h^)
 echo   ONEAPI_DEVICE_SELECTOR  SYCL device selector ^(default: level_zero:gpu^)
 echo.
 echo Examples:

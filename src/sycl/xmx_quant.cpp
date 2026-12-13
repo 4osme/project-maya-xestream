@@ -176,6 +176,12 @@ sycl::event submit_integer(sycl::queue& queue, std::size_t matrices, std::size_t
     const auto work_items = checked_product(n_tiles, sg_size);
     const auto m_tiles = blocks(rows, M);
     const auto padded = row_pad(rows);
+#ifdef MAYA_SYCL_NO_JOINT_MATRIX
+    (void)queue; (void)matrices; (void)outputs; (void)inputs; (void)a_base; (void)a_stride;
+    (void)weights; (void)c_base; (void)c_stride; (void)deps; (void)jobs; (void)prepared; (void)scales;
+    (void)groups; (void)n_tiles; (void)work_items; (void)m_tiles; (void)padded;
+    throw std::runtime_error("legacy joint_matrix integer path disabled for arl-h/Xe-LPG+ AOT builds; use --xmx-dot subbyte");
+#else
     return queue.submit([&](sycl::handler& handler) {
         handler.depends_on(deps);
         sycl::local_accessor<Storage, 1> slm(1, handler);
@@ -279,6 +285,7 @@ sycl::event submit_integer(sycl::queue& queue, std::size_t matrices, std::size_t
                 }
             });
     });
+#endif
 }
 
 template <int Words>
@@ -1220,6 +1227,11 @@ sycl::event submit(sycl::queue& queue, std::size_t matrices, std::size_t rows, s
         }
     }
 
+#ifdef MAYA_SYCL_NO_JOINT_MATRIX
+    (void)queue; (void)matrices; (void)rows; (void)outputs; (void)inputs; (void)a_base; (void)a_stride;
+    (void)weights; (void)c_base; (void)c_stride; (void)deps; (void)jobs;
+    throw std::runtime_error("legacy joint_matrix bf16 fallback disabled for arl-h/Xe-LPG+ AOT builds; use --xmx-dot subbyte");
+#else
     return queue.submit([&](sycl::handler& handler) {
         handler.depends_on(deps);
         sycl::local_accessor<TileStorage<M>, 1> slm(1, handler);
@@ -1310,6 +1322,7 @@ sycl::event submit(sycl::queue& queue, std::size_t matrices, std::size_t rows, s
                 }
             });
     });
+#endif
 }
 
 template <unsigned B>
