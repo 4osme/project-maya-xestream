@@ -201,8 +201,74 @@ struct ServeGenReq {
     std::int64_t think_end_also = -1;
     std::vector<std::uint32_t> stop_ids;
     bool cold = false;
+    std::string image_file;
     std::vector<std::uint32_t> ids;
 };
+
+bool encode_mmi1_vision(const std::string& path, maya::qwen4::Engine& engine,
+                        std::vector<float>& out_embeds, std::string& err) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        err = "failed to open GENI picture file: " + path;
+        return false;
+    }
+    char magic[4] = {};
+    std::int32_t count = 0;
+    if (!f.read(magic, 4) || std::memcmp(magic, "MMI1", 4) != 0 ||
+        !f.read(reinterpret_cast<char*>(&count), 4) || count < 0 || count > 4096) {
+        err = "invalid MMI1 picture file: " + path;
+        return false;
+    }
+    out_embeds.clear();
+    constexpr std::size_t ps = maya::qwen4::vision_patch_size;
+    constexpr std::size_t tp = maya::qwen4::vision_temporal_patch;
+    constexpr std::size_t ms = maya::qwen4::vision_spatial_merge;
+    constexpr std::size_t pdim = maya::qwen4::vision_patch_dim;
+    for (std::int32_t i = 0; i < count; ++i) {
+        std::int64_t start = 0;
+        std::int32_t width = 0, height = 0;
+        if (!f.read(reinterpret_cast<char*>(&start), 8) ||
+            !f.read(reinterpret_cast<char*>(&width), 4) ||
+            !f.read(reinterpret_cast<char*>(&height), 4) ||
+            width <= 0 || height <= 0 ||
+            (width % static_cast<std::int32_t>(ps * ms)) != 0 ||
+            (height % static_cast<std::int32_t>(ps * ms)) != 0) {
+            err = "invalid picture header in MMI1 file: " + path;
+            return false;
+        }
+        const std::size_t w = static_cast<std::size_t>(width);
+        const std::size_t h = static_cast<std::size_t>(height);
+        std::vector<std::uint8_t> rgb(h * w * 3);
+        if (!f.read(reinterpret_cast<char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()))) {
+            err = "truncated RGB data in MMI1 file: " + path;
+            return false;
+        }
+        const std::size_t grid_h = h / ps;
+        const std::size_t grid_w = w / ps;
+        std::vector<float> patches(grid_h * grid_w * pdim);
+        for (std::size_t gh = 0; gh < grid_h; ++gh) {
+            for (std::size_t gw = 0; gw < grid_w; ++gw) {
+                float* dst = patches.data() + (gh * grid_w + gw) * pdim;
+                for (std::size_t c = 0; c < 3; ++c) {
+                    for (std::size_t t = 0; t < tp; ++t) {
+                        for (std::size_t dy = 0; dy < ps; ++dy) {
+                            const std::size_t y = gh * ps + dy;
+                            const std::size_t base_x = gw * ps;
+                            float* row_dst = dst + ((c * tp + t) * ps + dy) * ps;
+                            for (std::size_t dx = 0; dx < ps; ++dx) {
+                                const std::uint8_t px = rgb[(y * w + base_x + dx) * 3 + c];
+                                row_dst[dx] = static_cast<float>(px) * (1.0f / 127.5f) - 1.0f;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        auto emb = engine.encode_vision(patches, 1, grid_h, grid_w);
+        out_embeds.insert(out_embeds.end(), emb.begin(), emb.end());
+    }
+    return true;
+}
 
 bool parse_serve_gen(std::string_view line, std::size_t context_limit, std::uint32_t vocab_size,
                      ServeGenReq& req, std::string& err, std::size_t& counted_ids) {
@@ -217,9 +283,13 @@ bool parse_serve_gen(std::string_view line, std::size_t context_limit, std::uint
         fields.push_back(line.substr(p, q - p));
         p = q;
     }
-    if (fields.size() < 3 || fields[0] != "GEN") {
-        err = "malformed GEN line: expected GEN <max_new> [key=value...] <ids>";
+    const bool geni = (!fields.empty() && fields[0] == "GENI");
+    if (fields.size() < (geni ? 4u : 3u) || (!geni && fields[0] != "GEN")) {
+        err = "malformed GEN/GENI line: expected GEN <max_new> [key=value...] <ids> or GENI <max_new> [key=value...] <file> <ids>";
         return false;
+    }
+    if (geni) {
+        req.image_file = std::string(fields[fields.size() - 2]);
     }
     // Parse IDs first so counted_ids is available even if max_new or a key fails.
     {
@@ -268,7 +338,8 @@ bool parse_serve_gen(std::string_view line, std::size_t context_limit, std::uint
         return false;
     }
     // Parse key=value pairs
-    for (std::size_t i = 2; i + 1 < fields.size(); ++i) {
+    const std::size_t kv_end = geni ? (fields.size() - 2) : (fields.size() - 1);
+    for (std::size_t i = 2; i < kv_end; ++i) {
         const auto eq = fields[i].find('=');
         if (eq == std::string_view::npos || eq == 0) {
             err = "expected key=value field, got: " + std::string(fields[i]);
@@ -769,7 +840,9 @@ int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
               << " spec=" << (engine.mtp_enabled() ? "mtp" : "off")
               << " mtp=" << (engine.mtp_enabled() ? 1 : 0)
               << " lookup=0"
-              << " vision=none"
+              << (engine.vision_enabled()
+                  ? " vision=qwen4moe vision_patch=16 vision_merge=2 vision_min_pixels=8192 vision_max_pixels=4194304 image_token=248056 image_start=248053 image_end=248054"
+                  : " vision=none")
               << " logit_bias=1"
               << " logprobs=20"
               << " eos=" << eos_csv.str() << '\n';
@@ -845,13 +918,7 @@ int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
             queue.pop_front();
         }
 
-        if (cmd.starts_with("GENI ")) {
-            std::cout << "ERR vision (GENI) is not enabled in --serve mode\n"
-                      << "DONE 0 0 0.0 0.0 cancel 0 0 0 0 0\n" << std::flush;
-            finish_gen_bookkeeping();
-            continue;
-        }
-        if (!cmd.starts_with("GEN ")) {
+        if (!cmd.starts_with("GEN ") && !cmd.starts_with("GENI ")) {
             std::cout << "ERR unsupported command\n" << std::flush;
             continue;
         }
@@ -866,9 +933,27 @@ int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
             continue;
         }
 
-        // Exact prefix reuse when live_tokens is a strict prefix of req.ids
+        std::vector<float> vision_embeds;
+        const bool has_vision = !req.image_file.empty();
+        if (has_vision) {
+            if (!engine.vision_enabled()) {
+                std::cout << "ERR vision sidecar is not loaded (omit --no-vision)\n"
+                          << "DONE 0 " << counted_ids << " 0.0 0.0 cancel 0 0 0 0 0\n" << std::flush;
+                finish_gen_bookkeeping();
+                continue;
+            }
+            std::string verr;
+            if (!encode_mmi1_vision(req.image_file, engine, vision_embeds, verr)) {
+                std::cout << "ERR " << verr << '\n'
+                          << "DONE 0 " << counted_ids << " 0.0 0.0 cancel 0 0 0 0 0\n" << std::flush;
+                finish_gen_bookkeeping();
+                continue;
+            }
+        }
+
+        // Exact prefix reuse when live_tokens is a strict prefix of req.ids (disabled for multimodal turns)
         std::size_t reused = 0;
-        if (!req.cold && !live_tokens.empty() && live_tokens.size() < req.ids.size() &&
+        if (!has_vision && !req.cold && !live_tokens.empty() && live_tokens.size() < req.ids.size() &&
             std::equal(live_tokens.begin(), live_tokens.end(), req.ids.begin())) {
             reused = live_tokens.size();
         } else {
@@ -881,6 +966,7 @@ int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
         std::vector<float> logits;
         bool cancelled = false;
         const std::size_t total_prompt = req.ids.size();
+        std::size_t vis_tok_offset = 0;
         for (std::size_t pos = reused; pos < total_prompt; pos += settings.prefill_batch) {
             if (stop_flag.load(std::memory_order_relaxed)) {
                 cancelled = true;
@@ -888,7 +974,31 @@ int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
             }
             const std::size_t take = std::min(settings.prefill_batch, total_prompt - pos);
             const bool is_last = (pos + take == total_prompt);
-            logits = engine.prefill(0, std::span(req.ids).subspan(pos, take), is_last);
+            auto chunk = std::span(req.ids).subspan(pos, take);
+            if (has_vision) {
+                std::size_t n_img = 0;
+                for (auto tid : chunk) {
+                    if (tid == maya::qwen4::image_token_id) ++n_img;
+                }
+                if (n_img > 0) {
+                    const std::size_t need = (vis_tok_offset + n_img) * maya::qwen4::hidden;
+                    if (need > vision_embeds.size()) {
+                        std::cout << "ERR vision embeddings count mismatch with image_pad tokens\n"
+                                  << "DONE 0 " << total_prompt << " 0.0 0.0 cancel 0 0 0 0 0\n" << std::flush;
+                        cancelled = true;
+                        break;
+                    }
+                    auto chunk_vis = std::span<const float>(
+                        vision_embeds.data() + vis_tok_offset * maya::qwen4::hidden,
+                        n_img * maya::qwen4::hidden);
+                    logits = engine.prefill_multimodal(0, chunk, chunk_vis, is_last);
+                    vis_tok_offset += n_img;
+                } else {
+                    logits = engine.prefill(0, chunk, is_last);
+                }
+            } else {
+                logits = engine.prefill(0, chunk, is_last);
+            }
             live_tokens.insert(live_tokens.end(), req.ids.begin() + pos, req.ids.begin() + pos + take);
             const std::size_t read_now = pos + take;
             const double pp_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_pp0).count();

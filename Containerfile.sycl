@@ -40,5 +40,9 @@ COPY CMakeLists.txt ./
 COPY cmake/sycl_backend.cmake cmake/
 COPY src/sycl/ src/sycl/
 RUN cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx -DMAYA_ENABLE_SYCL=ON \
-    && cmake --build build
-CMD ["/opt/maya/build/maya-xmx-smoke"]
+    && cmake --build build --target maya-qwen4-sycl -j 4
+# Lightweight Python runtime for Project Maya WebUI + OpenAI API server (serve/server.py)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      python3 python3-jinja2 python3-pil python3-numpy \
+    && rm -rf /var/lib/apt/lists/*
+CMD ["/opt/maya/build/maya-qwen4-sycl"]

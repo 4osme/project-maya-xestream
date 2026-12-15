@@ -2438,7 +2438,7 @@ struct Engine::Impl {
             bool pending_post = false;
             bool streams_in_bf16 = false;
             const bool allow_bf16_streams = (std::getenv("MAYA_NO_BF16_STREAMS") == nullptr);
-            const bool use_bf16_streams = allow_bf16_streams && (rows >= 64) && (lanes.size() == 1) && settings.fused_hc &&
+            const bool use_bf16_streams = allow_bf16_streams && (rows >= 64) && settings.fused_hc &&
                                           non_routed_hadamard && (lane.dot != xmx::Dot::bf16) &&
                                           (lane.hc_bf != nullptr);
             for (std::size_t l = begin; l < end; ++l) {

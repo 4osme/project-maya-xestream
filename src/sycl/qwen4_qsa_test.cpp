@@ -30,8 +30,8 @@ int main() try {
         q::QsaCache cache;
         cache.k_i8 = alloc.operator()<std::int8_t>(tokens * 2 * 256);
         cache.v_i8 = alloc.operator()<std::int8_t>(tokens * 2 * 256);
-        cache.k_scale = alloc.operator()<float>(tokens * 2);
-        cache.v_scale = alloc.operator()<float>(tokens * 2);
+        cache.k_scale = alloc.operator()<sycl::half>(tokens * 2);
+        cache.v_scale = alloc.operator()<sycl::half>(tokens * 2);
         for (std::size_t i = 0; i < rows * q::qsa_q_gate_width; ++i) query[i] = rand();
         for (std::size_t i = 0; i < tokens * 2 * 256; ++i) {
             cache.k_i8[i] = std::int8_t(rand() * 120);
@@ -144,9 +144,9 @@ int main() try {
         constexpr std::size_t max_blk = max_tok / q::qsa_block_tokens + 1;
         q::QsaCache cache{
             alloc.operator()<std::int8_t>(max_tok * q::qsa_kv_width),
-            alloc.operator()<float>(max_tok * q::qsa_kv_heads),
+            alloc.operator()<sycl::half>(max_tok * q::qsa_kv_heads),
             alloc.operator()<std::int8_t>(max_tok * q::qsa_kv_width),
-            alloc.operator()<float>(max_tok * q::qsa_kv_heads),
+            alloc.operator()<sycl::half>(max_tok * q::qsa_kv_heads),
             alloc.operator()<std::int8_t>(max_blk * q::qsa_idx_dim),
             alloc.operator()<float>(max_blk),
             nullptr,
