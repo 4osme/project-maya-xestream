@@ -67,6 +67,7 @@ Pack::Pack(const std::filesystem::path& root, Kind kind) {
     auto is_non_routed_pc = [](std::string_view name) {
         return name.ends_with(".attn.qkv") || name.ends_with(".attn.z") ||
                name.ends_with(".attn.a") || name.ends_with(".attn.b") ||
+               name.ends_with(".attn.q") || name.ends_with(".attn.g") ||
                name.ends_with(".attn.q_gate") || name.ends_with(".attn.k") ||
                name.ends_with(".attn.v") || name.ends_with(".attn.idx_qk") ||
                name.ends_with(".attn.o") || name.ends_with(".ff.g") ||

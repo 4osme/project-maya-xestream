@@ -144,3 +144,15 @@ target_link_libraries(maya_qwen4_engine PUBLIC maya_qwen4_ops)
 add_executable(maya-qwen4-sycl src/sycl/qwen4_main.cpp)
 maya_xmx_target(maya-qwen4-sycl)
 target_link_libraries(maya-qwen4-sycl PRIVATE maya_qwen4_engine)
+
+add_library(maya_muse_ops STATIC src/sycl/muse_ops.cpp)
+maya_xmx_target(maya_muse_ops)
+target_link_libraries(maya_muse_ops PUBLIC maya_xmx)
+
+add_library(maya_muse_engine STATIC src/sycl/muse_engine.cpp src/sycl/muse_engram.cpp src/sycl/ling_pack.cpp)
+maya_xmx_target(maya_muse_engine)
+target_link_libraries(maya_muse_engine PUBLIC maya_muse_ops)
+
+add_executable(maya-muse-sycl src/sycl/muse_main.cpp)
+maya_xmx_target(maya-muse-sycl)
+target_link_libraries(maya-muse-sycl PRIVATE maya_muse_engine)
