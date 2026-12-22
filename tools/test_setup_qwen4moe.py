@@ -20,6 +20,7 @@ on a fake install: no network, no GPU, no engine build.
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import io
 import json
@@ -30,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -45,6 +47,21 @@ from serve import mixed_gpus as MG  # noqa: E402
 
 REPO = "unsloth/Qwen4-35B-A3B-GGUF"
 REV = "85a51187d937d87d799be9a10fa30732ee31432c"
+ISTA_REPO = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
+ISTA_REV = "59927ab1c064e8e822557d052bc92023ec7e26c3"
+SIDE_REPO = "peasantsmith/Qwen4-35B-A3B-Maya-GGUF"
+SIDE_REV = "19701451adf39f4bdb364b020d4141dd9adc4d33"
+DRAFTER_REV = "2" * 40
+NEW_MTP_FILE = "mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf"
+NEW_MTP = f"MTP/{NEW_MTP_FILE}"
+NEW_MTP_SIZE = 2006805984
+NEW_MTP_SHA = "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"
+ISTA_PARTS = {
+    "GSQ-RCO-IQ2_S": (13386391840,),
+    "GSQ-RCO-Q2_K_XL": (14462927136,),
+    "GSQ-RCO-IQ3_XXS": (15537914144,),
+    "GSQ-RCO-IQ3_S": (16613949728,),
+}
 # the repo at REV: each quant's parts (bytes), its last part its engram table; the engram/, MTP/ and vision files
 PARTS = {
     "UD-IQ1_S": (9752076384, 11520258240), "UD-IQ1_M": (10825818208, 11520258240),
@@ -84,23 +101,31 @@ def fake_engine(path: Path, backends: str = "cpu cuda") -> Path:
 
 
 def part_names(name: str) -> list:
+    if name in ISTA_PARTS:
+        return [f"Qwen4-35B-A3B-{name}-00001-of-00002.gguf"]
     n = len(PARTS[name])
     return [f"{name}/Qwen4-35B-A3B-{name}-{i:05d}-of-{n:05d}.gguf" for i in range(1, n + 1)]
 
 
-def real_manifest() -> dict:
+def real_manifest(drafter_rev: str = DRAFTER_REV) -> dict:
     """The download manifest of the repo at REV, as tools/qwen4/download.json pins it (the sizes real, the sha256
-    made up): "files" by their path in the repo."""
-    files = {}
+    made up): "files" by their path in the repo, plus the updated MTP drafter in Maya's repo."""
+    files, sources = {}, {}
     for name, sizes in PARTS.items():
         for path, size in zip(part_names(name), sizes):
             files[path] = [size, fake_sha(path)]
+    for name, sizes in ISTA_PARTS.items():
+        for path, size in zip(part_names(name), sizes):
+            files[path] = [size, fake_sha(path)]
+            sources[path] = {"repo": ISTA_REPO, "revision": ISTA_REV, "folder": ""}
     for t, size in ENGRAM.items():
         path = f"engram/Qwen4-35B-A3B-engram-{t}.gguf_file"
         files[path] = [size, fake_sha(path)]
     for path, size in EXTRA.items():
         files[path] = [size, fake_sha(path)]
-    return {"repo": REPO, "revision": REV, "license": "Apache-2.0", "files": files}
+    return {"repo": REPO, "revision": REV, "license": "Apache-2.0", "files": files, "sources": sources,
+            "mtp_drafter": {"repo": SIDE_REPO, "revision": drafter_rev, "folder": "MTP",
+                            "files": {NEW_MTP_FILE: [NEW_MTP_SIZE, NEW_MTP_SHA]}}}
 
 
 # ---------------------------------------------------------------------------------------------------- tiny GGUFs
@@ -184,9 +209,13 @@ class Names(TempDir):
     def test_every_quant_resolves_to_its_files(self):
         man = real_manifest()
         self.assertTrue(Q4S.published(man))
-        self.assertEqual(Q4S.listed(man), list(Q4S.OFFERED))
-        self.assertEqual(len(Q4S.OFFERED), 22)
-        for name in Q4S.OFFERED:
+        self.assertEqual(Q4S.DEFAULT_MTP, "q8")
+        self.assertEqual(Q4S.OFFERED[0], "FITQ-4.0bpw")
+        self.assertEqual(len(Q4S.OFFERED), 27)
+        gguf = [n for n in Q4S.OFFERED if n not in Q4S.FITQ_QUANTS]
+        self.assertEqual(Q4S.listed(man), gguf)
+        self.assertEqual(len(gguf), 26)
+        for name in gguf:
             key = name.lower()
             with self.subTest(quant=name):
                 a = args(model=f"qwen4-{key}")
@@ -200,13 +229,68 @@ class Names(TempDir):
                 self.assertEqual([w.hub for w in parts], part_names(name))
                 self.assertEqual(p["first"], self.root / part_names(name)[0])
                 self.assertEqual(p["bundled"], Q4S.BUNDLED_TABLE[name])
-                self.assertEqual(parts[-1].pin.size, ENGRAM[Q4S.BUNDLED_TABLE[name]])   # (its last part: the table)
                 self.assertEqual(p["mmproj"].hub, "mmproj-F16.gguf")             # (plan D9: F16 by default)
-                self.assertIsNone(p["mtp"])                                      # (plan D8: the built-in block)
-                self.assertAlmostEqual(Q4S.main_gb(man, name), sum(PARTS[name][:-1]) / 1e9)
-                self.assertEqual(Q4S.need_bytes(p), sum(PARTS[name]) + EXTRA["mmproj-F16.gguf"])
-                self.assertEqual({w.pin.repo for w in p["wants"]}, {REPO})
-                self.assertEqual({w.pin.revision for w in p["wants"]}, {REV})
+                self.assertEqual(p["mtp"].hub, NEW_MTP)
+                self.assertEqual((p["mtp"].pin.repo, p["mtp"].pin.revision, p["mtp"].pin.size, p["mtp"].pin.sha256),
+                                 (SIDE_REPO, DRAFTER_REV, NEW_MTP_SIZE, NEW_MTP_SHA))
+                p_bi = Q4S.plan(man, key, self.root, mtp="builtin", engine_flags=ALL_FLAGS)
+                self.assertIsNone(p_bi["mtp"])
+                if name in ISTA_PARTS:
+                    self.assertEqual(p["table_type"], "Q8_0")
+                    self.assertEqual(p["table"].hub, "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file")
+                    self.assertIsNone(p["skipped"])
+                    self.assertAlmostEqual(Q4S.main_gb(man, name), ISTA_PARTS[name][0] / 1e9)
+                    self.assertAlmostEqual(Q4S.download_gb(man, name), (ISTA_PARTS[name][0] + ENGRAM["Q8_0"]) / 1e9)
+                    self.assertEqual(Q4S.need_bytes(p),
+                                     ISTA_PARTS[name][0] + ENGRAM["Q8_0"] + NEW_MTP_SIZE + EXTRA["mmproj-F16.gguf"])
+                    self.assertEqual(parts[0].pin.repo, ISTA_REPO)
+                    self.assertEqual(parts[0].pin.revision, ISTA_REV)
+                else:
+                    self.assertEqual(parts[-1].pin.size, ENGRAM[Q4S.BUNDLED_TABLE[name]])   # (its last part: the table)
+                    self.assertAlmostEqual(Q4S.main_gb(man, name), sum(PARTS[name][:-1]) / 1e9)
+                    self.assertEqual(Q4S.need_bytes(p), sum(PARTS[name]) + NEW_MTP_SIZE + EXTRA["mmproj-F16.gguf"])
+                    self.assertEqual({w.pin.repo for w in p["wants"]}, {REPO, SIDE_REPO})
+                    self.assertEqual({w.pin.repo for w in p_bi["wants"]}, {REPO})
+                    self.assertEqual({w.pin.revision for w in p_bi["wants"]}, {REV})
+
+    @PICTURES
+    def test_ista_gsq_rco_uses_mayas_side_engram_and_refuses_own(self):
+        man = Q4S.load_manifest()
+        p = Q4S.plan(man, "gsq-rco-iq2_s", self.root, engine_flags=ALL_FLAGS)
+        self.assertEqual(p["name"], "GSQ-RCO-IQ2_S")
+        self.assertEqual(p["table_type"], "Q8_0")
+        self.assertEqual(p["table"].pin.repo, SIDE_REPO)
+        self.assertEqual(p["table"].pin.revision, SIDE_REV)
+        self.assertEqual(p["mmproj"].pin.repo, SIDE_REPO)
+        part = [w for w in p["wants"] if w.role == "part"][0]
+        self.assertEqual((part.pin.repo, part.pin.revision), (ISTA_REPO, ISTA_REV))
+        gs = Q4S.groups(p, "test")
+        if Q4S.mtp_drafter_pending(man):
+            self.assertIsNone(p["mtp"])                                 # (placeholder revision: does not fetch old MTP)
+            self.assertTrue(any("placeholder" in n.lower() for n in p["notes"]), p["notes"])
+            self.assertEqual(len(gs), 3)                                # (ISTA root, Maya engram/, Maya mmproj)
+        else:
+            self.assertEqual(p["mtp"].hub, NEW_MTP)
+            self.assertEqual(p["mtp"].pin.repo, SIDE_REPO)
+            self.assertEqual(len(gs), 4)                                # (ISTA root, Maya engram/, Maya MTP/, Maya mmproj)
+        # once mtp_drafter is pinned to a real HF commit SHA, ISTA quants get the updated Q8_0 drafter from Maya's repo
+        pinned_man = copy.deepcopy(man)
+        pinned_man["mtp_drafter"]["revision"] = DRAFTER_REV
+        pp = Q4S.plan(pinned_man, "gsq-rco-iq2_s", self.root, engine_flags=ALL_FLAGS)
+        self.assertEqual(pp["mtp"].hub, NEW_MTP)
+        self.assertEqual((pp["mtp"].pin.repo, pp["mtp"].pin.revision), (SIDE_REPO, DRAFTER_REV))
+        self.assertEqual(len(Q4S.groups(pp, "test")), 4)
+        self.assertEqual(gs[0][2]["repo"], ISTA_REPO)
+        self.assertEqual(gs[0][2]["folder"], "")
+        self.assertEqual(gs[1][2]["repo"], SIDE_REPO)
+        self.assertEqual(gs[1][2]["folder"], "engram")
+        with self.assertRaises(Q4S.Refused):
+            Q4S.plan(man, "gsq-rco-iq2_s", self.root, table="own", engine_flags=ALL_FLAGS)
+        with self.assertRaises(Q4S.Refused):
+            Q4S.plan(man, "gsq-rco-iq2_s", self.root, engine_flags=frozenset())
+        p_iq4 = Q4S.plan(man, "gsq-rco-iq2_s", self.root, table="IQ4_NL", engine_flags=ALL_FLAGS)
+        self.assertEqual(p_iq4["table"].hub, "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file")
+        self.assertEqual(p_iq4["table"].pin.repo, SIDE_REPO)
 
     def test_the_names_maya_takes(self):
         for text in ("qwen4-ud-q4_k_xl", "Qwen4-35B-A3B-UD-Q4_K_XL", "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL",
@@ -214,6 +298,12 @@ class Names(TempDir):
             a = args(model=text)
             self.assertIsNone(maya.model_option(a), text)
             self.assertEqual((a.model, a.qwen4moe_quant), (maya.QWEN4, "ud-q4_k_xl"), text)
+        for text in ("qwen4-gsq-rco-iq2_s", "Qwen4-35B-A3B-GSQ-RCO-IQ2_S",
+                     "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:GSQ-RCO-IQ2_S",
+                     "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:IQ2_S"):
+            a = args(model=text)
+            self.assertIsNone(maya.model_option(a), text)
+            self.assertEqual((a.model, a.qwen4moe_quant), (maya.QWEN4, "gsq-rco-iq2_s"), text)
         a = args(model="qwen4")                                 # (the model alone: its files then asked)
         self.assertIsNone(maya.model_option(a))
         self.assertEqual((a.model, a.qwen4moe_quant), (maya.QWEN4, None))
@@ -221,7 +311,7 @@ class Names(TempDir):
         self.assertIsNone(maya.model_option(a))
         self.assertEqual(a.qwen4moe_quant, "ud-q4_k_xl")
         self.assertEqual(maya.choose_family(a, {}), "qwen4moe")
-        self.assertIn("not one of unsloth's", maya.model_option(args(qwen4moe_quant="UD-Q9")))
+        self.assertIn("not a known", maya.model_option(args(qwen4moe_quant="UD-Q9")))
         self.assertIn("--qwen4moe-quant says",
                       maya.model_option(args(model="qwen4-bf16", qwen4moe_quant="UD-Q4_K_XL")))
         self.assertIn("qwen4 = Qwen4-35B-A3B", maya.model_option(args(model="no-such-model")))
@@ -258,7 +348,8 @@ class Names(TempDir):
         self.assertIn("maya-qwen4moe", maya.ENGINE_PROCESSES)
         self.assertEqual(maya.exe_for_target("maya-qwen4moe").name,
                          "maya-qwen4moe.exe" if maya.WIN else "maya-qwen4moe")
-        self.assertNotIn("qwen4moe", maya.ABLATE_DIRECTIONS)    # (the engine has no --ablate)
+        self.assertEqual(maya.ABLATE_DIRECTIONS["qwen4moe"],     # (its refusal direction: Maya's own repo)
+                         ("Qwen4-35B-A3B", "peasantsmith/Qwen4-35B-A3B-Maya-GGUF"))
         cfg = {"exe": str(maya.exe_for_target("maya-qwen4moe")), "installer": {"family": "qwen4moe"}}
         self.assertEqual(maya.config_family(cfg), "qwen4moe")
         self.assertEqual(maya.bench_exe(cfg), maya.exe_for_target("maya-qwen4moe"))
@@ -308,12 +399,10 @@ class Suggestion(unittest.TestCase):
         s = lambda vrams, ram, kv="q8", **kw: Q4S.suggested(self.man, vrams, ram, kv=kv, **kw)   # noqa: E731
         self.assertEqual(s([32.0], 64), "UD-Q5_K_XL")               # one V100 32 GB: a size up on the smaller cache
         self.assertEqual(s([32.0], 64, kv="f16"), "UD-Q4_K_XL")     # D7's starting point with the F16 cache
-        # (two and three V100s: the GPU backend of the engine build runs one device, so the fit counts one card -
-        #  engine_cards - and the same quant as one card is suggested; a second card does not make a bigger one
-        #  resident, it takes the experts that do not fit the card in RAM, which the picker says)
-        self.assertEqual(s([32.0, 32.0], 128), "UD-Q5_K_XL")
-        self.assertEqual(s([32.0] * 3, 192), "UD-Q5_K_XL")          # (BF16: by name only)
-        self.assertEqual(s([32.0, 32.0], 128, kv="f16"), "UD-Q4_K_XL")
+        # (two and three V100s: layer split across all selected cards, so larger quants fit resident)
+        self.assertEqual(s([32.0, 32.0], 128), "UD-Q8_K_XL")
+        self.assertEqual(s([32.0] * 3, 192), "UD-Q8_K_XL")          # (BF16: by name only)
+        self.assertEqual(s([32.0, 32.0], 128, kv="f16"), "UD-Q8_K_XL")
         self.assertEqual(s([180.0], 12, unified=True, ram_total_gb=192), "UD-Q8_K_XL")   # 192 GB of unified memory
         self.assertEqual(s([12.0], 64), "UD-Q4_K_XL")               # Arc B580 12 GB + 64 GB RAM: experts in RAM
         self.assertEqual(s([24.0], 64), "UD-Q4_K_XL")               # (a 24 GB card: part of the experts in RAM)
@@ -338,7 +427,7 @@ class Suggestion(unittest.TestCase):
         with mock.patch.object(maya, "choose", pick):
             key = maya.qwen4_choose_quant(args(), {}, self.man, [32.0], 64, 32768)
         self.assertEqual(key, "ud-q5_k_xl")                       # (the Q8_0 cache: one size up)
-        self.assertEqual(len(rows), 22)
+        self.assertEqual(len(rows), 26)
         self.assertEqual([r[0] for r in rows if r[1] == "suggested"], ["Qwen4-35B-A3B · UD-Q5_K_XL"])
         prev = {"installer": {"family": "qwen4moe", "qwen4moe_quant": "ud-q2_k_xl"}, "exe": "maya-qwen4moe"}
         with mock.patch.object(maya, "choose", lambda q, i, o, d, y, *x: d):   # (the one set up before: the default)
@@ -361,9 +450,9 @@ class Suggestion(unittest.TestCase):
         self.assertIn("runs on the GPU at 32K", one["UD-Q4_K_XL"])  # (its main file fits the card)
         self.assertIn("runs on the GPU at 32K", one["UD-Q6_K_XL"])
         self.assertIn("runs on the GPU + RAM at 32K", one["UD-Q8_K_XL"])   # (the experts VRAM leaves over, in RAM)
-        two = rows_for([32.0, 32.0], 128)                          # two V100s: the fit counts one card (engine_cards)
+        two = rows_for([32.0, 32.0], 128)                          # two V100s: layer split across both cards
         self.assertIn("runs on the GPU at 32K", two["UD-Q6_K_XL"])
-        self.assertIn("runs on the GPU + RAM at 32K", two["UD-Q8_K_XL"])   # (40.5 GB: the experts over the card in RAM)
+        self.assertIn("runs on the GPU at 32K", two["UD-Q8_K_XL"])   # (40.5 GB: fits resident across two 32 GB cards)
         apu = rows_for([118.0], 128, apu=True, total=128.0)        # an APU with 128 GB: one pool
         self.assertIn("runs in unified memory at 32K", apu["UD-Q8_K_XL"])
         cpu = rows_for([], 64)                                     # no GPU at all: the CPU computes it
@@ -386,11 +475,10 @@ class Suggestion(unittest.TestCase):
         self.assertEqual(big["mode"], "drive")                     # (113 GB: the rest is read from the drive)
         self.assertGreater(big["ssd_gb"], 0)
         self.assertTrue(big["runs"])                               # (never refused as too big)
-        # (#1559: two cards are one card for the fit: the GPU backend plans one device, so a 40.5 GB quant is not
-        #  resident on two 32 GB cards either - its experts over one card's room go to RAM)
+        # (multi-GPU layer split: two 32 GB cards hold 40.5 GB UD-Q8_K_XL resident across both cards)
         both = v("UD-Q8_K_XL", [32.0, 32.0], 128, ram_total_gb=128)
-        self.assertEqual(both["mode"], "gpu+ram")
-        self.assertEqual(Q4S.engine_cards([16.0, 16.0]), [16.0])
+        self.assertEqual(both["mode"], "gpu")
+        self.assertEqual(Q4S.engine_cards([16.0, 16.0]), [16.0, 16.0])
         apu = v("UD-Q8_K_XL", [118.0], 128, unified=True, ram_total_gb=128)
         self.assertEqual(apu["mode"], "unified")                   # (an APU: one pool of 128 GB, one copy)
         cpu = v("UD-Q4_K_XL", [], 64, ram_total_gb=64)
@@ -403,43 +491,80 @@ class Suggestion(unittest.TestCase):
 
 # ---------------------------------------------------------------------------------------------------- the backends
 class TwoCardsSixteen(TempDir):
-    """#1559: a PC of two 16 GB cards (Linux, an RTX 4070 Ti SUPER 16 GB + a Tesla V100 16 GB, 64 GB of RAM), UD-Q5_K_S
-    at a 64K context on the Q8 cache.  The GPU backend of the engine build plans and computes on one device
-    (src/qwen4moe/q4_dev_backend.cpp), so the fit counts 16 GB of card, not 32: Q5_K_S is not resident there - 121 of
-    its 256 experts a layer stay on the card and the rest go to RAM - and the setup's line says what the engine maps
-    (the main file and its engram table, 41.3 GB) beside the one card.  Before the fix the planner's two-card layer
-    split read as "resident"; the engine then put everything on one card and died out of memory at its start."""
+    """Multi-GPU layer split (#1559, #1595): two 16 GB cards hold UD-Q5_K_S resident via layer split, and two 12 GB
+    cards (RTX 3060, #1595) split UD-Q4_K_XL across both cards (resident at 32K, nearly all experts resident at 128K).
+    Setup picks multi-GPU automatically when a named quant does not fit one card, and single-GPU when it does."""
 
     man = real_manifest()
 
-    def test_the_fit_counts_one_card_not_the_sum(self):
+    def test_the_fit_uses_all_cards(self):
         v = Q4S.fit_verdict("UD-Q5_K_S", [16.0, 16.0], 64.0, 65536, "q8", ram_total_gb=64.0)
-        self.assertEqual(v["mode"], "gpu+ram")
-        self.assertEqual(Q4S.engine_cards([16.0, 16.0]), [16.0])
+        self.assertEqual(v["mode"], "gpu")
+        self.assertEqual(Q4S.engine_cards([16.0, 16.0]), [16.0, 16.0])
         plan = v["plan"]
-        self.assertEqual([g["index"] for g in plan["gpus"]], [0])          # (the one card the engine computes on)
-        self.assertLessEqual(plan["gpus"][0]["used"], 16 * 2 ** 30)         # (never above the card's 16 GiB)
-        self.assertGreater(plan["gpus"][0]["experts"], 0)                   # (what the card holds, on it)
-        self.assertLess(plan["gpus"][0]["experts_per_layer"], 256)
-        self.assertGreater(plan["ram"]["experts"], 0)                       # (the rest of the experts, in RAM)
-        # (the engine's log maps the main file and its engram table: 38.41 GiB, not the main file's 25.9 GB)
+        self.assertEqual([g["index"] for g in plan["gpus"]], [0, 1])       # (both cards carry layers)
+        for g in plan["gpus"]:
+            self.assertLessEqual(g["used"], 16 * 2 ** 30)                  # (never above each card's 16 GiB)
+            self.assertGreater(g["experts"], 0)
         self.assertAlmostEqual(Q4S.main_gb(self.man, "UD-Q5_K_S"), 25.9, places=1)
         self.assertAlmostEqual(Q4S.download_gb(self.man, "UD-Q5_K_S"), 41.3, places=1)
 
-    def test_a_quant_that_fits_the_card_stays_resident(self):
-        # (the fix takes nothing away where the engine really is resident: UD-IQ1_S is 9.1 GB of main file)
-        v = Q4S.fit_verdict("UD-IQ1_S", [16.0, 16.0], 64.0, 65536, "q8", ram_total_gb=64.0)
-        self.assertEqual(v["mode"], "gpu")
-        self.assertEqual(len(v["plan"]["gpus"]), 1)
+    def test_two_12gb_cards_issue_1595(self):
+        # (#1595: 2x RTX 3060 12 GB + 32 GB RAM with UD-Q4_K_XL at 128K: 1 card overflows even RAM to drive,
+        #  while 2 cards split the layers and keep almost every expert in VRAM with no drive reads)
+        v1 = Q4S.fit_verdict("UD-Q4_K_XL", [12.0], 32.0, 131072, "q8", ram_total_gb=32.0)
+        v2 = Q4S.fit_verdict("UD-Q4_K_XL", [12.0, 12.0], 32.0, 131072, "q8", ram_total_gb=32.0)
+        self.assertIn(v1["mode"], ("gpu+ram", "drive"))
+        self.assertIn(v2["mode"], ("gpu", "gpu+ram"))
+        self.assertEqual(len(v2["plan"]["gpus"]), 2)
+        vram_1 = sum(g["experts"] for g in v1["plan"]["gpus"])
+        vram_2 = sum(g["experts"] for g in v2["plan"]["gpus"])
+        self.assertGreater(vram_2, vram_1 * 2)
 
-    def test_the_config_names_the_pcs_own_gpus(self):
-        two = {"backend": "cuda", "gpus": [{"index": 1, "vram_gb": 16.0}, {"index": 2, "vram_gb": 16.0}]}
+    def test_choose_gpus_auto_splits_when_quant_does_not_fit_one_card(self):
+        # (#1595: 2x 12 GB + UD-Q4_K_XL -> automatically recommends both cards)
+        two12 = [{"index": 0, "name": "RTX 3060", "vram_gb": 12.0, "arch": 86},
+                 {"index": 1, "name": "RTX 3060", "vram_gb": 12.0, "arch": 86}]
+        two32 = [{"index": 0, "name": "V100", "vram_gb": 32.0, "arch": 70},
+                 {"index": 1, "name": "V100", "vram_gb": 32.0, "arch": 70}]
+        with mock.patch.object(maya, "mem_gb", return_value=(32.0, 28.0)):
+            picked = maya.choose_gpus(args(yes=True, qwen4moe_quant="ud-q4_k_xl", context=131072),
+                                      two12, min_cc=70, family="qwen4moe")
+            self.assertEqual([g["index"] for g in picked], [0, 1])
+        # (small quant that fits 1 card resident on 2x 32 GB -> recommends 1 card)
+        with mock.patch.object(maya, "mem_gb", return_value=(128.0, 120.0)):
+            picked1 = maya.choose_gpus(args(yes=True, qwen4moe_quant="ud-iq1_s", context=32768),
+                                       two32, min_cc=70, family="qwen4moe")
+            self.assertEqual([g["index"] for g in picked1], [0])
+            # (big quant that does not fit 1x 32 GB -> recommends both cards)
+            picked2 = maya.choose_gpus(args(yes=True, qwen4moe_quant="ud-q8_k_xl", context=32768),
+                                       two32, min_cc=70, family="qwen4moe")
+            self.assertEqual([g["index"] for g in picked2], [0, 1])
+
+    def test_the_config_names_visible_ordinals_for_cuda_and_hip(self):
+        # (serve/server.py sets CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES to the config's physical gpu list, so the
+        #  engine opens visible ordinals 0..N-1; SYCL keeps physical ids because no *_VISIBLE_DEVICES is set)
         self.assertEqual(Q4S.engine_args(Path("/m/a.gguf"), 65536, "q8", [1, 2], "auto", Path("/c.txt"),
-                                         backend="cuda"),                   # (the ids, not 0,1 of a count)
+                                         backend="cuda"),
                          ["--serve", "--model", "/m/a.gguf", "--max-context", "65536", "--kv", "q8",
-                          "--backend", "cuda", "--gpus", "1,2", "--drafting", "auto", "--cal-file", "/c.txt"])
+                          "--backend", "cuda", "--gpus", "0,1", "--drafting", "auto", "--cal-file", "/c.txt"])
+        self.assertEqual(Q4S.engine_args(Path("/m/a.gguf"), 65536, "q8", [1, 2], "auto", Path("/c.txt"),
+                                         backend="hip")[9:11],
+                         ["--gpus", "0,1"])
+        self.assertEqual(Q4S.engine_args(Path("/m/a.gguf"), 65536, "q8", [1, 2], "auto", Path("/c.txt"),
+                                         backend="sycl")[9:11],
+                         ["--gpus", "1,2"])
         self.assertEqual(Q4S.engine_args(Path("/m/a.gguf"), 65536, "q8", 2, "auto", Path("/c.txt"), backend="cuda")[9:11],
-                         ["--gpus", "0,1"])                                     # (a count still means 0..N-1)
+                         ["--gpus", "0,1"])
+
+    def test_server_engine_args_remaps_legacy_gpus_and_adds_layer_split(self):
+        import serve.server as srv
+        cfg = {"exe": "build/maya-qwen4moe", "backend": "cuda", "gpu": [1, 2],
+               "args": ["--serve", "--model", "/m/a.gguf", "--backend", "cuda", "--gpus", "1,2"]}
+        out = srv.engine_args(cfg)
+        self.assertEqual(out[out.index("--gpus") + 1], "0,1")
+        self.assertIn("--layer-split", out)
+        self.assertEqual(out[out.index("--layer-split") + 1], "auto")
 
 
 # ---------------------------------------------------------------------------------------------------- the backends
@@ -485,7 +610,7 @@ class Backends(TempDir):
         self.assertIn("no GPU", Q4S.cpu_note(None))
 
     def test_a_pc_with_no_usable_gpu_is_a_cpu_pc(self):
-        # (check_pc for Qwen4: a PC with no NVIDIA card, or none V100-or-newer, is not refused - the CPU computes it)
+        # (check_pc for Qwen4: a PC with no NVIDIA card, or none Pascal-or-newer, is not refused - the CPU computes it)
         said_out = []
         a = args()
         with mock.patch.object(maya.S, "gpus", return_value=[]), \
@@ -493,17 +618,26 @@ class Backends(TempDir):
             pc = maya.check_pc(a, "qwen4moe")
         self.assertEqual((pc["backend"], pc["gpus"]), ("cpu", []))
         self.assertTrue(any("computes on this PC's CPU" in w for w in said_out), said_out)
-        with mock.patch.object(maya.S, "gpus", return_value=[{"index": 0, "arch": "61", "vram_gb": 12.0,
-                                                              "name": "GeForce GTX 1080 Ti"}]), \
+        with mock.patch.object(maya.S, "gpus", return_value=[{"index": 0, "arch": "52", "vram_gb": 12.0,
+                                                              "name": "Tesla M40"}]), \
                 mock.patch.object(maya, "warn", said_out.append):
             pc = maya.check_pc(a, "qwen4moe")
         self.assertEqual(pc["backend"], "cpu")
-        self.assertTrue(any("older than compute capability 7.0" in w for w in said_out), said_out)
+        self.assertTrue(any("older than compute capability 6.0" in w for w in said_out), said_out)
         # (every other family is refused there, as before)
         with mock.patch.object(maya.S, "gpus", return_value=[]):
             got, out = said(maya.check_pc, args(), "qwen")
         self.assertIsInstance(got, SystemExit)
         self.assertIn("no NVIDIA GPU found", out)
+
+    def test_pascal_only_qwen4_uses_cuda_while_mixed_keeps_volta_floor(self):
+        # (#1685: Pascal-only PCs get min_cc=60 and CUDA; mixed sm_70+ + Pascal rigs stay at min_cc=70)
+        p5200 = [{"index": 0, "arch": "61", "vram_gb": 16.0, "name": "Quadro P5200"}]
+        mixed = [{"index": 0, "arch": "70", "vram_gb": 32.0, "name": "Tesla V100"},
+                 {"index": 1, "arch": "61", "vram_gb": 2.0, "name": "Quadro P400"}]
+        self.assertEqual(maya.qwen4_min_cc(p5200), 60)
+        self.assertEqual(maya.qwen4_min_cc(mixed), 70)
+        self.assertEqual(maya.qwen4_min_cc([]), 60)
 
 
 # ---------------------------------------------------------------------------------------------------- options
@@ -629,8 +763,9 @@ class Options(TempDir):
         p = Q4S.plan(self.man, "ud-q4_k_xl", self.root, table="Q8_0", engine_flags=ALL_FLAGS)
         self.assertEqual(p["table"].hub, "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file")
         self.assertEqual(p["skipped"].hub, part_names("UD-Q4_K_XL")[1])   # (its own table: not downloaded)
-        self.assertEqual([w.role for w in p["wants"]], ["part", "table", "mmproj"])
-        self.assertEqual(Q4S.need_bytes(p), PARTS["UD-Q4_K_XL"][0] + ENGRAM["Q8_0"] + EXTRA["mmproj-F16.gguf"])
+        self.assertEqual([w.role for w in p["wants"]], ["part", "table", "mtp", "mmproj"])
+        self.assertEqual(Q4S.need_bytes(p),
+                         PARTS["UD-Q4_K_XL"][0] + ENGRAM["Q8_0"] + NEW_MTP_SIZE + EXTRA["mmproj-F16.gguf"])
         mf = Q4S.model_files({"args": Q4S.engine_args(p["first"], 32768, "f16", 1, "auto", self.root / "c.txt",
                                                        table=p["table"].local)})
         self.assertEqual(mf, [p["first"], p["table"].local])        # (part 2 is not opened: the table stands in)
@@ -645,7 +780,7 @@ class Options(TempDir):
     @PICTURES
     def test_the_mtp_file_and_the_pictures(self):
         p = Q4S.plan(self.man, "ud-q4_k_xl", self.root, mtp="q8", vision="F32", engine_flags=ALL_FLAGS)
-        self.assertEqual(p["mtp"].hub, "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf")
+        self.assertEqual(p["mtp"].hub, NEW_MTP)
         self.assertEqual(p["mmproj"].hub, "mmproj-F32.gguf")
         for kw, word in ((dict(drafting="off"), "drafting is off"), (dict(backend="intel"), "Intel"),
                          (dict(engine_flags=frozenset()), "--mtp")):
@@ -676,7 +811,7 @@ class Options(TempDir):
         self.assertEqual(files, [first])
         self.assertEqual(m["files"], {first.name: PARTS["UD-Q4_K_XL"][0]})
         self.assertEqual(m["sha256"], {first.name: fake_sha(part_names("UD-Q4_K_XL")[0])})
-        rest = ENGRAM["Q8_0"] + EXTRA["MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"] + EXTRA["mmproj-F16.gguf"]
+        rest = ENGRAM["Q8_0"] + NEW_MTP_SIZE + EXTRA["mmproj-F16.gguf"]
         self.assertAlmostEqual(m["also_gb"], rest / 1e9)            # (its disk check covers the whole download)
         self.assertEqual(Q4S.need_bytes(p), PARTS["UD-Q4_K_XL"][0] - 10 + rest)
         self.assertEqual(Q4S.disk_shortfall(p, 10 ** 13), 0.0)
@@ -695,6 +830,11 @@ class Options(TempDir):
 # vision files from there. The fake listing below has small sizes: a test writes the files.
 SIDE_REPO = "peasantsmith/Qwen4-35B-A3B-Maya-GGUF"
 SIDE_REV = "19701451adf39f4bdb364b020d4141dd9adc4d33"
+DRAFTER_REV = "2" * 40
+NEW_MTP_FILE = "mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf"
+NEW_MTP = f"MTP/{NEW_MTP_FILE}"
+NEW_MTP_SIZE = 2006805984
+NEW_MTP_SHA = "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"
 SIDE_FILES = ("engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file", "engram/Qwen4-35B-A3B-engram-Q5_1.gguf_file",
               "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file", "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
               "mmproj-BF16.gguf", "mmproj-F16.gguf")
@@ -704,13 +844,14 @@ SIZES = {PARTS14[0]: 100, PARTS14[1]: 200, PARTSBF[0]: 101, PARTSBF[1]: 102, PAR
          "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file": 300,
          "engram/Qwen4-35B-A3B-engram-Q5_1.gguf_file": 400, "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file": 500,
          "engram/Qwen4-35B-A3B-engram-BF16.gguf_file": 600, "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf": 700,
+         NEW_MTP: 750,
          "mmproj-F16.gguf": 800, "mmproj-BF16.gguf": 900, "mmproj-F32.gguf": 1000}
 
 
-def side_manifest(side_rev: str = SIDE_REV, side: bool = True) -> dict:
+def side_manifest(side_rev: str = SIDE_REV, side: bool = True, drafter_rev: str | None = DRAFTER_REV) -> dict:
     """The repo's layout with files a test can write (its own sizes and sha256), and Maya's copy ("side") of the six
-    side files it holds; side=False: the manifest alone, as a tree without "side" reads."""
-    files = {p: [n, fake_sha(p)] for p, n in SIZES.items()}
+    side files it holds plus the updated MTP drafter; side=False: the manifest alone, as a tree without "side" reads."""
+    files = {p: [n, fake_sha(p)] for p, n in SIZES.items() if p != NEW_MTP}
     eng = {p.rpartition("/")[2]: v for p, v in files.items() if p.startswith("engram/")}
     man = {"repo": REPO, "revision": REV, "files": files,
            "quants": {"UD-Q4_K_XL": {"folder": "UD-Q4_K_XL",
@@ -723,6 +864,9 @@ def side_manifest(side_rev: str = SIDE_REV, side: bool = True) -> dict:
                                               "mmproj-F32.gguf": files["mmproj-F32.gguf"]}}}
     if side:
         man["side"] = {"repo": SIDE_REPO, "revision": side_rev, "files": {p: files[p] for p in SIDE_FILES}}
+    if drafter_rev is not None:
+        man["mtp_drafter"] = {"repo": SIDE_REPO, "revision": drafter_rev, "folder": "MTP",
+                              "files": {NEW_MTP_FILE: [SIZES[NEW_MTP], fake_sha(NEW_MTP)]}}
     return man
 
 
@@ -749,24 +893,28 @@ class SideSources(TempDir):
         self.assertEqual((p["table"].pin.repo, p["table"].pin.revision), (SIDE_REPO, SIDE_REV))
         self.assertEqual(p["table"].local, self.root / p["table"].hub)
         self.assertEqual(p["skipped"].hub, PARTS14[1])                    # (its own table part: not downloaded)
-        self.assertEqual([w.role for w in p["wants"]], ["part", "table", "mmproj"])
+        self.assertEqual([w.role for w in p["wants"]], ["part", "table", "mtp", "mmproj"])
         self.assertEqual([w.hub for w in p["wants"] if w.role == "part"], [PARTS14[0]])
         self.assertEqual(p["wants"][0].pin.repo, REPO)                    # (the weights: unsloth)
         self.assertEqual(p["wants"][0].pin.revision, REV)
+        self.assertEqual((p["mtp"].hub, p["mtp"].pin.repo, p["mtp"].pin.revision), (NEW_MTP, SIDE_REPO, DRAFTER_REV))
         self.assertEqual(p["mmproj"].pin.repo, SIDE_REPO)                 # (the vision file: Maya's copy)
-        self.assertEqual(Q4S.need_bytes(p), SIZES[PARTS14[0]] + SIZES[p["table"].hub] + SIZES["mmproj-F16.gguf"])
-        # one download an offer: the weights' folder of the repo, then the engram/ folder of Maya's
+        self.assertEqual(Q4S.need_bytes(p),
+                         SIZES[PARTS14[0]] + SIZES[p["table"].hub] + SIZES[NEW_MTP] + SIZES["mmproj-F16.gguf"])
+        # one download an offer: the weights' folder of the repo, then Maya's engram/, MTP/ and mmproj
         gs = Q4S.groups(p, "about")
         self.assertEqual([(g[0], g[2]["repo"], g[2]["revision"], g[2]["folder"]) for g in gs],
                          [(self.root / "UD-Q4_K_XL", REPO, REV, "UD-Q4_K_XL"),
                           (self.root / "engram", SIDE_REPO, SIDE_REV, "engram"),
+                          (self.root / "MTP", SIDE_REPO, DRAFTER_REV, "MTP"),
                           (self.root, SIDE_REPO, SIDE_REV, "")])
-        # the config's command line: the table as --ple, and the engine opens part 1 and the table only
+        # the config's command line: the table as --ple, the updated drafter as --mtp
         cfg = {"args": Q4S.engine_args(p["first"], 32768, "f16", 1, "auto", self.root / "c.txt",
-                                       table=p["table"].local)}
+                                       table=p["table"].local, mtp=p["mtp"].local)}
         self.assertEqual(cfg["args"].count("--ple"), 1)
         self.assertEqual(cfg["args"][cfg["args"].index("--ple") + 1], str(p["table"].local))
-        self.assertEqual(Q4S.model_files(cfg), [p["first"], p["table"].local])
+        self.assertEqual(cfg["args"][cfg["args"].index("--mtp") + 1], str(p["mtp"].local))
+        self.assertEqual(Q4S.model_files(cfg), [p["first"], p["table"].local, p["mtp"].local])
 
     @PICTURES
     def test_an_install_with_the_unsloth_part_downloads_nothing(self):
@@ -778,15 +926,17 @@ class SideSources(TempDir):
         self.assertIsNone(p["table"])
         self.assertIsNone(p["table_type"])
         self.assertIsNone(p["skipped"])
-        self.assertEqual([w.role for w in p["wants"]], ["part", "part", "mmproj"])
-        self.assertEqual([w.hub for w in Q4S.missing(p)], ["mmproj-F16.gguf"])   # (no new table, no part again)
-        self.assertEqual(Q4S.need_bytes(p), SIZES["mmproj-F16.gguf"])
+        self.assertEqual([w.role for w in p["wants"]], ["part", "part", "mtp", "mmproj"])
+        self.assertEqual([w.hub for w in Q4S.missing(p)], [NEW_MTP, "mmproj-F16.gguf"])   # (adds updated MTP, keeps main)
+        self.assertEqual(Q4S.need_bytes(p), SIZES[NEW_MTP] + SIZES["mmproj-F16.gguf"])
+        self.assertEqual([w.role for w in Q4S.plan(self.man, "ud-q4_k_xl", self.root, mtp="builtin",
+                                                   engine_flags=ALL_FLAGS)["wants"]], ["part", "part", "mmproj"])
         # a part still downloading (shorter than its size) is not an install: the table comes from Maya's repo, and the
         # rest of the part is not asked for (it is the table, which the engram file stands in for)
         self.write(self.root, PARTS14[1], SIZES[PARTS14[1]] - 1)
         q = Q4S.plan(self.man, "ud-q4_k_xl", self.root, engine_flags=ALL_FLAGS)
         self.assertEqual(q["table_type"], "IQ4_NL")
-        self.assertEqual(Q4S.need_bytes(q), SIZES[SIDE_FILES[0]] + SIZES["mmproj-F16.gguf"])
+        self.assertEqual(Q4S.need_bytes(q), SIZES[SIDE_FILES[0]] + SIZES[NEW_MTP] + SIZES["mmproj-F16.gguf"])
         # that part is a file the engine would open beside part 1 and fail on (it is truncated): the setup removes
         # it, while a whole install's part is kept
         stale = Q4S.stale_part(q)
@@ -824,15 +974,80 @@ class SideSources(TempDir):
                          ["mmproj"].pin.repo, SIDE_REPO)
         self.assertEqual(Q4S.plan(self.man, "ud-q4_k_xl", self.root, vision="F32", engine_flags=ALL_FLAGS)
                          ["mmproj"].pin.repo, REPO)
-        # the MTP file, when it is asked for, is Maya's copy
-        self.assertEqual(Q4S.plan(self.man, "ud-q4_k_xl", self.root, mtp="q8", engine_flags=ALL_FLAGS)
-                         ["mtp"].pin.repo, SIDE_REPO)
+        # the MTP file, by default, is the updated one from Maya's copy; builtin opts out
+        mtp_p = Q4S.plan(self.man, "ud-q4_k_xl", self.root, mtp="q8", engine_flags=ALL_FLAGS)
+        self.assertEqual((mtp_p["mtp"].hub, mtp_p["mtp"].pin.repo, mtp_p["mtp"].pin.revision),
+                         (NEW_MTP, SIDE_REPO, DRAFTER_REV))
+        self.assertIsNone(Q4S.plan(self.man, "ud-q4_k_xl", self.root, mtp="builtin", engine_flags=ALL_FLAGS)["mtp"])
+        # a PLACEHOLDER revision for mtp_drafter is not followed and never silently falls back to the old Q8_0 file
+        pending = Q4S.plan(side_manifest(drafter_rev="PLACEHOLDER"), "ud-q4_k_xl", self.root,
+                           engine_flags=ALL_FLAGS)
+        self.assertIsNone(pending["mtp"])
+        self.assertTrue(any("placeholder" in n.lower() for n in pending["notes"]), pending["notes"])
+
+    @PICTURES
+    def test_split_quant_skip_note_and_n_part_resume(self):
+        # 2-part quant paired with Maya's standalone engram table: part 2 is skipped AND notes say why
+        p2 = Q4S.plan(self.man, "ud-q4_k_xl", self.root, engine_flags=ALL_FLAGS)
+        self.assertEqual(p2["skipped"].hub, PARTS14[1])
+        self.assertTrue(any("part 2 of 2" in n and "--ple" in n and p2["table"].local.name in n
+                            for n in p2["notes"]), p2["notes"])
+
+        # 3-part quant (N=3) with standalone engram table: parts 1 & 2 are kept, part 3 is skipped with note
+        p3 = Q4S.plan(self.man, "bf16", self.root, table="Q8_0", mtp="builtin", vision="off",
+                      engine_flags=ALL_FLAGS)
+        self.assertEqual([w.hub for w in p3["wants"] if w.role == "part"], PARTSBF[:2])
+        self.assertEqual(p3["skipped"].hub, PARTSBF[2])
+        self.assertTrue(any("part 3 of 3" in n and "--ple" in n and p3["table"].local.name in n
+                            for n in p3["notes"]), p3["notes"])
+
+        # 3-part quant with table="own": all N=3 parts are wanted, nothing skipped
+        p3_own = Q4S.plan(self.man, "bf16", self.root, table="own", mtp="builtin", vision="off",
+                          engine_flags=ALL_FLAGS)
+        self.assertEqual([w.hub for w in p3_own["wants"] if w.role == "part"], PARTSBF)
+        self.assertIsNone(p3_own["skipped"])
+
+        # Resume after part 1 is already whole on disk:
+        self.write(self.root, PARTSBF[0])
+        # (a) with standalone table: only part 2 and the engram table are missing
+        self.assertEqual([w.hub for w in Q4S.missing(p3)],
+                         [PARTSBF[1], "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"])
+        gs3 = Q4S.groups(p3, "about")
+        self.assertEqual([g[0] for g in gs3], [self.root / "BF16", self.root / "engram"])
+        self.assertEqual(Q4S.need_bytes(p3), SIZES[PARTSBF[1]] + SIZES["engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"])
+        # (b) with table="own": parts 2 and 3 are missing; part 1 is kept
+        self.assertEqual([w.hub for w in Q4S.missing(p3_own)], PARTSBF[1:])
+        self.assertEqual(Q4S.need_bytes(p3_own), SIZES[PARTSBF[1]] + SIZES[PARTSBF[2]])
+
+    def test_preflight_before_build_includes_ple_flag(self):
+        seen = []
+
+        def fake_preflight(a, what, folder, files, m):
+            seen.append((what, folder, [f.name for f in files], m["repo"]))
+            return True
+
+        opts = {"table": None, "mtp": "builtin", "vision": "off", "drafting": "auto"}
+        a = args(yes=False, download_model=False)
+        with unittest.mock.patch.object(maya, "check_build_disk_space"), \
+             unittest.mock.patch.object(maya, "preflight_download", side_effect=fake_preflight):
+            self.assertTrue(maya.preflight_qwen4_before_build(a, self.man, "ud-q4_k_xl", self.root, opts, "cuda"))
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0][2], [Path(PARTS14[0]).name])            # (part 1 only; part 2 skipped)
+        self.assertEqual(seen[1][0], "the engram table")
+        self.assertEqual(seen[1][3], SIDE_REPO)
+        # ISTA GSQ-RCO (separate table) must not raise Refused during preflight
+        seen.clear()
+        with unittest.mock.patch.object(maya, "check_build_disk_space"), \
+             unittest.mock.patch.object(maya, "preflight_download", side_effect=fake_preflight):
+            self.assertTrue(maya.preflight_qwen4_before_build(a, Q4S.load_manifest(), "gsq-rco-iq2_s",
+                                                              self.root, opts, "cuda"))
+        self.assertEqual([s[0] for s in seen][1:], ["the engram table"])
 
 
 # ---------------------------------------------------------------------------------------------------- the config
 class Config(TempDir):
     def write(self, a, key="ud-q4_k_xl", pc=None, files=None, drafting="auto", ctx=32768, options=None,
-              build="cpu cuda"):
+              build="cpu cuda", kv="f16"):
         """write_config_qwen4moe on a fake install.  build: what the stand-in engine answers to --backends ("" = no
         engine built yet: the setup reads ENGINE_BACKENDS)."""
         repo = self.root / "repo"
@@ -848,7 +1063,7 @@ class Config(TempDir):
         with mock.patch.object(maya, "ROOT", repo), mock.patch.object(maya, "QWEN4_EXE", exe), \
                 mock.patch.object(maya, "write_run_script", lambda p, port: p.with_name("run-" + p.stem + ".sh")), \
                 mock.patch.object(maya, "hip_reserve_mib", return_value=1536):
-            path, _ = said(maya.write_config_qwen4moe, a, pc, {"lib_dirs": ["/cuda/lib64"]}, first, tok, ctx, "f16",
+            path, _ = said(maya.write_config_qwen4moe, a, pc, {"lib_dirs": ["/cuda/lib64"]}, first, tok, ctx, kv,
                            drafting, self.root / "models", d, {}, key, options,
                            files or {"table": None, "mtp": None, "mmproj": None})
         return path, json.loads(path.read_text(encoding="utf-8"))
@@ -901,8 +1116,9 @@ class Config(TempDir):
         self.assertEqual(cfg["gpu"], [2])                                        # (the GPUs stay: the page's fit)
         intel = {"backend": "intel", "gpus": [{"index": 0, "vram_gb": 12.0}]}
         _, cfg = self.write(args(), pc=intel, drafting="off", build="cpu")       # (no --backend sycl in the program)
-        for k, v in maya.INTEL_RUNTIME_ENV.items():
-            self.assertEqual(cfg["env"][k], v)
+        self.assertEqual(cfg["env"]["SYCL_CACHE_PERSISTENT"], "1")
+        self.assertEqual(cfg["env"]["ZES_ENABLE_SYSMAN"], "1")
+        self.assertNotIn("ONEAPI_DEVICE_SELECTOR", cfg["env"])
         self.assertNotIn("--backend", cfg["args"])
         self.assertEqual(cfg["args"][cfg["args"].index("--drafting") + 1], "off")
         with mock.patch.object(Q4S, "ENGINE_BACKENDS", ("cpu", "sycl")):         # (once the SYCL path is in the program)
@@ -928,6 +1144,52 @@ class Config(TempDir):
             self.assertEqual(ar[ar.index(flag) + 1], str(files[role]))
         self.assertEqual(cfg["installer"]["engram"], "Q8_0")
         self.assertEqual(Q4S.model_files(cfg)[1:], [files["table"], files["mtp"], files["mmproj"]])
+
+    def test_regenerate_custom_cache(self):
+        path, cfg = self.write(args(), build="")
+        profile = ["-k", "kvarn6", "--v", "kvarn4", "--kv-tail-tokens", "256", "--kv-kvarn-iters", "8",
+                   "--kv-streaming", "on", "--kv-resident", "4096", "--kv-prefetch", "off",
+                   "--kv-host-dma", "off", "--kv-host-register", "off"]
+        i = cfg["args"].index("--kv")
+        cfg["args"][i:i + 2] = profile
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        self.assertEqual(Q4S.kv_in_args(["--kv", "kvarn5"]), Q4S.DEFAULT_KV)
+        self.assertEqual(Q4S.kv_in_args(["--kv", "q4"]), Q4S.DEFAULT_KV)
+        self.assertEqual(Q4S.custom_kv_args(["--kv", "q4"]), ["--kv", "q4"])
+        self.assertEqual(Q4S.custom_kv_args(["--kv", "q8", "--kv-streaming", "off", "--kv-resident", "4096"]), [])
+        self.assertEqual(Q4S.custom_kv_args(["--kv-streaming", "off"]), [])
+        self.assertEqual(Q4S.kv_in_args(["--kv", "f16", "--kv-streaming", "off"]), "f16")
+        _, kept = self.write(args(), ctx=65536, build="")
+        self.assertEqual(kept["args"][i:i + len(profile)], profile)
+        self.assertNotIn("--kv", kept["args"])
+        _, reset = self.write(args(qwen4moe_kv="f16"), build="")
+        self.assertEqual(reset["args"][i:i + 2], ["--kv", "f16"])
+        self.assertFalse(Q4S.custom_kv_args(reset["args"]))
+
+        # --kv q4 alias is preserved as a custom profile without crashing kv_of().
+        q4_cfg = dict(reset, args=list(reset["args"]))
+        q4_cfg["args"][q4_cfg["args"].index("--kv") + 1] = "q4"
+        path.write_text(json.dumps(q4_cfg), encoding="utf-8")
+        _, q4_kept = self.write(args(), ctx=65536, build="")
+        self.assertEqual(q4_kept["args"][q4_kept["args"].index("--kv") + 1], "q4")
+
+        # Legacy --kv-streaming off (without --kv) must not drop the setup's --kv q8.
+        legacy_cfg = dict(reset, args=[x for idx, x in enumerate(reset["args"])
+                                       if idx not in (reset["args"].index("--kv"), reset["args"].index("--kv") + 1)]
+                          + ["--kv-streaming", "off", "--kv-resident", "4096"])
+        path.write_text(json.dumps(legacy_cfg), encoding="utf-8")
+        _, legacy_kept = self.write(args(), ctx=65536, kv="q8", build="")
+        self.assertEqual(legacy_kept["args"][legacy_kept["args"].index("--kv") + 1], "q8")
+        self.assertNotIn("--kv-streaming", legacy_kept["args"])
+
+        # Modifier-only custom KV flags (e.g. --kv-tail 128 without --kv) must keep --kv q8 intact.
+        tail_cfg = dict(reset, args=[x for idx, x in enumerate(reset["args"])
+                                     if idx not in (reset["args"].index("--kv"), reset["args"].index("--kv") + 1)]
+                        + ["--kv-tail", "128"])
+        path.write_text(json.dumps(tail_cfg), encoding="utf-8")
+        _, tail_kept = self.write(args(), ctx=65536, kv="q8", build="")
+        self.assertEqual(tail_kept["args"][tail_kept["args"].index("--kv") + 1], "q8")
+        self.assertEqual(tail_kept["args"][tail_kept["args"].index("--kv-tail") + 1], "128")
 
     def test_a_setup_again_keeps_the_users_choices(self):
         path, c1 = self.write(args(port=8099))
@@ -1238,7 +1500,8 @@ class IntelAndMixed(TempDir):
         self.assertTrue(maya.intel_runs(args(backend="intel"), "qwen4moe"))
         self.assertIn("Qwen4-35B-A3B", maya.INTEL_MODELS_ONLY)
         seen = []
-        with mock.patch.object(maya, "check_intel_pc", lambda a, glm=False: seen.append(glm) or {"backend": "intel"}):
+        with mock.patch.object(maya, "check_intel_pc",
+                               lambda a, glm=False, **kw: seen.append(glm) or {"backend": "intel"}):
             maya.check_pc(args(backend="intel"), "qwen4moe")
         self.assertEqual(seen, [True])                                # (the RAM said, not judged: the fit line does)
         got, out = said(maya.check_pc, args(backend="intel"), "minimax")
@@ -1251,19 +1514,56 @@ class IntelAndMixed(TempDir):
         self.assertEqual(got, "set up")
         q4.assert_called_once()
 
+    def test_intel_cards_for_the_multi_gpu_families(self):
+        cards = [{"index": 0, "name": "Intel Arc (Battlemage, e223)", "vram_gb": 32.0, "device": 0xE223,
+                  "family": "Battlemage", "discrete": True, "driver": "", "vendor": "intel"},
+                 {"index": 1, "name": "Intel Arc (Battlemage, e223)", "vram_gb": 32.0, "device": 0xE223,
+                  "family": "Battlemage", "discrete": True, "driver": "", "vendor": "intel"}]
+
+        def check(a, family):
+            with mock.patch.object(maya.S, "intel_gpus", return_value=cards), \
+                    mock.patch.object(maya.S, "intel_verdict", return_value=(cards, None)), \
+                    mock.patch.object(maya, "mem_gb", return_value=(448.0, 424.0)), \
+                    mock.patch.object(maya.S, "find_oneapi", return_value={
+                        "root": "/opt/intel/oneapi", "setvars": "s", "compiler": "icpx", "lib_dirs": []}), \
+                    mock.patch.object(maya, "select_build_backend"):
+                return maya.check_intel_pc(a, glm=True, family=family)
+
+        # Qwen4-35B-A3B and NemoChonk: every usable card by default, and --gpu / --gpus pick cards
+        self.assertEqual([g["index"] for g in check(args(backend="intel"), "qwen4moe")["gpus"]], [0, 1])
+        self.assertEqual([g["index"] for g in check(args(backend="intel"), "nemochonk")["gpus"]], [0, 1])
+        self.assertEqual([g["index"] for g in check(args(backend="intel", gpus="1"), "qwen4moe")["gpus"]], [1])
+        self.assertEqual([g["index"] for g in check(args(backend="intel", gpu=1), "nemochonk")["gpus"]], [1])
+        # DeepSeek-V4.1-Flash: every usable card by default (its layer split), --gpus picks cards
+        self.assertEqual([g["index"] for g in check(args(backend="intel"), "deepseek")["gpus"]], [0, 1])
+        self.assertEqual([g["index"] for g in check(args(backend="intel", gpus="0,1"), "deepseek")["gpus"]], [0, 1])
+        # one GPU still for the engines that run one, and --gpus there is refused
+        self.assertEqual([g["index"] for g in check(args(backend="intel"), "glm")["gpus"]], [0])
+        got, out = said(check, args(backend="intel", gpus="0,1"), "glm")
+        self.assertIsInstance(got, SystemExit)
+        self.assertIn("one GPU", out)
+        # a number that is not a card of this PC is refused in words
+        got, out = said(check, args(backend="intel", gpus="0,5"), "qwen4moe")
+        self.assertIsInstance(got, SystemExit)
+        self.assertIn("not a set of the cards", out)
+
     def test_the_intel_picker(self):
         rows = []
 
         def pick(question, intro, opts, default, yes, *x):
             rows[:] = opts
-            return len(opts) - 1
-        with mock.patch.object(maya, "choose", pick), mock.patch.object(maya, "intel_glm_cfg", return_value=False):
+            if any(o[0] == "Qwen4-35B-A3B" for o in opts):
+                return 0
+            return next(i for i, o in enumerate(opts) if o[0] == maya.INTEL_GLM_SHOWN)
+        with mock.patch.object(maya, "choose", pick), mock.patch.object(maya, "intel_glm_cfg", return_value=False), \
+                mock.patch.object(maya, "qwen4_fitq_runs_here", return_value=True), \
+                mock.patch.object(maya.S, "is_wsl", return_value=False):
             self.assertEqual(maya.choose_intel_model(args(backend="intel"), {}), maya.QWEN4)
-            self.assertEqual(len(rows), 3)                            # (Qwen4-35B-A3B computes on Intel now)
-            self.assertEqual(rows[-1][0], "Qwen4-35B-A3B")
+            self.assertEqual(len(rows), 5)                            # (Qwen4-35B-A3B first on Intel with FITQ live;
+            self.assertEqual(rows[0][0], "Qwen4-35B-A3B")             #  NemoChonk and DeepSeek Maya-XS last)
             with mock.patch.object(Q4S, "ENGINE_BACKENDS", ("cpu", "hip")):
                 self.assertEqual(maya.choose_intel_model(args(backend="intel"), {}), maya.INTEL_GLM_QUANT)
-                self.assertEqual(len(rows), 2)                        # (a build without the SYCL kernels: not offered)
+                self.assertEqual(len(rows), 4)                        # (a build without the SYCL kernels: not offered)
 
     def test_two_gpus_not_yet(self):
         exe = self.root / "build-hip" / "maya-qwen4moe"
@@ -1311,8 +1611,14 @@ class FakeInstall(TempDir):
         self.man = {"repo": REPO, "revision": REV, "license": "Apache-2.0", "files": files}
         self.d = d
 
-    def run_setup(self, a, flags=frozenset({Q4S.MMPROJ_FLAG}), offer=None, pc=None, build="cpu cuda"):
+    def run_setup(self, a, flags=frozenset({Q4S.MMPROJ_FLAG}), offer=None, pc=None, build="cpu cuda", direction=None,
+                  prev=None):
         repo = self.root / "repo"
+        fetched = self.fetched = []
+
+        def fetch(key, models):                             # (the refusal direction: no download in a test)
+            fetched.append((key, models))
+            return direction
         repo.mkdir(exist_ok=True)
         exe = repo / "build" / "maya-qwen4moe"
         built = []
@@ -1338,9 +1644,41 @@ class FakeInstall(TempDir):
                 mock.patch.object(maya, "qwen4_tokenizer_step", tokenizer), \
                 mock.patch.object(maya, "write_run_script", lambda p, port: p.with_name("run-" + p.stem + ".sh")), \
                 mock.patch.object(maya, "offer_download", offer or mock.Mock(side_effect=AssertionError("download"))), \
-                mock.patch.object(maya, "rotational", return_value=False):
-            got, out = said(maya.set_up_qwen4moe, a, {})
+                mock.patch.object(maya, "rotational", return_value=False), \
+                mock.patch.object(maya, "fetch_ablate_direction", fetch):
+            got, out = said(maya.set_up_qwen4moe, a, prev or {})
         return got, out, built
+
+    def test_the_refusal_direction(self):
+        """Step 8 ends with the model's refusal direction (maya.ablate_step): loaded, off by default; without one in
+        the repo the config has none."""
+        got, out, _ = self.run_setup(args(models_dir=str(self.models)))
+        self.assertEqual(self.fetched, [("qwen4moe", self.models.resolve())])
+        cfg = json.loads(got.read_text(encoding="utf-8"))
+        self.assertNotIn("ablate", cfg)
+        self.assertNotIn("--ablate", cfg["args"])
+        self.assertEqual(cfg["installer"]["ablate"], "none")       # (a setup again tries again)
+        sys.path.insert(0, str(Path(maya.__file__).resolve().parent / "tools"))
+        import ablate_fit as AF
+        (self.models / "refusal-directions").mkdir(parents=True, exist_ok=True)
+        f = AF.write_direction(self.models / "refusal-directions" / "Qwen4-35B-A3B-refusal-direction.gguf",
+                               [1.0] * 16, "Qwen4-35B-A3B", "UD-Q4_K_XL", 20, 1.5)
+        got, out, _ = self.run_setup(args(models_dir=str(self.models)), direction=f)
+        cfg = json.loads(got.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["ablate"], {"file": str(f), "model": "Qwen4-35B-A3B", "fitted_on": "UD-Q4_K_XL"})
+        ar = cfg["args"]
+        self.assertEqual((ar[ar.index("--ablate") + 1], ar[ar.index("--ablate-default") + 1]), (str(f), "off"))
+        self.assertEqual(cfg["installer"]["ablate"], "loaded")
+        got, out, _ = self.run_setup(args(models_dir=str(self.models), ablation="off"), direction=f)
+        self.assertNotIn("--ablate", json.loads(got.read_text(encoding="utf-8"))["args"])   # (--ablation off)
+
+    def test_a_gguf_of_ones_own_gets_the_direction_only_at_the_models_size(self):
+        self.assertEqual(maya.qwen4_hidden(self.first), None)         # (the stand-in has no embedding_length)
+        own = write_gguf(self.root / "own" / "own.gguf", [("general.architecture", "qwen4exp"),
+                                                          ("qwen4exp.embedding_length", 2048)], ["blk.0.hc_attn_norm.weight"])
+        self.assertEqual(maya.qwen4_hidden(own), 2048)
+        self.assertIsNone(maya.qwen4_hidden(self.root / "missing.gguf"))
+        self.assertEqual(maya.QWEN4_HIDDEN, 2048)
 
     def test_the_whole_setup(self):
         got, out, built = self.run_setup(args(models_dir=str(self.models)))
@@ -1358,8 +1696,92 @@ class FakeInstall(TempDir):
         self.assertEqual(ar[ar.index("--backend") + 1], "cuda")
         self.assertEqual(ar[ar.index("--kv") + 1], "q8")
         self.assertEqual((cfg["backend"], cfg["gpu"]), ("cuda", [0]))
-        self.assertIn("fit: resident", out)
+        self.assertEqual(cfg["installer"]["mtp"], "q8")                  # (DEFAULT_MTP: updated Q8_0 drafter by default)
+
+    def test_default_updated_mtp_and_builtin_opt_out(self):
+        """Setup defaults to q8 (updated drafter) for every quant; passes --mtp once engine supports it; builtin opts out."""
+        mtp_file = self.d / NEW_MTP
+        mtp_file.parent.mkdir(parents=True, exist_ok=True)
+        mtp_file.write_bytes(b"m" * 32)
+        self.man["mtp_drafter"] = {
+            "repo": SIDE_REPO, "revision": DRAFTER_REV, "folder": "MTP",
+            "files": {NEW_MTP_FILE: [32, hashlib.sha256(b"m" * 32).hexdigest()]},
+        }
+        got, _, _ = self.run_setup(args(models_dir=str(self.models)),
+                                   flags=frozenset({Q4S.MMPROJ_FLAG, Q4S.MTP_FLAG}))
+        cfg = json.loads(got.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["installer"]["mtp"], "q8")
+        self.assertEqual(cfg["args"][cfg["args"].index("--mtp") + 1], str(mtp_file))
+        got_bi, out_bi, _ = self.run_setup(args(models_dir=str(self.models), qwen4moe_mtp="builtin"),
+                                           flags=frozenset({Q4S.MMPROJ_FLAG, Q4S.MTP_FLAG}))
+        cfg_bi = json.loads(got_bi.read_text(encoding="utf-8"))
+        self.assertEqual(cfg_bi["installer"]["mtp"], "builtin")
+        self.assertTrue(cfg_bi["installer"].get("mtp_explicit"))
+        self.assertNotIn("--mtp", cfg_bi["args"])
+        self.assertIn("fit: resident", out_bi)
         self.assertTrue((self.d / "UD-Q4_K_XL" / maya.VERIFIED).is_file())   # (every file's sha256 checked)
+
+    def test_existing_install_upgrades_to_updated_mtp_and_respects_builtin_opt_out(self):
+        """A pre-v1.2.6 config (installer.mtp='builtin' without mtp_explicit) upgrades to the updated Q8_0 drafter
+        without re-downloading model shards on re-setup or start; explicit --qwen4moe-mtp builtin stays builtin."""
+        mtp_file = self.d / NEW_MTP
+        mtp_bytes = b"u" * 32
+        self.man["mtp_drafter"] = {
+            "repo": SIDE_REPO, "revision": DRAFTER_REV, "folder": "MTP",
+            "files": {NEW_MTP_FILE: [len(mtp_bytes), hashlib.sha256(mtp_bytes).hexdigest()]},
+        }
+        # 1) Pre-v1.2.6 config on re-setup: offers ONLY the MTP file (no model shards) and writes --mtp
+        pre_v126 = {
+            "exe": str(self.root / "repo" / "build" / "maya-qwen4moe"), "backend": "cuda", "gpu": [0],
+            "args": ["--serve", "--model", str(self.first), "--max-context", "131072", "--kv", "q8",
+                     "--drafting", "auto"],
+            "installer": {"family": "qwen4moe", "quant": "UD-Q4_K_XL", "qwen4moe_quant": "ud-q4_k_xl",
+                          "drafting": "auto", "engram": None, "mtp": "builtin", "vision": "F16",
+                          "model_dir": str(self.d), "models_dir": str(self.models)},
+        }
+        offers = []
+
+        def dl_mtp(a, what, folder, files, m):
+            offers.append([f.name for f in files])
+            for f in files:
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_bytes(mtp_bytes)
+            return True
+
+        got, _, _ = self.run_setup(args(models_dir=str(self.models)), prev=pre_v126, offer=dl_mtp,
+                                   flags=frozenset({Q4S.MMPROJ_FLAG, Q4S.MTP_FLAG}))
+        cfg = json.loads(got.read_text(encoding="utf-8"))
+        self.assertEqual(offers, [[NEW_MTP_FILE]])   # (only the MTP drafter, never the model shards)
+        self.assertEqual(cfg["installer"]["mtp"], "q8")
+        self.assertNotIn("mtp_explicit", cfg["installer"])
+        self.assertEqual(cfg["args"][cfg["args"].index("--mtp") + 1], str(mtp_file))
+
+        # 2) Explicit --qwen4moe-mtp builtin persists across subsequent re-setups without --qwen4moe-mtp
+        got_bi, _, _ = self.run_setup(args(models_dir=str(self.models), qwen4moe_mtp="builtin"), prev=cfg,
+                                      flags=frozenset({Q4S.MMPROJ_FLAG, Q4S.MTP_FLAG}))
+        cfg_bi = json.loads(got_bi.read_text(encoding="utf-8"))
+        self.assertEqual(cfg_bi["installer"]["mtp"], "builtin")
+        self.assertTrue(cfg_bi["installer"].get("mtp_explicit"))
+        self.assertNotIn("--mtp", cfg_bi["args"])
+        got_bi2, _, _ = self.run_setup(args(models_dir=str(self.models)), prev=cfg_bi,
+                                       flags=frozenset({Q4S.MMPROJ_FLAG, Q4S.MTP_FLAG}))
+        cfg_bi2 = json.loads(got_bi2.read_text(encoding="utf-8"))
+        self.assertEqual(cfg_bi2["installer"]["mtp"], "builtin")
+        self.assertTrue(cfg_bi2["installer"].get("mtp_explicit"))
+        self.assertNotIn("--mtp", cfg_bi2["args"])
+
+        # 3) On start (update without re-setup): qwen4_mtp_migrate wires --mtp when file is on disk,
+        #    and leaves explicit-builtin configs untouched.
+        cfg_path = self.root / "repo" / "maya-qwen4-ud-q4_k_xl.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps(pre_v126), encoding="utf-8")
+        with mock.patch.object(Q4S, "load_manifest", return_value=self.man), \
+                mock.patch.object(maya, "qwen4_engine_flags", return_value=frozenset({Q4S.MTP_FLAG})):
+            migrated, _ = said(maya.qwen4_mtp_migrate, cfg_path, pre_v126, args(), False)
+            self.assertEqual(migrated["installer"]["mtp"], "q8")
+            self.assertEqual(migrated["args"][migrated["args"].index("--mtp") + 1], str(mtp_file))
+            kept_bi, _ = said(maya.qwen4_mtp_migrate, cfg_path, cfg_bi, args(), False)
+            self.assertNotIn("--mtp", kept_bi["args"])
 
     def test_a_pc_with_no_gpu_sets_it_up_on_the_cpu(self):
         # (check_pc's cpu backend: its engine built with no GPU backend, MAYA_QWEN4MOE_ONLY)
@@ -1495,7 +1917,9 @@ class FakeInstall(TempDir):
         cfg = json.loads(got.read_text(encoding="utf-8"))
         self.assertEqual(cfg["args"][cfg["args"].index("--drafting") + 1], "off")
         self.assertNotIn("--mmproj", cfg["args"])
-        self.assertEqual(cfg["env"]["ONEAPI_DEVICE_SELECTOR"], "level_zero:gpu")
+        self.assertEqual(cfg["env"]["SYCL_CACHE_PERSISTENT"], "1")
+        self.assertEqual(cfg["env"]["ZES_ENABLE_SYSMAN"], "1")
+        self.assertNotIn("ONEAPI_DEVICE_SELECTOR", cfg["env"])
 
     def test_the_check_preview(self):
         with mock.patch.object(maya, "mem_gb", return_value=(64.0, 60.0)), \

@@ -100,7 +100,7 @@ struct q4w_layer {
     q4_wdesc              shexp_gate_inp, gate_sh, up_sh, down_sh;
 
     // MTP block
-    q4_wdesc eh_proj;
+    q4_wdesc eh_proj, eh_proj_embd, eh_proj_hidden;
     q4w_vec  enorm, hnorm, head_norm;
     q4_wdesc head_down, head_up;
 };
@@ -108,7 +108,7 @@ struct q4w_layer {
 // Every descriptor of the model: once over the mapped file (host pointers), once over the devices.
 struct q4w_views {
     std::vector<q4w_layer> layers;  // the planned layers, in order
-    q4_wdesc               tok_embd, output, head_down, head_up;
+    q4_wdesc               tok_embd, output, mtp_output, head_down, head_up;
     q4w_vec                head_norm;
 };
 
@@ -119,22 +119,37 @@ struct q4w_tensor {
     int                     dev   = -1;  // its device; -1: the host only
     int                     layer = -1;  // -1: a global tensor (embedding, output, head, PLE table)
     bool                    experts = false;     // a 3-D routed expert tensor (per-expert tiers of its layer)
+    bool                    dense8  = false;     // raw 2-D BF16 converted at load to T_I8G128 (MAYA_Q4_GPU_DENSE8)
+    bool                    bp4_head = false;    // FITQ plain8 output.weight split in-place into [hi4 | lo4] planes
+    bool                    fitq_repack = false; // FITQ stream repacked in-place to warp-tile IMMA order at upload
+    bool                    mtp_q4  = false;     // external Q8_0 MTP dense/head converted at load to T_Q4_0
     uint64_t                expert_bytes = 0;    // experts: bytes of one expert (n_out * row_bytes)
     bool                    slots = false;       // experts: per-expert device slots and a table of their pointers
                                                  // (not every expert resident, or too large for one allocation)
     uint64_t                bytes = 0;           // bytes the device holds (raw: the resident blocks; vec: 4 * n)
+    uint64_t                fitq_meta_bytes = 0; // FITQ per-device metadata bytes (slice descs, signs, perm/map)
     const float *           host_vec = nullptr;  // vec: the host copy
+    const q4_fitq_slice_desc * host_fitq = nullptr;  // T_FITQ: host slice descriptors (unique key per tensor)
     // filled by q4w_upload
     uint8_t *               dptr = nullptr;      // the device copy (raw: every resident expert; vec: the floats)
     std::vector<uint8_t *>  expert_ptrs;         // experts with only some resident: per-expert device slots
     void *                  dtable = nullptr;    // and the device table of their pointers ([n_expert], nullptr = not)
+    void *                  lane_dtable = nullptr;  // T_FITQ experts: a second table for the steps that leave the
+                                                    // RAM-held experts to the host (q4_dev_tiers.h lane_table)
+    q4_fitq_slice_desc *    dfitq  = nullptr;    // T_FITQ: device slice descriptors ([1] or [n_expert])
+
+    bool            is_fitq() const;
+    uint64_t        expert_size(size_t x) const;
+    const uint8_t * expert_host_src(size_t x) const;
+    uint64_t        max_expert_bytes() const;
 };
 
 struct q4w_options {
     // weight bytes each device may take (free memory minus the reserve, the KV pages and the scratch: the caller's
     // sum); empty: one device without a limit
     std::vector<uint64_t> budget;
-    std::vector<float>    split;      // layer split proportions per device (empty: by budget, 6.1)
+    std::vector<float>    split;         // layer split proportions per device (empty: by budget, 6.1)
+    std::vector<int>      layer_counts;  // exact layer count per device (empty: auto or split)
     std::vector<uint64_t> max_alloc;  // the largest allocation per device (empty or 0: no limit)
     bool                  mtp = false;  // plan the MTP block too (the reference's L_all = n_layer_all)
     int                   embd = -1;    // token embedding: -1 on device 0 when it fits, else host; 0 host; 1 device 0
@@ -145,6 +160,16 @@ struct q4w_options {
     std::vector<uint32_t> hot;
     bool                  expert_tables = false;  // every routed expert tensor in per-expert slots and a table, even
                                                   // with every expert resident (tests: the tables' path)
+    // on a device that holds any expert outside VRAM, every routed expert tensor in slots and a table: experts are
+    // moved between VRAM and RAM as use shifts (q4_dev_tiers.h), and a layer wholly in VRAM must be able to give one
+    // up. false (a backend that does not place by use): only the tensors with an expert outside VRAM, as before
+    bool                  expert_tables_partial = true;
+    bool                  dense8        = false;  // convert eligible raw 2-D BF16 dense tensors to T_I8G128 at load
+    bool                  bp4_head      = false;  // split FITQ plain8 output.weight in-place into [hi4 | lo4] planes
+    bool                  fitq_repack   = false;  // repack eligible VRAM FITQ tensors into warp-tile IMMA order at upload
+    bool                  pin_mtp_vram  = false;  // keep MTP layer routed experts resident in VRAM (Pascal / opt-in)
+    bool                  drop_mmap     = false;  // release clean mmap page-cache copies after upload (Pascal / opt-in)
+    bool                  mtp_q4        = false;  // convert external Q8_0 MTP dense/head tensors to T_Q4_0 at load
     std::string           backend = "GPU";  // named when a type has no decoder (3.4): "tensor <name>: type <type> is
                                             // not supported by the <backend> backend"
 };
@@ -169,10 +194,17 @@ struct q4w_plan {
     uint64_t                ram_bytes  = 0;  // routed experts in the RAM tier
     uint64_t                file_bytes = 0;  // routed experts left in the file
     uint64_t                host_bytes = 0;  // the PLE table and a host-side token embedding
-    bool                    uploaded   = false;
+    bool                    pin_mtp_vram = false;
+    bool                    drop_mmap    = false;
+    bool                    uploaded     = false;
 
-    std::deque<std::vector<float>>    host_vecs;  // the host copies of the vec tensors (stable addresses)
-    std::vector<std::pair<int, void *>> allocs;   // device allocations of q4w_upload (dev, pointer)
+    std::deque<std::vector<float>>              host_vecs;  // the host copies of the vec tensors (stable addresses)
+    std::deque<std::vector<q4_fitq_slice_desc>> host_fitq;  // the host copies of T_FITQ slice descriptors
+    std::vector<uint64_t>                       max_alloc;  // per-device max allocation limit (0: no limit)
+    std::vector<std::pair<int, void *>>         allocs;     // device allocations of q4w_upload (dev, pointer)
+    const uint8_t *                             bp4_head_dptr      = nullptr;
+    int32_t                                     bp4_head_n_out     = 0;
+    float                                       bp4_head_max_lo_n2 = 0.0f;
 
     q4w_plan()                              = default;
     q4w_plan(q4w_plan &&)                   = default;
@@ -187,6 +219,11 @@ struct q4w_plan {
 // Plans the weights of m (throws q4::error: a type no device decoder reads, a fused attn_qkv, a layer that does not
 // fit, ...). The plan keeps pointers into m: m must outlive it.
 q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt = {});
+
+// True when two 2-D weight tensors hold the same underlying matrix (exact bytes for same-type small matrices, or
+// matching dequantized rows across quantization formats). Used to share trunk output/embedding with a separate MTP
+// file instead of uploading a duplicate 515 MiB head to VRAM.
+bool q4w_same_matrix(const q4::gguf_tensor * a, const q4::gguf_tensor * b);
 
 // Allocates the device memory of the plan and copies every resident tensor from the mapped file unchanged (pinned
 // staging chunks of chunk_bytes, two of them in flight on each device's copy queue), the vectors and the expert tables;

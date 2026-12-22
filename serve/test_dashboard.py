@@ -595,6 +595,22 @@ class GpuMap(unittest.TestCase):
         eng.vram = []
         self.assertIsNone(svc.metrics()["gpu_map"])             # (an engine without VRAM lines: no card)
 
+    def test_apu_shared_memory_totals_add_up_without_blaming_other_programs(self):
+        # Sun's Gorgon Halo APU: engine's VRAM line may report the 512 MiB carve-out while its expert pool lives in
+        # GTT (106.4 GiB) and telemetry counts VRAM + GTT (109.6 / 176.5 GiB). The bar's parts + free must equal total,
+        # and the GTT overhead above the pool goes to "rest", not "other".
+        pool = 114274105344
+        r = self.gm.parse(f"VRAM dev=1 pci=0000:49:00.0 total={512 << 20} free={256 << 20} "
+                          f"weights=0 kv=0 kv_ram=0 act=0 drafter=0 window=0 pool={pool}")
+        card = {"index": 0, "pci": "0000:49:00", "name": "AMD Radeon 8065S",
+                "used": (256 << 20) + (109 << 30), "total": (512 << 20) + (176 << 30), "procs": None}
+        (g,) = self.gm.view([r], [card], engine_pid=100)
+        self.assertEqual(g["total"], card["total"])
+        self.assertEqual(g["parts"]["pool"], pool)
+        self.assertEqual(g["parts"]["other"], 0)
+        self.assertEqual(g["parts"]["rest"], card["used"] - pool)
+        self.assertEqual(sum(g["parts"].values()) + g["free"], g["total"])
+
     def test_later_lines_follow_a_picture(self):
         """maya-ds4 prints its VRAM lines again when a picture's room is lent to its vision tower and when it is given
         back: the map of that GPU follows them, the others stay."""
@@ -629,9 +645,48 @@ class GpuRelease(unittest.TestCase):
         from unittest import mock
         from serve import server as SV, telemetry as T
         with mock.patch.object(T, "gpu_pids", return_value=None), mock.patch.object(SV.time, "sleep") as sleep, \
-             mock.patch.object(SV.sys, "platform", "linux"):
+             mock.patch.object(SV.sys, "platform", "linux"), mock.patch.object(SV, "pid_gone", return_value=True), \
+             mock.patch.object(SV, "linux_avail_bytes", return_value=100 << 30):
             SV.wait_gpu_release(4242)
-        sleep.assert_called_once()
+        self.assertEqual(sleep.call_count, 2)                    # (one memory read apart, then the rest of the 5 s)
+
+    def test_amd_linux_waits_for_the_old_engine_and_its_memory(self):
+        """AMD on Linux (no NVML): the old engine's process gone, then MemAvailable no longer rising (an APU's memory
+        is the RAM: 100+ GB come back over seconds), within the time limit."""
+        from unittest import mock
+        from serve import server as SV, telemetry as T
+        gb = 1 << 30
+        alive = [False, False, False, True]                      # (gone on the 4th look)
+        avail = [20 * gb, 60 * gb, 120 * gb, 150 * gb, 150 * gb]
+        clock = [0.0]
+
+        def sleep(s):
+            clock[0] += s
+        with mock.patch.object(T, "gpu_pids", return_value=None), mock.patch.object(SV.time, "sleep", side_effect=sleep), \
+                mock.patch.object(SV.time, "time", side_effect=lambda: clock[0]), \
+                mock.patch.object(SV.sys, "platform", "linux"), \
+                mock.patch.object(SV, "pid_gone", side_effect=lambda pid: alive.pop(0)), \
+                mock.patch.object(SV, "linux_avail_bytes", side_effect=lambda: avail.pop(0)):
+            SV.wait_gpu_release(4242, timeout=60)
+        self.assertEqual(alive, [])                              # (asked until gone)
+        self.assertEqual(avail, [])                              # (read until it stopped rising)
+        # a process that never ends: the time limit, then on
+        clock[0] = 0.0
+        with mock.patch.object(T, "gpu_pids", return_value=None), mock.patch.object(SV.time, "sleep", side_effect=sleep), \
+                mock.patch.object(SV.time, "time", side_effect=lambda: clock[0]), \
+                mock.patch.object(SV.sys, "platform", "linux"), mock.patch.object(SV, "pid_gone", return_value=False), \
+                mock.patch.object(SV, "linux_avail_bytes", return_value=10 * gb):
+            SV.wait_gpu_release(4242, timeout=30)
+        self.assertGreaterEqual(clock[0], 30)
+        self.assertLess(clock[0], 32)
+
+    def test_pid_gone(self):
+        import subprocess as sp
+        from serve import server as SV
+        self.assertFalse(SV.pid_gone(os.getpid()))
+        p = sp.Popen(["true"])
+        p.wait()
+        self.assertTrue(SV.pid_gone(p.pid))
 
     def test_mac_waits_until_free_memory_stops_rising(self):
         from unittest import mock
@@ -839,6 +894,41 @@ console.log(JSON.stringify({
         self.assertIn("GB of GPU 1 sit idle", got["both"])
         self.assertTrue(got["plain"].endswith("GB of GPU 0 are free: a restart gives the pools about 400 more experts."))
 
+    def test_amd_tb_apu_labels_and_names(self):
+        # "What fills the GPUs" on AMD/Thunderbolt/APU vs NVIDIA: TB link format, built-in APU, HIP vs CUDA rest label,
+        # and AMD card names never stripped to an empty string
+        got = self.node("""
+const {gpuLinkLabel, gpuRestLabel, gpuName} = await import(web + "/monitor.js");
+console.log(JSON.stringify({
+  links: {
+    tb5: gpuLinkLabel({pcie_tb: true, pcie_tb_gen: 5, pcie_gen_max: 4, pcie_width: 4}),
+    tbUnknown: gpuLinkLabel({pcie_tb: true, pcie_tb_gen: null, pcie_gen_max: 4, pcie_width: 4}),
+    apu: gpuLinkLabel({integrated: true, pcie_gen: null}),
+    nv: gpuLinkLabel({pcie_gen_max: 4, pcie_width: 16, pcie_rx_mb: 2048}),
+    amdDiscrete: gpuLinkLabel({pcie_gen_max: 4, pcie_width: 16}),
+  },
+  rest: {
+    hip: gpuRestLabel({hardware_static: {gpu_backend: "hip"}}),
+    cuda: gpuRestLabel({hardware_static: {gpu_backend: "cuda"}}),
+    intel: gpuRestLabel({hardware_static: {gpu_backend: "intel"}}),
+    amdName: gpuRestLabel({hardware_static: {gpu_name: "AMD Radeon RX 7900 XTX"}}),
+    fallback: gpuRestLabel({}),
+  },
+  names: ["AMD Radeon RX 7900 XTX", "AMD Radeon 8065S", "AMD Radeon", "NVIDIA GeForce RTX 3090"]
+    .map((name) => gpuName({name})),
+}));""")
+        self.assertEqual(got["links"]["tb5"], "Thunderbolt 5 · Gen4 x4")
+        self.assertEqual(got["links"]["tbUnknown"], "Thunderbolt · Gen4 x4")
+        self.assertEqual(got["links"]["apu"], "Built-in")
+        self.assertEqual(got["links"]["nv"], "PCIe Gen4 x16 · 2.0 GB/s")
+        self.assertEqual(got["links"]["amdDiscrete"], "PCIe Gen4 x16")
+        self.assertEqual(got["rest"]["hip"], "HIP and the rest")
+        self.assertEqual(got["rest"]["cuda"], "CUDA and the rest")
+        self.assertEqual(got["rest"]["intel"], "SYCL and the rest")
+        self.assertEqual(got["rest"]["amdName"], "HIP and the rest")
+        self.assertEqual(got["rest"]["fallback"], "CUDA and the rest")
+        self.assertEqual(got["names"], ["RX 7900 XTX", "Radeon 8065S", "Radeon", "RTX 3090"])
+
     def test_speculation_says_off_waiting_or_the_acceptance(self):
         # the Monitor's Speculation, three states: off (no drafter, or the request asked for none: "off" in the field and
         # in the figure), drafting on with nothing drafted yet ("-", never a fake 0%), drafting on with drafts (accepted of
@@ -956,7 +1046,7 @@ console.log(JSON.stringify(out));""")
         self.assertEqual((got["name"], got["logo"], got["catalogLogo"]),
                          ("Hy4 Flash", {"src": "web/logo-hy4.svg", "mono": False}, {"src": "web/logo-hy4.svg", "mono": False}))
         self.assertTrue((ROOT / "serve" / "web" / "logo-hy4.svg").is_file())
-        self.assertEqual(got["set"], [["cpu", "On the CPU"], ["engram_ms", "N-gram memory"]])
+        self.assertEqual(got["set"], [["cpu", "Run on the CPU"], ["engram_ms", "N-gram memory"]])
         self.assertEqual(got["shares"], {"vu": 1900, "ru": 4244, "total": 6144, "disk": 0, "vramGb": None, "ramGb": None,
                                          "diskGb": None})
         self.assertTrue(got["tip"].startswith("Most experts run on the CPU"))
@@ -986,7 +1076,10 @@ out.fastest = tc.fastestThinking(st.THINKING);
 out.name = lib.modelName("inkling-2-mini"); out.short = lib.modelName("inkling-2-mini", true);
 out.logo = lib.modelLogo("inkling-2-mini");
 const eng = {engine_kind: "ik2", model: "Inkling-2", kv: "fp8", ctx: 262144, gpus: 1};
-out.set = m.tierSet(eng).map((x) => x.key).join(); out.tip = m.tierTip({}, eng, {disk: 0});
+out.set = m.tierSet(eng).map((x) => x.key).join(); out.setLabels = m.tierSet(eng).map((x) => [x.key, x.label]);
+out.ramLabels = Object.fromEntries(["glm-fast", "ds4", "mm3", "qwen", "hy4", "ik2", "ling", "qwen4moe"].map((k) => [
+  k, m.tierSet({engine_kind: k}).filter((x) => x.key === "ram_fetch" || x.key === "cpu").map((x) => [x.key, x.label])]));
+out.tip = m.tierTip({}, eng, {disk: 0});
 out.sets = ["ds4", "mm3", "qwen", "hy4", "glm-fast"].map((k) => m.tierSet({engine_kind: k}).map((x) => x.key).join());
 console.log(JSON.stringify(out));""")
         self.assertEqual((got["family"], got["small"]), ("ik2", "ik2"))
@@ -999,6 +1092,17 @@ console.log(JSON.stringify(out));""")
         self.assertEqual(got["nearest"], ["none", None, "low", "medium", "high", "max", "max"])   # (None: its default)
         self.assertEqual((got["name"], got["short"], got["logo"]), ("Inkling 2 Mini", "Inkling 2 Mini", None))
         self.assertEqual(got["tip"], "")
+        self.assertEqual(got["setLabels"], [["ram_fetch", "Stored in RAM \u00b7 run on the GPU"], ["cpu", "Run on the CPU"]])
+        self.assertEqual(got["ramLabels"], {
+            "glm-fast": [["ram_fetch", "Stored in RAM \u00b7 run on the GPU"]],
+            "ds4": [["ram_fetch", "Run on the CPU"]],
+            "mm3": [["ram_fetch", "Run on the CPU"]],
+            "qwen": [["ram_fetch", "Run on the CPU"]],
+            "hy4": [["cpu", "Run on the CPU"]],
+            "ik2": [["ram_fetch", "Stored in RAM \u00b7 run on the GPU"], ["cpu", "Run on the CPU"]],
+            "ling": [["ram_fetch", "From RAM"]],
+            "qwen4moe": [["ram_fetch", "From RAM"]],
+        })
         self.assertEqual(got["sets"], ["ram_fetch,disk,promo,engram_ms", "ram_fetch,disk,promo",
                                        "promo,ram_fetch,disk",                    # (Qwen: Promoted since #1103)
                                        "cpu,engram_ms", "ram_fetch,disk,promo"])
@@ -1109,14 +1213,14 @@ console.log(JSON.stringify(out));""")
         js = (ROOT / "serve/web/models.js").read_text(encoding="utf-8")
         body = js[js.index("function lingFields"):js.index("\n}\n", js.index("function lingFields"))]
         flags = set(re.findall(r'flag=(?:"([^"]+)"|\$\{"([^"]+) ")', body))
-        self.assertEqual({a or b for a, b in flags}, {"--drafting", "--kv", "--prefill-chunk", "--cpu-threads"})
+        self.assertEqual({a or b for a, b in flags}, {"--drafting", "--reserve-gb", "--kv", "--prefill-chunk", "--cpu-threads"})
         self.assertIn("contextRow(", body)                                  # (--max-context)
         self.assertIn("gpus,", body)                                        # (the GPUs row: the layers split over them)
         for word in ("--parallel", "Answers at once", "Images", "--vision", "Tensor", "--tp", "Windows", "AMD", "Mac"):
             self.assertNotIn(word, body)
         # (the server's keys for it are the page's; the other models' fields as they were)
         from serve import models as M
-        sent = {"context", "draft", "gpus", "kv", "prefill_chunk", "cpu_threads"}
+        sent = {"context", "draft", "gpus", "reserve_gb", "kv", "prefill_chunk", "cpu_threads"}
         self.assertTrue(sent <= set(M.LING_KEYS))
         self.assertIn('if (m.family === "ik2") return ik2Fields(m, d, ch);\n  if (m.family === "ling") return lingFields(', js)
 
@@ -1196,6 +1300,7 @@ st.S.metrics = {engine: {...gpu, kv: "q8"}}; out.gpuQ8 = row("KV cache");
 out.specs = ["mtp+lookup", "lookup", "off", "weird"].map((s) => { st.S.metrics = {engine: {...gpu, spec: s}}; return row("Speculation"); });
 st.S.metrics = {engine: {engine_kind: "ling", kv: "f16", spec: "off"}}; out.ling = [row("KV cache"), row("Speculation")];
 out.lingLicence = row("Licence");
+st.S.metrics = {engine: {engine_kind: "nemochonk", kv: "f16"}}; out.ncLicence = row("Licence");
 st.S.metrics = {engine: {engine_kind: "hy4", experts: 100, vram_slots: 40}}; out.hy4 = row("Experts");
 out.kvb = sv.QWEN4MOE_KV_BYTES;
 out.host = sv.ctxHint(32768, {host: sv.QWEN4MOE_KV_BYTES.cpu, now: 32768});
@@ -1265,6 +1370,8 @@ console.log(JSON.stringify(out));""".replace("HEALTH", json.dumps(health)).repla
         self.assertEqual(got["cpu"]["engine"], "Qwen4 MoE (maya-qwen4moe)")
         self.assertEqual(got["cpu"]["licence"], "Qwen4 engine by Peasant Smith / Project Maya - "
                                                "https://github.com/mw00/project-maya")   # (its licence's notice)
+        self.assertEqual(got["ncLicence"], "Mistral 5 Nano engine by Peasant Smith / Project Maya - "
+                                          "https://github.com/mw00/project-maya")
         self.assertIsNone(got["lingLicence"], "another engine's information shows a Qwen4 licence")
         self.assertTrue(got["cpu"]["kv"].startswith("32-bit (FP32), in RAM, as the CPU backend keeps it whatever --kv"))
         self.assertEqual(got["cpuQ8"], got["cpu"]["kv"])                   # (on the CPU --kv changes nothing yet)
@@ -1297,11 +1404,34 @@ console.log(JSON.stringify(out));""".replace("HEALTH", json.dumps(health)).repla
         self.assertEqual(got["ask"], [['<p class="muted">Its cost here: about 5.8 GB of RAM for the context, computed on the '
                                        'CPU.</p>'], []])
         # (every key the page reads for Qwen4 is one maya-qwen4moe prints in its INFO line)
-        info = (ROOT / "src/qwen4moe/q4_serve.cpp").read_text(encoding="utf-8")
-        info = info[info.index('"INFO engine=%s engine_kind=qwen4moe'):info.index("std::string serve_ready_line")]
+        serve_src = (ROOT / "src/qwen4moe/q4_serve.cpp").read_text(encoding="utf-8")
+        info = serve_src[serve_src.index('"INFO engine=%s engine_kind=qwen4moe'):serve_src.index("std::string serve_ready_line")]
         for k in ("engine_kind=qwen4moe", "kv=%s", "experts=%llu", "expert_slots=%llu", "ram_slots=%llu", "spec=%s",
-                  "mtp=%d", "backend=%s"):                     # (backend: the Monitor's CPU / GPU figures, server.js)
+                  "mtp=%d", "backend=%s", "vram_slots=%llu", "vram_gb=%s", "ram_gb=%s", "disk_gb=%s"):
             self.assertIn(k, info)
+        for k in ("vram_hit=", "ram_fetch=", "disk=", "promo=", "vram_used=", "ram_used=", "vram_gb=", "ram_gb=",
+                  "disk_gb=", "VRAM dev="):
+            self.assertIn(k, serve_src)
+        draft_src = (ROOT / "src/qwen4moe/q4_draft.cpp").read_text(encoding="utf-8")
+        for k in ("draft_acc=", "draft_off="):
+            self.assertIn(k, draft_src)
+        # GPU Qwen4: pre-STAT tierShares fallback from INFO and live speculationView from STAT draft_acc/draft_off
+        q4_live = self.node("""
+const gpu = {engine_kind: "qwen4moe", model: "qwen4-35b-a3b", backend: "cuda", kv: "f16", max_context: 131072,
+  experts: 10240, expert_slots: 6464, vram_slots: 6464, ram_slots: 3776,
+  vram_gb: "9.85", ram_gb: "5.76", disk_gb: "0.00", spec: "mtp", mtp: 1, speculation: ["MTP"]};
+const cpu = {engine_kind: "qwen4moe", model: "qwen4-35b-a3b", backend: "cpu", kv: "f16", experts: 10240,
+  expert_slots: 0, ram_slots: 10240, spec: "off", mtp: 0};
+const now = 1000;
+const liveSpec = sv.speculationView({engine: gpu, live: {state: "generating", elapsed_s: 5, spec_off: false},
+  tiers: {now: {time: now - 1, draft_acc: 30, draft_off: 40}}}, now);
+console.log(JSON.stringify({preGpu: sv.tierShares({}, gpu), preCpu: sv.tierShares({}, cpu), liveSpec}));""")
+        self.assertEqual(q4_live["preGpu"], {"vu": 6464, "ru": 3776, "total": 10240, "disk": 0,
+                                             "vramGb": 9.85, "ramGb": 5.76, "diskGb": 0.0})
+        self.assertEqual(q4_live["preCpu"]["vu"], 0)
+        self.assertEqual(q4_live["liveSpec"]["state"], "kept")
+        self.assertEqual(q4_live["liveSpec"]["short"], "75%")
+        self.assertEqual(q4_live["liveSpec"]["detail"], "30 of 40 drafted")
         turbo = (ROOT / "serve/web/turbo.js").read_text(encoding="utf-8")
         self.assertIn('["hy4", "ik2", "ling", "qwen4"].includes(familyOf())', turbo)   # (no expert skipping to promise)
 
@@ -1315,6 +1445,9 @@ console.log(JSON.stringify(out));""".replace("HEALTH", json.dumps(health)).repla
 const md = await import(web + "/models.js");
 const out = {be: [[], ["--serve", "--backend", "cuda"], ["--backend", "hip"], ["--backend", "sycl"], ["--backend"], undefined]
   .map((a) => md.qwen4moeBackend(a)),
+  beOf: [{family: "ik2", backend: "cuda"}, {family: "ik2", backend: "hip"}, {family: "ik2", backend: "intel"},
+         {family: "glm", backend: "metal"}, {family: "qwen4moe", command: {args: ["--backend", "sycl"]}}]
+    .map((x) => md.backendOf(x)),
   opts: [[["auto", "mtp", "none"], "auto"], [["none"], "auto"], [["none"], "none"], [["auto", "mtp", "none"], "mtp"]]
     .map(([d, now]) => md.qwen4moeDraftOptions({draft: d}, now).map((o) => o.id + ":" + o.label)),
   flag: ["auto", "mtp", "none"].map((d) => md.qwen4moeDraftFlag(d)), downloads: md.QWEN4MOE_DOWNLOADS};
@@ -1352,6 +1485,7 @@ out.defaults = md.QWEN4MOE_KV_BYTES;
 out.intel = tabs({...m, backend: "intel", choices: {draft: ["none"], images: false, kv: ["q8", "f16"]}}, m.settings);
 console.log(JSON.stringify(out));""", fields=True)
         self.assertEqual(got["be"], ["CPU", "CUDA", "HIP", "SYCL", "CPU", "CPU"])
+        self.assertEqual(got["beOf"], ["CUDA", "HIP", "Intel Arc (SYCL)", "Metal", "SYCL"])
         self.assertEqual(got["opts"], [["auto:Auto", "mtp:MTP", "none:Off"], ["auto:Auto", "none:Off"], ["none:Off"],
                                        ["auto:Auto", "mtp:MTP", "none:Off"]])
         self.assertEqual(got["flag"], ["auto", "mtp", "off"])
@@ -1410,17 +1544,20 @@ console.log(JSON.stringify(out));""", fields=True)
         self.assertIn('if (m.family === "ling") return lingFields(m, d, s, ch, gpus);\n'
                       '  if (m.family === "qwen4moe") return qwen4moeFields(m, d, s, ch, gpus);', js)
         self.assertIn('if (m.family === "ik2") return ik2Fields(m, d, ch);\n  if (m.family === "ling") return lingFields(', js)
-        # (its card: text only, and where it computes - the other models' CUDA / HIP as before)
+        # (its card: text only, and where it computes - CUDA / HIP / Intel Arc / Metal)
         self.assertIn('m.family === "ling" || m.family === "qwen4moe" ? "text only"', js)
-        self.assertIn('m.family === "qwen4moe" ? qwen4moeBackend(m.command && m.command.args) : m.backend === "hip" ? "HIP" : "CUDA"', js)
+        self.assertIn('m.backend === "intel" ? "Intel Arc (SYCL)" : m.backend === "metal" ? "Metal" : "CUDA"', js)
         self.assertEqual(js.count("[backendOf(m), size(m.size), setUpOn(m.written)]"), 2)
         # (its downloads: the catalog's family - maya_quants' - and its ids, qwen4-<key>, Qwen4's own to the page)
         self.assertIn(f'const qwen4moeRow = (c) => c.family === "{Q.QWEN4}";', js)
         self.assertEqual({ident.split("-", 1)[0] for _f, _k, _t, ident in Q.QWEN4_QUANTS}, {"qwen4"})
-        # (the rows offered: all but the ones the setup does not offer - BF16, the owner's decision of 4 Dec 2026)
+        # (the rows offered: all but BF16 - the owner's decision of 4 Dec 2026 - and any HELD quants, in OFFERED order)
+        held = {n.lower() for n in Q._qwen4moe_setup.HELD}
         self.assertEqual([k for _f, k, _t, _i in Q.QWEN4_QUANTS],
-                         [k for k in Q.QWEN4_NAMES if k != "bf16"])
-        self.assertEqual(len(Q.QWEN4_QUANTS), len(Q.QWEN4_EXPERT_TYPES) - 1)
+                         [n.lower() for n in Q._qwen4moe_setup.OFFERED])
+        self.assertEqual({k for _f, k, _t, _i in Q.QWEN4_QUANTS},
+                         {k for k in Q.QWEN4_NAMES if k != "bf16" and k not in held})
+        self.assertEqual(len(Q.QWEN4_QUANTS), len(Q.QWEN4_NAMES) - 1 - len(held))
 
     def test_about_has_the_support_line_always_and_the_update_card_none(self):
         # owner 2026-11-05: one line on About (always, also while an update shows), its link on "supporting me" in bold
@@ -1463,6 +1600,129 @@ console.log(JSON.stringify({m1: sv.ctxStopsIn(r1m, 131072), m256: sv.ctxStopsIn(
         self.assertEqual(got["none"], [])
         self.assertEqual(got["win"], "Up to 32K the whole cache stays in VRAM.")
         self.assertTrue(got["past"].startswith("≈ 1.5 GB of RAM for the context"), got["past"])
+
+    def test_monitor_uma_topology_and_ram_tier_kind(self):
+        # Automatic unified / carve-out / mixed / discrete detection and owned vs OS page-cache RAM classification
+        from serve import gpu_map
+        parsed = gpu_map.parse("VRAM dev=0 pci=0000:49:00.0 integrated=1 total=188978561024 free=106715052852 "
+                               "weights=6846494976 kv=33055744 kv_ram=0 act=1234956288 drafter=4129658880 window=0 "
+                               "pool=54244270080 helper=0 tail=0 borrow=0 vision=0 vision_own=0 prompt=1360433152 "
+                               "tp=0 tp_n=1 slots=7628 ctx=32768 layers=0-39")
+        self.assertEqual(parsed["integrated"], 1)
+        gm = gpu_map.view([parsed], [{"index": 0, "pci": "0000:49:00", "name": "AMD Gorgon Halo",
+                                      "used": 64 << 30, "total": 176 << 30, "integrated": True,
+                                      "vram_dedicated": 512 << 20, "procs": None}], engine_pid=None)
+        self.assertTrue(gm[0]["integrated"])
+        self.assertEqual(gm[0]["vram_dedicated"], 512 << 20)
+        got = self.node("""
+const m = await import(web + "/monitor.js");
+const GiB = 2 ** 30;
+console.log(JSON.stringify({
+  kindCache: m.ramTierKind({ram_used: 800, ram_kind: "cache"}, {engine_kind: "ds4"}),
+  kindOwned: m.ramTierKind({ram_used: 800, ram_kind: "owned"}, {engine_kind: "ds4"}),
+  kindLegacyCache: m.ramTierKind({ram_used: 800}, {engine_kind: "ds4", ram_experts: 0}),
+  kindLegacyOwned: m.ramTierKind({ram_used: 800}, {engine_kind: "ds4", ram_experts: 800}),
+  kindGlm: m.ramTierKind({ram_used: 800}, {engine_kind: "glm-fast"}),
+  haloShared: m.memoryTopology({
+    hardware: {ram_total: 125 * GiB, gpu_mem_total: 120 * GiB, gpu_integrated: true,
+               gpus: [{index: 0, integrated: true, vram_dedicated: 0.5 * GiB, mem_total: 120 * GiB}]},
+  }),
+  haloCarve: m.memoryTopology({
+    hardware: {ram_total: 32 * GiB, gpu_mem_total: 96 * GiB, gpu_integrated: true,
+               gpus: [{index: 0, integrated: true, vram_dedicated: 96 * GiB, mem_total: 96 * GiB}]},
+  }),
+  haloCarve64: m.memoryTopology({
+    hardware: {ram_total: 64 * GiB, gpu_mem_total: 64 * GiB,
+               gpus: [{index: 0, integrated: true, vram_dedicated: 64 * GiB, mem_total: 64 * GiB}]},
+  }),
+  mixed: m.memoryTopology({
+    hardware: {ram_total: 188 * GiB, gpu_mem_total: 200 * GiB,
+               gpus: [{index: 0, integrated: true, vram_dedicated: 0.5 * GiB, mem_total: 176 * GiB},
+                      {index: 1, integrated: false, mem_total: 24 * GiB}]},
+  }),
+  discrete: m.memoryTopology({
+    hardware: {ram_total: 183 * GiB, gpu_mem_total: 32 * GiB,
+               gpus: [{index: 0, mem_total: 32 * GiB}]},
+  }),
+  winViaMap: m.memoryTopology({
+    hardware: {ram_total: 32 * GiB, gpu_mem_total: 96 * GiB},
+    gpu_map: [{dev: 0, integrated: true, total: 96 * GiB}],
+  }),
+}));""")
+        self.assertEqual(got["kindCache"], "cache")
+        self.assertEqual(got["kindOwned"], "owned")
+        self.assertEqual(got["kindLegacyCache"], "cache")
+        self.assertEqual(got["kindLegacyOwned"], "owned")
+        self.assertEqual(got["kindGlm"], "owned")
+        self.assertEqual((got["haloShared"]["mode"], got["haloShared"]["carveOut"]), ("unified", False))
+        self.assertEqual((got["haloCarve"]["mode"], got["haloCarve"]["carveOut"]), ("unified", True))
+        self.assertEqual(got["haloCarve"]["physicalTotal"], (32 + 96) * (2 ** 30))
+        self.assertEqual((got["haloCarve64"]["mode"], got["haloCarve64"]["carveOut"]), ("unified", True))
+        self.assertEqual(got["haloCarve64"]["physicalTotal"], 128 * (2 ** 30))
+        self.assertEqual((got["mixed"]["mode"], got["mixed"]["carveOut"]), ("mixed", False))
+        self.assertEqual((got["discrete"]["mode"], got["discrete"]["carveOut"]), ("discrete", False))
+        self.assertEqual((got["winViaMap"]["mode"], got["winViaMap"]["carveOut"]), ("unified", True))
+
+    def test_nemochonk_ui_models_monitor_settings_and_thinking(self):
+        got = self.node("""
+const lib = await import(web + "/lib.js");
+const mon = await import(web + "/monitor.js");
+const md = await import(web + "/models.js");
+const set = await import(web + "/settings.js");
+const fam = st.setFamily("nemochonk-nano-95b-a7b-preview");
+const titles = st.THINK_TITLES.nemochonk;
+const mCpu = {
+  file: "maya-nemochonk-maya-l.json", family: "nemochonk", backend: "cpu",
+  model: "nemochonk-nano-95b-a7b-preview", quant: "Maya-L",
+  command: {args: ["--serve", "--backend", "cpu", "--model", "/m.gguf", "--mmproj", "/v.gguf", "--kv", "f16"]},
+  settings: {context: 32768, draft: "auto", images: true, gpus: [], kv: "f16", reserve_gb: "", prefill_chunk: "", cpu_threads: ""},
+  choices: {draft: ["auto", "mtp", "none"], images: true, context_range: {min: 4096, max: 1048576}},
+};
+const mHip = {...mCpu, backend: "hip", command: {args: ["--serve", "--backend", "hip", "--model", "/m.gguf"]}};
+md.MS.data = {gpus: [{index: 0, name: "AMD Radeon RX 7900 XTX", vram_gb: 24}]};
+const groups = md.fieldsOf(mCpu, mCpu.settings);
+const flags = groups.flatMap((g) => g.rows).map((r) => r && r.props && r.props.flag).filter(Boolean);
+st.S.health = {model: "nemochonk-nano-95b-a7b-preview", version: "1.2.24", images: true};
+st.S.metrics = {engine: {engine_kind: "nemochonk", backend: "cpu", kv: "f16", experts: 128, spec: "none", max_context: 32768, trained_context: 1048576, images: true}};
+const cpuFacts = Object.fromEntries(set.facts());
+st.S.metrics = {engine: {engine_kind: "nemochonk", backend: "hip", kv: "f16", experts: 128, expert_slots: 64, ram_slots: 64, spec: "mtp+lookup", max_context: 32768, trained_context: 1048576, images: true}};
+const hipFacts = Object.fromEntries(set.facts());
+console.log(JSON.stringify({
+  name: lib.modelName("nemochonk-nano-95b-a7b-preview"),
+  shortName: lib.modelName("nemochonk-nano-95b"),
+  fam, thinking: st.THINKING, titles,
+  kv: sv.NEMOCHONK_KV_BYTES,
+  onCpu: sv.nemochonkOnCpu({engine_kind: "nemochonk", backend: "cpu"}),
+  onHip: sv.nemochonkOnCpu({engine_kind: "nemochonk", backend: "hip"}),
+  backCpu: md.backendOf(mCpu), backHip: md.backendOf(mHip),
+  flags,
+  tierKeys: mon.tierSet({engine_kind: "nemochonk"}).map((x) => x.key),
+  tipCpu: mon.tierTip({vram_hit: 0.1}, {engine_kind: "nemochonk", backend: "cpu"}),
+  tipGpu: mon.tierTip({vram_hit: 0.2}, {engine_kind: "nemochonk", backend: "hip"}),
+  cpuFacts, hipFacts,
+}));""", fields=True)
+        self.assertEqual(got["name"], "NemoChonk Nano 95B-A7B")
+        self.assertEqual(got["shortName"], "NemoChonk Nano 95B")
+        self.assertEqual(got["fam"], "nemochonk")
+        self.assertEqual(got["thinking"], ["low", "high", "max"])
+        self.assertFalse(any("GLM" in v for v in got["titles"].values()))
+        self.assertEqual(got["kv"], {"cpu": 23040, "f16": 11520, "q8": 6120})
+        self.assertTrue(got["onCpu"])
+        self.assertFalse(got["onHip"])
+        self.assertEqual(got["backCpu"], "CPU")
+        self.assertEqual(got["backHip"], "HIP")
+        for want in ("--drafting auto", "--mmproj", "--reserve-gb", "--kv", "--prefill-chunk", "--cpu-threads"):
+            self.assertIn(want, got["flags"])
+        for forbid in ("--dspark", "--mmap-experts", "--tp", "--parallel"):
+            self.assertNotIn(forbid, got["flags"])
+        self.assertEqual(got["tierKeys"], ["ram_fetch", "disk", "promo"])
+        self.assertEqual(got["tipCpu"], "")
+        self.assertIn("PCIe", got["tipGpu"])
+        self.assertEqual(got["cpuFacts"]["Engine"], "NemoChonk (maya-nemochonk)")
+        self.assertIn("FP32", got["cpuFacts"]["KV cache"])
+        self.assertTrue(got["cpuFacts"]["Speculation"].startswith("off"))
+        self.assertIn("F16", got["hipFacts"]["KV cache"])
+        self.assertIn("MTP", got["hipFacts"]["Speculation"])
 
 
 if __name__ == "__main__":

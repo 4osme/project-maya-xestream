@@ -34,6 +34,13 @@ template <int NT, int P> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_quantf_entry(c
     q4k_quantf<NT, P>(q4_item(), lds, a);
 }
 
+#if defined(Q4_GPU_CUDA)
+template <int NT, uint32_t TYPE, int P, int TC>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemvf_direct_entry(const q4a_mm a) {
+    q4k_gemvf_direct<NT, TYPE, P, TC>(q4_item(), a);
+}
+#endif
+
 namespace {
 
 template <uint32_t TYPE, int P> void q4g_gemvf_t(q4g_stream_t s, const q4a_gemvf & g, int lds, int grid) {
@@ -110,9 +117,9 @@ bool q4g_moevf_supported(uint32_t type, uint64_t row_bytes) {
     return q4f_has(type) && 16u * row_bytes <= (uint64_t) q4f_budget;
 }
 
-void q4g_gemv_fast(q4g_stream_t s, const q4a_mm & a, int prec, int force_g, int force_nck) {
+void q4g_gemv_fast(q4g_stream_t s, const q4a_mm & a, int prec, int force_g, int force_nck, int scale_cu) {
     q4f_check(a, prec, "gemv_fast");
-    q4f_plan p = q4f_plan_of(a, q4_gemv_tc(a.T), force_g, force_nck);
+    q4f_plan p = q4f_plan_of(a, q4_gemv_tc(a.T), force_g, force_nck, 0, scale_cu);
 #if defined(Q4_GPU_HIP)
     // RDNA: use the whole row in one item when halving the rows per work-group makes it fit. The default plan chunks
     // first; on gfx1151 that needlessly repeats the staging barriers of every 2048-value projection.
@@ -127,6 +134,38 @@ void q4g_gemv_fast(q4g_stream_t s, const q4a_mm & a, int prec, int force_g, int 
     if (a.w.n_out == 0) {
         return;
     }
+#if defined(Q4_GPU_CUDA)
+    if (force_g == 0 && force_nck == 0 && a.T >= 1 && a.T <= 4 && a.w.n_out >= 512 && (a.w.n_in % 256) == 0 &&
+        (a.w.type == q4::T_Q4_K || a.w.type == q4::T_Q5_K || a.w.type == q4::T_Q6_K || a.w.type == q4::T_Q8_0)) {
+        const unsigned grid = (unsigned) ((a.w.n_out + 3) / 4);
+        const int      tc   = q4_gemv_tc(a.T);
+        void (*k)(const q4a_mm) = nullptr;
+#define Q4_DIRECT_PICK(T)                                                                                   \
+    case q4::T_##T:                                                                                         \
+        if (tc == 1) {                                                                                      \
+            k = prec == 2 ? &q4k_gemvf_direct_entry<64, q4::T_##T, 2, 1>                                    \
+                          : &q4k_gemvf_direct_entry<64, q4::T_##T, 1, 1>;                                   \
+        } else if (tc == 2) {                                                                               \
+            k = prec == 2 ? &q4k_gemvf_direct_entry<64, q4::T_##T, 2, 2>                                    \
+                          : &q4k_gemvf_direct_entry<64, q4::T_##T, 1, 2>;                                   \
+        } else {                                                                                            \
+            k = prec == 2 ? &q4k_gemvf_direct_entry<64, q4::T_##T, 2, 4>                                    \
+                          : &q4k_gemvf_direct_entry<64, q4::T_##T, 1, 4>;                                   \
+        }                                                                                                   \
+        break;
+        switch (a.w.type) {
+            Q4_DIRECT_PICK(Q4_K)
+            Q4_DIRECT_PICK(Q5_K)
+            Q4_DIRECT_PICK(Q6_K)
+            Q4_DIRECT_PICK(Q8_0)
+            default: break;
+        }
+#undef Q4_DIRECT_PICK
+        Q4_LAUNCH(k, dim3(grid), dim3(64u), 0u, s, a);
+        Q4G_CHECK(Q4G(GetLastError)());
+        return;
+    }
+#endif
     q4a_gemvf g;
     g.mm    = a;
     g.G     = p.G;
@@ -188,4 +227,18 @@ void q4g_gemv_fast_check() {
 #undef Q4_CHECK_TC
     q4g_check_kernel(&q4k_quantf_entry<Q4_GEMV_NT, 1>, Q4_GEMV_NT, "q4k_quantf<256, 1>");
     q4g_check_kernel(&q4k_quantf_entry<Q4_GEMV_NT, 2>, Q4_GEMV_NT, "q4k_quantf<256, 2>");
+#if defined(Q4_GPU_CUDA)
+#define Q4_CHECK_DIRECT(T, P, TC)                                                                              \
+    q4g_check_kernel(&q4k_gemvf_direct_entry<64, q4::T_##T, P, TC>, 64,                                        \
+                     "q4k_gemvf_direct<64, " #T ", " #P ", " #TC ">");
+#define Q4_CHECK_DIRECT_T(T)                                                                                   \
+    Q4_CHECK_DIRECT(T, 1, 1) Q4_CHECK_DIRECT(T, 1, 2) Q4_CHECK_DIRECT(T, 1, 4)                                 \
+    Q4_CHECK_DIRECT(T, 2, 1) Q4_CHECK_DIRECT(T, 2, 2) Q4_CHECK_DIRECT(T, 2, 4)
+    Q4_CHECK_DIRECT_T(Q4_K)
+    Q4_CHECK_DIRECT_T(Q5_K)
+    Q4_CHECK_DIRECT_T(Q6_K)
+    Q4_CHECK_DIRECT_T(Q8_0)
+#undef Q4_CHECK_DIRECT_T
+#undef Q4_CHECK_DIRECT
+#endif
 }

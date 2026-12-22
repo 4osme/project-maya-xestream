@@ -12,6 +12,7 @@ import string
 import sys
 import threading
 import time
+import types
 import unittest
 import unittest.mock
 import urllib.error
@@ -838,6 +839,34 @@ class RequestChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             svc.check_request({"ignore_eos": True, "max_tokens": 8})
 
+    def test_id_slot(self):
+        """id_slot pins a request to one conversation on engines that advertise INFO slot=1; unsupported engines
+        return a clear 400 error, out-of-range / invalid values are refused, and absent / -1 stays unchanged."""
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        # absent / None / -1: unchanged on any engine
+        svc.engine.info = {"engine_kind": "qwen4moe"}
+        for ok in ({}, {"id_slot": None}, {"id_slot": -1}):
+            svc.check_request(dict(ok))
+        # unsupported engine: clear error naming the engine
+        with self.assertRaises(ValueError) as cm:
+            svc.check_request({"id_slot": 0})
+        self.assertIn("id_slot is not supported by qwen4moe", str(cm.exception))
+        svc.engine.info = {"engine": "maya-ds4"}
+        with self.assertRaises(ValueError) as cm:
+            svc.check_request({"id_slot": 1})
+        self.assertIn("id_slot is not supported by maya-ds4", str(cm.exception))
+        # supported engine (INFO slot=1, multi=2): 0 and 1 accepted
+        svc.engine.info = {"engine_kind": "nemochonk", "slot": 1}
+        svc.engine.multi = 2
+        svc.check_request({"id_slot": 0})
+        svc.check_request({"id_slot": 1})
+        # out of range (including > 1023) and invalid types: refused
+        for bad in ({"id_slot": 2}, {"id_slot": 2000}, {"id_slot": -2}, {"id_slot": True},
+                    {"id_slot": "1"}, {"id_slot": 1.0}):
+            with self.assertRaises(ValueError):
+                svc.check_request(dict(bad))
+
 
 class SamplerEnds(unittest.TestCase):
     def test_a_closed_server_stops_its_sampler(self):
@@ -987,6 +1016,11 @@ class PrometheusMetrics(unittest.TestCase):
                     "draft_rounds": 12, "draft_ms": 123.5, "verify_ms": 456.75,
                     "eg_cache_rows": 10, "eg_cache_cap": 100, "eg_cache_row_bytes": 264,
                     "eg_lookup_rows": 20, "eg_lookup_hits": 15, "eg_lookup_reads": 5}
+        # the turns' totals as the engine's STAT line has them (#1352), read as the engine reads it
+        line = types.SimpleNamespace()
+        StrataEngine._parse_stat(line, "STAT tok_s=21.5 active=2 dec_tok_1=480 dec_ms_1=10000.0 dec_tok_2=700 "
+                                       "dec_ms_2=10000.0 pp_tok_0=9800 pp_ms_0=10000.0 pp_tok_1=0 pp_ms_1=0.0")
+        eng.stat.update({k: v for k, v in line.stat.items() if k.startswith(("dec_", "pp_"))})
         svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         httpd = serve(svc, port=0)
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
@@ -1015,6 +1049,13 @@ class PrometheusMetrics(unittest.TestCase):
             for key in ("eg_cache_rows", "eg_cache_cap", "eg_cache_row_bytes"):
                 self.assertIn(f"# TYPE maya:engine_{key} gauge", text)
             self.assertIn("# TYPE llamacpp:prompt_tokens_total counter", text)
+            # the turns by how many answers shared them (#1352): one labelled series each, HELP and TYPE once
+            self.assertEqual((lines['maya:decode_tokens_total{answers="2"}'], lines['maya:decode_seconds_total{answers="2"}'],
+                              lines['maya:read_tokens_total{answers="0"}'], lines['maya:read_seconds_total{answers="1"}']),
+                             ("700.0", "10.0", "9800.0", "0.0"))
+            self.assertEqual(text.count("# TYPE maya:decode_tokens_total counter"), 1)
+            self.assertEqual(len([l for l in text.splitlines() if l.startswith("# TYPE ")]),
+                             len({l.split()[2] for l in text.splitlines() if l.startswith("# TYPE ")}))
             svc.api_key = "k1"
             with self.assertRaises(urllib.error.HTTPError) as cm:
                 urllib.request.urlopen(base + "/metrics/prometheus", timeout=30)
@@ -1399,14 +1440,14 @@ class EngineEndsItself(unittest.TestCase):
             self.assertEqual((out, done["finish"]), ("hi", "length"), finish)   # (no end token: the server's length)
 
     def test_asked_stops_are_not_errors(self):
-        for how in ("stop", "pause", "cancel"):
+        for how in ("cut", "pause", "cancel"):
             eng = self.engine(["T 104\n", "T 105\n", "DONE 2 3 1.0 1.0 cancel 0 0 0 0 0\n"])
             cancel = threading.Event()
             got = []
             for t in eng.generate([1, 2, 3], 16, {}, cancel):
                 got.append(t)
                 if len(got) == 1:
-                    {"stop": eng.stop, "pause": eng.pause, "cancel": cancel.set}[how]()
+                    {"cut": eng.cut, "pause": eng.pause, "cancel": cancel.set}[how]()
             self.assertEqual(eng.last.get("finish") if how != "cancel" else "cancel", "cancel", how)
             # a pause is per request: the next one's own "cancel" is an error again
             if how == "pause":
@@ -2579,6 +2620,44 @@ class VisionFootprint(unittest.TestCase):
         self.assertIn("--measure", run.call_args[0][0])
 
 
+class VisionCpuFallback(unittest.TestCase):
+    """"gpu": false (the CPU fallback when the model cannot lend the encoder its memory) starts the encoder without
+    --gpu and with no GPU visible; "gpu": 0 is GPU 0 and keeps --gpu."""
+
+    def test_false_is_the_cpu(self):
+        from serve.server import Vision
+        v = Vision({"exe": "maya-vision", "mmproj": "mmproj-F16.gguf", "gpu": False, "max_tokens": 2048},
+                   env={"CUDA_VISIBLE_DEVICES": "0"}, start=False)
+        self.assertEqual(v.args, ["maya-vision", "--mmproj", "mmproj-F16.gguf", "--max-tokens", "2048"])
+        self.assertEqual(v.env["CUDA_VISIBLE_DEVICES"], "")
+
+    def test_zero_is_gpu_zero(self):
+        from serve.server import Vision
+        v = Vision({"exe": "maya-vision", "mmproj": "mmproj-F16.gguf", "gpu": 0},
+                   env={"CUDA_VISIBLE_DEVICES": "0"}, start=False)
+        self.assertEqual(v.args, ["maya-vision", "--mmproj", "mmproj-F16.gguf", "--gpu"])
+        self.assertEqual(v.env, {"CUDA_VISIBLE_DEVICES": "0"})
+
+    def test_no_gpu_key_hides_the_gpus_and_keeps_the_rest(self):
+        # Value: protects=a vision entry with no "gpu" gets no --gpu and an env with only CUDA_VISIBLE_DEVICES
+        #   blanked (PATH and the rest kept; the caller's dict and os.environ untouched; env=None starts from
+        #   os.environ); fails_when=the else-branch builds a fresh {"CUDA_VISIBLE_DEVICES": ""} (the encoder loses
+        #   PATH / LD_LIBRARY_PATH), writes into the caller's env, or skips the missing key / env=None case;
+        #   why_new=test_false_is_the_cpu passes an env holding only the CUDA key and never a missing key or None;
+        #   seam=none; no_claim=main()/vision_plan wiring, the subprocess actually seeing no GPU
+        from unittest import mock
+        from serve.server import Vision
+        given = {"CUDA_VISIBLE_DEVICES": "0", "PATH": "/x"}
+        v = Vision({"exe": "maya-vision", "mmproj": "mmproj-F16.gguf"}, env=given, start=False)
+        self.assertEqual(v.args, ["maya-vision", "--mmproj", "mmproj-F16.gguf"])
+        self.assertEqual(v.env, {"CUDA_VISIBLE_DEVICES": "", "PATH": "/x"})   # (what _start hands Popen)
+        self.assertEqual(given, {"CUDA_VISIBLE_DEVICES": "0", "PATH": "/x"})
+        with mock.patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": "3", "PATH": "/y"}):
+            v = Vision({"exe": "maya-vision", "mmproj": "mmproj-F16.gguf", "gpu": None}, start=False)
+            self.assertEqual((v.env["CUDA_VISIBLE_DEVICES"], v.env["PATH"]), ("", "/y"))
+            self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "3")
+
+
 class VisionRoomOnDemand(unittest.TestCase):
     """Inkling 2's encoder (maya-ik2 lends no memory): started when a picture arrives - on the GPU while its free
     memory holds the encoder, else on the CPU with no GPU visible - and ended once the request's pictures are read."""
@@ -2749,6 +2828,23 @@ class IdleUnload(unittest.TestCase):
             t.join()
         self.assertEqual((self.engine.restarts, self.engine.running, self.svc.unloaded), (1, True, False))
 
+    def test_idle_unload_setting_precedence(self):
+        from serve.server import idle_unload_setting
+        self.assertEqual(idle_unload_setting({}, env={}), 0.0)
+        self.assertEqual(idle_unload_setting({}, env={"MAYA_IDLE_UNLOAD_S": "900"}), 900.0)
+        self.assertEqual(idle_unload_setting({"idle_unload_s": 300}, env={"MAYA_IDLE_UNLOAD_S": "900"}), 300.0)
+        self.assertEqual(idle_unload_setting({"idle_unload_s": 0}, env={"MAYA_IDLE_UNLOAD_S": "900"}), 0.0)
+        self.assertEqual(idle_unload_setting({"idle_unload_s": 300}, cli=120, env={"MAYA_IDLE_UNLOAD_S": "900"}), 120.0)
+        self.assertEqual(idle_unload_setting({}, env={"MAYA_IDLE_UNLOAD_S": "-5"}), 0.0)
+        self.assertEqual(idle_unload_setting({}, env={"MAYA_IDLE_UNLOAD_S": "not-a-number"}), 0.0)
+
+    def test_manual_load_resets_idle_timer(self):
+        self.svc.last_request_at = time.time() - 3600
+        self.assertEqual(self.svc.unload(idle_for=600), "unloaded")
+        self.svc.ensure_engine()
+        self.assertEqual(self.svc.unload(idle_for=600), "busy")
+        self.assertTrue(self.engine.running)
+
 
 class ModelManagement(unittest.TestCase):
     """#678: llama.cpp's /models/load, /models/unload and /models/sse (Open WebUI's Models page), off unless
@@ -2845,6 +2941,34 @@ class ModelManagement(unittest.TestCase):
         self.assertIn("starting", out["error"]["message"])
         self.engine.max_context = CTX
         self.assertEqual(self.call("POST", "/v1/chat/completions", body)[0], 200)
+
+    def test_a_request_waits_for_an_in_flight_restart(self):
+        self.svc.model_management = True
+        self.assertEqual(self.call("POST", "/models/unload", {})[0], 200)
+        started, release = threading.Event(), threading.Event()
+        real_restart = self.engine.restart
+
+        def slow_restart():
+            self.engine.max_context = 0                                 # (as StrataEngine.restart() resets before READY)
+            started.set()
+            release.wait(timeout=5)
+            real_restart()
+            self.engine.max_context = CTX
+
+        self.engine.restart = slow_restart
+        loader = threading.Thread(target=lambda: self.call("POST", "/models/load", {}))
+        loader.start()
+        self.assertTrue(started.wait(timeout=5))
+        body = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}
+        result = []
+        caller = threading.Thread(target=lambda: result.append(self.call("POST", "/v1/chat/completions", body)))
+        caller.start()
+        time.sleep(0.15)                                                # caller hits prepare() while max_context == 0
+        release.set()
+        loader.join(timeout=5)
+        caller.join(timeout=5)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0][0], 200)
 
 
 class WebUiOff(unittest.TestCase):
@@ -3368,6 +3492,19 @@ class EngineEndTests(unittest.TestCase):
         self.assertNotIn("out of RAM", n)
         self.assertIn("out of RAM", self.note("[maya] done: 47 tokens in 4 s (19.8 tok/s)\n", returncode=1))
 
+    def test_a_crash_is_not_read_as_ram(self):
+        # #1533: Windows' access violation (0xC0000005, as Popen gives it or as a signed int) and Linux' SIGSEGV
+        tail = "[maya] reading the prompt: 12,288 tokens, 40 s so far\n"
+        for rc in (3221225477, -1073741819):
+            n = self.note(tail, returncode=rc)
+            self.assertIn("crashed with an access violation (0xC0000005)", n)
+            self.assertIn("Its last log line: [maya] reading the prompt: 12,288 tokens, 40 s so far", n)
+            self.assertNotIn("out of RAM", n)
+        n = self.note("", returncode=-11)
+        self.assertIn("crashed with a segmentation fault (SIGSEGV)", n)
+        self.assertNotIn("out of RAM", n)
+        self.assertIn("out of RAM", self.note(tail, returncode=-9))   # (Linux' out-of-memory killer)
+
     def test_end_ahead_of_done_marks_the_engine_ended_before_the_request_ends(self):
         import io
         import queue
@@ -3422,6 +3559,65 @@ class EngineEndTests(unittest.TestCase):
         self.assertIn("a hang it caught", self.note("maya ds4 serve: no progress for 600 s during a request - stopping "
                                                     "the engine so the server starts it again (issue #29, #539)\n"))
         self.assertIn("running out of RAM", self.note("ds4: something else\n", returncode=-9))
+
+    def test_gpu_vram_oom_is_not_mislabeled_as_system_ram(self):
+        # #1912: GPU VRAM OOM exits with code 1; death_note must report GPU VRAM OOM, not a system RAM kill.
+        from serve.server import gpu_oom_line
+        cases = (
+            "ds4: cudaMalloc 8 MiB on CUDA0 failed (out of memory; 2 MiB of 24576 MiB free - this GPU is full: raise --reserve-mib or leave it out of the GPU list)\n",
+            "sample_tokens launch: out of memory\n",
+            "exl3: scratch did not allocate\n",
+            "hipMalloc failed: hipErrorOutOfMemory\n",
+            "maya-ds4: cudaMalloc 16 MiB on CUDA0 failed (cudaErrorMemoryAllocation)\n",
+            "sycl: allocation failed: ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY\n",
+        )
+        for line in cases:
+            with self.subTest(line=line.strip()):
+                self.assertEqual(gpu_oom_line(line), line.strip())
+                n = self.note("[maya] reading the prompt: 198,898 of 198,898 tokens, 198 s so far\n" + line, returncode=1)
+                self.assertIn("out of GPU VRAM", n)
+                self.assertIn(line.strip(), n)
+                self.assertNotIn("The usual cause is running out of RAM", n)
+        # Prior server RAM-hint text or host allocation failures must not be misread as GPU VRAM OOM.
+        ram_hint = ("09:32:36 [maya] the engine stopped unexpectedly (exit code 1). The usual cause is running out of RAM: "
+                    "Linux then ends the biggest program (check: sudo dmesg | grep -i -E 'killed process|out of memory')\n")
+        self.assertEqual(gpu_oom_line(ram_hint), "")
+        self.assertIn("running out of RAM", self.note(ram_hint, returncode=1))
+        for non_gpu_oom in (
+            "terminate called after throwing an instance of 'std::bad_alloc'\n",
+            "ds4: host memory allocation failed: out of memory\n",
+            "ds4: cudaHostAlloc failed: out of memory\n",
+            "sycl: ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY\n",
+            "ds4: cudaMalloc 8 MiB failed (invalid argument)\n",
+            "ds4: free VRAM (MiB) before -> after the failed pin: 0 -> 0 - WARNING: a GPU is left near empty and requests can fail with out of memory; set DS4_COPY_PIN=0 in the config's \"env\" (#794)\n",
+        ):
+            with self.subTest(non_gpu_oom=non_gpu_oom.strip()):
+                self.assertEqual(gpu_oom_line(non_gpu_oom), "")
+        # Definitive crash codes (SIGSEGV / Windows access violation) take priority over earlier warnings/OOM lines.
+        warn_then_crash = (
+            "ds4: free VRAM (MiB) before -> after the failed pin: 0 -> 0 - WARNING: a GPU is left near empty and "
+            "requests can fail with out of memory; set DS4_COPY_PIN=0 in the config's \"env\" (#794)\n"
+            "sample_tokens launch: out of memory\n"
+            "[maya] reading the prompt: 4,096 tokens, 3 s so far\n"
+        )
+        n_segv = self.note(warn_then_crash, returncode=-11)
+        self.assertIn("segmentation fault (SIGSEGV)", n_segv)
+        self.assertNotIn("out of GPU VRAM", n_segv)
+        n_av = self.note(warn_then_crash, returncode=-1073741819)
+        self.assertIn("access violation (0xC0000005)", n_av)
+        self.assertNotIn("out of GPU VRAM", n_av)
+        # Later terminal exit-1 engine diagnostic takes priority over an earlier recovered warning or earlier request OOM.
+        earlier_then_exit1 = (
+            "ds4: cudaMalloc 8 MiB on CUDA0 failed (out of memory)\n"
+            "[maya] done: 64 tokens in 2 s (32.0 tok/s)\n"
+            "maya-ds4: unexpected pack header\n"
+        )
+        n_exit1 = self.note(earlier_then_exit1, returncode=1)
+        self.assertIn("stopped itself with an error", n_exit1)
+        self.assertIn("maya-ds4: unexpected pack header", n_exit1)
+        self.assertNotIn("out of GPU VRAM", n_exit1)
+        # SIGKILL (-9) stays Linux's system RAM OOM killer even if an earlier GPU line is still in the tail.
+        self.assertIn("running out of RAM", self.note("sample_tokens launch: out of memory\n", returncode=-9))
 
 
 class Ds4OneGpuSwitchNote(unittest.TestCase):

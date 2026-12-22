@@ -18,6 +18,7 @@
 // (q4_gpu_test_reserve_w<W>) and emulation only: a real card's free memory moves with other processes, which is what
 // the double models.  Usage: run from the repository root.
 
+#if !defined(Q4T_LINKED_LAUNCHERS)
 #include "gpu/q4g_ctx.cu"
 #include "gpu/q4g_attn.cu"
 #include "gpu/q4g_attn_fast.cu"
@@ -25,6 +26,9 @@
 #include "gpu/q4g_elem.cu"
 #include "gpu/q4g_gdn.cu"
 #include "gpu/q4g_gdn_fast.cu"
+#include "gpu/q4g_gemm_tc.cu"
+#include "gpu/q4g_pf_tc.cu"
+#include "gpu/q4g_attn_pf.cu"
 #include "gpu/q4g_gemm.cu"
 #include "gpu/q4g_gemvf.cu"
 #include "gpu/q4g_gemvp.cu"
@@ -32,6 +36,7 @@
 #include "gpu/q4g_gemvx.cu"
 #include "gpu/q4g_dec_mm.cu"
 #include "gpu/q4g_hc.cu"
+#include "gpu/q4g_head.cu"
 #include "gpu/q4g_hcfast.cu"
 #include "gpu/q4g_moe.cu"
 #include "gpu/q4g_moefast.cu"
@@ -40,7 +45,13 @@
 #include "gpu/q4g_qsa.cu"
 #include "gpu/q4g_selftest.cu"
 #include "gpu/q4g_pfil.cu"
+#include "gpu/q4g_fitq.cu"
 #include "gpu/q4g_backend.cu"
+#else
+#include "q4_dev_forward.h"
+#include "gpu/q4g_ctx.h"
+#include "gpu/q4k_fb.h"
+#endif
 
 #include "q4_model.h"
 
@@ -117,6 +128,7 @@ class squeeze final : public q4_dev_ops, public q4_dev_fb {
     void fb(const q4_launch & l, const q4a_fb & a) override { fb_->fb(l, a); }
     void set_fast(bool on) override { fb_->set_fast(on); }
     void set_prompt_fast(bool on) override { fb_->set_prompt_fast(on); }
+    void set_verify_window(bool on) override { fb_->set_verify_window(on); }
     void set_fast_class(uint32_t cls) override { fb_->set_fast_class(cls); }
     void reserve_fast(int dev, uint64_t floats) override { fb_->reserve_fast(dev, floats); }
 
@@ -163,6 +175,8 @@ void test_squeezed(const std::string & name) {
         CHECK(d->refused() == 1, "squeezed: the refusal did not reach the backend (%d)", d->refused());
         CHECK(gpu->info().n_ctx == 512, "squeezed: n_ctx %lld", (long long) gpu->info().n_ctx);
         CHECK(gpu->memory().vram_used > 0, "squeezed: nothing in VRAM");
+        CHECK(gpu->info().description.find("placement retried 1x") != std::string::npos,
+              "squeezed: retry not noted in description: %s", gpu->info().description.c_str());
     }
     // (the whole device again once the backend is gone: the refused attempt's allocations were given back)
     CHECK(emu_free() == fr0, "squeezed: %zu bytes still allocated", fr0 - emu_free());

@@ -386,7 +386,15 @@
    "id": "prefix-reuse",
    "feature": "Prefix reuse between requests: the positions a prompt shares with the conversation's cache are not read again (DONE reused); maya's switch that turns reuse off so that every prompt is read from token 0 (MAYA_GLM_NO_REUSE)",
    "covers": [
-    "setting:MAYA_GLM_NO_REUSE"
+    "setting:MAYA_GLM_NO_REUSE",
+    "setting:MAYA_GLM_REPLY_REUSE",
+    "setting:MAYA_DS4_REPLY_REUSE",
+    "setting:MAYA_HY4_REPLY_REUSE",
+    "setting:MAYA_IK2_REPLY_REUSE",
+    "setting:MAYA_LING_REPLY_REUSE",
+    "setting:MAYA_MM3_REPLY_REUSE",
+    "setting:MAYA_REPLY_REUSE_DEBUG",
+    "setting:MAYA_REUSE_CHECK"
    ],
    "status": "partial: prefix reuse is built and reported (DONE reused; tests/qwen4moe/test_serve.cpp test_cache and the contract test) on the restore points of tests/qwen4moe/test_convo.cpp; a switch that turns reuse off for a cold measurement (GEN cold=1) is not built: 3A (Checks and measurements)",
    "qwen4moe": [
@@ -475,7 +483,8 @@
    "covers": [
     "flag:--prefill-chunk",
     "flag:--chunk",
-    "setting:MAYA_GLM_PREFILL_CHUNK"
+    "setting:MAYA_GLM_PREFILL_CHUNK",
+    "key:hy4/attn_sub"
    ],
    "status": "done",
    "qwen4moe": [
@@ -500,7 +509,8 @@
     "flag:--prefill-gemm",
     "flag:--prefill-tune",
     "flag:--no-prefill-tune",
-    "flag:--prefill-block"
+    "flag:--prefill-block",
+    "setting:MAYA_Q4_RES16"
    ],
    "status": "planned: GPU backend (G12), 4.1 (our own quantised GEMM / GEMM kernels for the prompt) and 3B (HIP with hipBLASLt, optional)",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
@@ -614,6 +624,7 @@
     "setting:MAYA_GLM_RAM_*",
     "setting:MAYA_GLM_PIN_ROOM_MB",
     "setting:MAYA_EXPERT_RAM_GB",
+    "setting:MAYA_EXPERT_HEADROOM_GB",
     "setting:DS4_RAM_MARGIN_GB",
     "setting:DS4_REQUIRE_ALL_RAM",
     "setting:MAYA_DS4_PIN_*",
@@ -759,6 +770,7 @@
     "key:vram_used",
     "key:ram_used",
     "key:ram_gb",
+    "key:ram_kind",
     "key:vram_gb",
     "key:ram",
     "key:ssd_gb",
@@ -862,7 +874,8 @@
    "feature": "The CPU threads the engine computes with (--cpu-threads); INFO cpu_threads",
    "covers": [
     "flag:--cpu-threads",
-    "key:cpu_threads"
+    "key:cpu_threads",
+    "setting:MAYA_Q4_POOL_SPIN_US"
    ],
    "status": "done",
    "qwen4moe": [
@@ -1140,6 +1153,7 @@
     "setting:MAYA_GLM_SPLIT",
     "setting:MAYA_GLM_SPLIT_CARDS",
     "setting:MAYA_GLM_P2P",
+    "setting:MAYA_Q4_GPU_PEER",
     "setting:MAYA_LINK_PICK",
     "setting:MAYA_GLM_PARALLEL_LOAD",
     "branch:serve/server.py:engine_args",
@@ -1163,7 +1177,8 @@
     "flag:--main-gpu",
     "flag:--tp-chunk",
     "flag:--tp-ffn-rows",
-    "setting:IK2_TP"
+    "setting:IK2_TP",
+    "key:split_tp"
    ],
    "status": "planned: GPU backend (G12), 3A (Multi-GPU: tensor parallel --tp N with --main-gpu)",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
@@ -1250,7 +1265,9 @@
    "covers": [
     "flag:--remote-part",
     "flag:--part-from",
-    "flag:--part-serve"
+    "flag:--part-serve",
+    "setting:MAYA_POOL_BIND",
+    "setting:MAYA_POOL_PEER"
    ],
    "status": "planned: GPU backend (G12), 3A (Mixed vendors: a networked part server); D3 lets it follow the merge as \"not yet\"",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
@@ -1264,6 +1281,8 @@
    "feature": "Intel Arc (SYCL): the Level Zero runtime, allocations under the 4 GiB limit, the Intel gates and builds in maya.py",
    "covers": [
     "setting:MAYA_SYCL_MAX_ALLOC_MB",
+    "setting:MAYA_SYCL_MULTI_DEVICE",
+    "branch:maya.py:check_intel_pc",
     "branch:maya.py:compile_engine_intel",
     "branch:maya.py:intel_glm_asked",
     "branch:maya.py:intel_glm_cfg",
@@ -1299,7 +1318,8 @@
     "key:launches",
     "setting:graphs",
     "setting:MAYA_MM3_GRAPH",
-    "setting:IK2_GRAPH"
+    "setting:IK2_GRAPH",
+    "flag:ds4/--graphs-check"
    ],
    "status": "planned: GPU backend (G12), 3A (CUDA graphs for decode)",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
@@ -1340,6 +1360,7 @@
     "key:drafting",
     "key:draft",
     "branch:maya.py:keep_drafting",
+    "branch:maya.py:set_drafting",
     "branch:maya.py:hy4_engine_drafting",
     "branch:maya.py:hy4_both_drafters",
     "branch:serve/server.py:speculation_modes"
@@ -1401,9 +1422,13 @@
    "covers": [
     "flag:--suffix-draft",
     "flag:--lookup",
+    "flag:--lookup-max",
+    "flag:--lookup-match",
+    "flag:--lookup-hot",
     "flag:--lookahead",
     "key:lookup",
     "gen:lookup",
+    "setting:--lookup-max",
     "setting:MAYA_GLM_NGRAM_DRAFT",
     "setting:ngram",
     "setting:MAYA_DS4_LOOKUP_TRUST",
@@ -1441,7 +1466,8 @@
     "key:spec_min_p",
     "setting:IK2_DRAFT_ADAPT",
     "setting:IK2_DRAFT_CONF",
-    "setting:IK2_DRAFT_WIDTH"
+    "setting:IK2_DRAFT_WIDTH",
+    "setting:MAYA_NC_DRAFT_PROG_CONF"
    ],
    "status": "partial: the confidence floor (--spec-min-p, GEN spec_min_p, INFO spec_min_p), the joint cut (GEN spec_cum), the drafts offered whatever their confidence (GEN spec_n_min), the inputs one round checks (GEN spec) and an adaptive length are built (test_draft.cpp); the floor learned per PC by calibration: 3A (Draft length adapts, Calibration)",
    "qwen4moe": [
@@ -1824,12 +1850,29 @@
     "branch:serve/models.py:ablate_args",
     "branch:serve/models.py:ablate_choice"
    ],
-   "status": "planned: 3A (Refusal ablation: flags, INFO, GEN ablate; qwen4moe joins ABLATE_FAMILIES)",
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
-   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
-   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
-   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "-"
+   "status": "done",
+   "qwen4moe": [
+    "--ablate",
+    "--ablate-default",
+    "--ablate-layer",
+    "--ablate-scale",
+    "key:ablate",
+    "key:ablate_default",
+    "gen:ablate"
+   ],
+   "test": [
+    "tests/qwen4moe/test_steer.cpp",
+    "tests/qwen4moe/gpu/test_steer_dev.cpp",
+    "serve/test_qwen4moe_models.py",
+    "tools/test_setup_ablate.py",
+    "tools/test_setup_qwen4moe.py"
+   ],
+   "cuda": "q4_dev_ops::steer (gpu/q4k_elem.h q4k_steer): both writes of every layer, every path (token, verify windows, prompt chunks, --parallel rows)",
+   "hip": "the same kernels as CUDA (gpu/q4k_elem.h, built for HIP)",
+   "sycl": "sycl/q4s_elem.cpp: the same projection",
+   "os": "Linux and Windows (the SYCL backend on Windows 11)",
+   "tested_on": "7 Dec 2026, the shipped direction file: Jupiter V100 32 GB (CUDA sm_70) UD-Q4_K_XL and UD-IQ1_S, Sun Radeon 8065S (HIP gfx1151) UD-IQ1_S, Uranus Arc B580 (SYCL, Windows 11) UD-IQ1_S - tools/ablate_fit.py eval (refusals 99-100% -> 1-2%, verdict ok), the loop check 0/5, and a request without ablate gives the same token ids as no direction file (drafting off on all three, MTP drafting too on Jupiter and Sun)",
+   "note": "the direction file: Qwen4-35B-A3B-refusal-direction.gguf (tools/qwen4/download.json \"ablate\"; fitted on UD-Q4_K_XL at layer 26, maya.ablate.scale 1.75)"
   },
   {
    "id": "vision",
@@ -2089,7 +2132,9 @@
    "covers": [
     "setting:MAYA_HTTP_BACKLOG",
     "setting:MAYA_MODEL_MANAGEMENT",
+    "setting:MAYA_IDLE_UNLOAD_S",
     "setting:MAYA_WEB_UI",
+    "setting:MAYA_NO_OPEN",
     "setting:MAYA_CPU_SENSOR_ROOT"
    ],
    "status": "n/a: the server's own setting; it does not depend on the engine"
@@ -2100,6 +2145,7 @@
    "covers": [
     "setting:MAYA_LOOP_GUARD",
     "setting:MAYA_LOOP_GUARD_COLLAPSE_MAX",
+    "setting:MAYA_LOOP_GUARD_MEMO",
     "setting:MAYA_GLM_LOOP_*",
     "branch:serve/server.py:Service._qwen4moe_guard"
    ],
@@ -2237,7 +2283,9 @@
    "covers": [
     "setting:HY4_*",
     "setting:HY4_GEMV_OLD",
-    "setting:MAYA_IQ*"
+    "setting:MAYA_IQ*",
+    "flag:--pin-experts",
+    "flag:--pin-engram"
    ],
    "status": "n/a: maya-hy4's own kernel, launch, lane and I/O switches (A/B arms, traces, fusions); maya-qwen4moe's kernels are its own (4.1-4.5) and take their own MAYA_Q4_* switches"
   },
@@ -2360,7 +2408,8 @@
     "branch:maya.py:qwen_places",
     "branch:maya.py:q4x_config_migrate",
     "branch:maya.py:mm3_own_dir",
-    "branch:maya.py:glm_draft_length_candidate"
+    "branch:maya.py:glm_draft_length_candidate",
+    "branch:maya.py:compile_engine_qwen4moe_cpu"
    ],
    "status": "n/a: another family's setup detail; maya-qwen4moe's setup is tools/qwen4moe_setup.py (3B)"
   },
@@ -2401,7 +2450,8 @@
     "branch:serve/models.py:context_range",
     "branch:serve/models.py:delete_plan",
     "branch:serve/models.py:runs_from",
-    "branch:serve/models.py:vision_files"
+    "branch:serve/models.py:vision_files",
+    "branch:serve/models.py:folder_size"
    ],
    "status": "done",
    "cuda": "n/a (server side)",

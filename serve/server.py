@@ -63,8 +63,9 @@ from serve import ds4_vision, gpu_map, hy4_vision, ling_vision, loop_guard, mm3_
 from serve import attach, mixed_gpus  # noqa: E402
 from serve import glm_link  # noqa: E402  GLM on an AMD APU + an NVIDIA card ("mixed_gpus")
 from serve import qwen4moe_vision  # noqa: E402  Qwen4: its own Qwen3-VL tower runs in maya-qwen4moe
+from serve import nemochonk_vision  # noqa: E402  NemoChonk: its Pixtral tower runs in maya-nemochonk
 
-ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision, qwen4moe_vision.Vision)  # the engines that run their vision
+ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision, qwen4moe_vision.Vision, nemochonk_vision.Vision)  # the engines that run their vision
 #                                                          tower themselves (hy4_vision.Vision is an mm3_vision.Vision)
 HY4_TEXT_ONLY = "Hy4-Flash with its pictures off"         # (no vision tower loaded: the errors' name for it)
 HY4_LANE_FILE = ROOT / "data" / "hy4-cpu-lane.txt"        # (maya-hy4's 4-bit copies' verdict on this PC: child_env)
@@ -158,13 +159,13 @@ def hy4_tool_pictures_noted(messages: list) -> list:
                                   if isinstance(i, dict) and i.get("type") in ("image", "video") else i for i in c]}
         out.append(m)
     return out
-from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, ChatTemplate, Event, OutputParser,  # noqa: E402
+from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, THINK_AGAIN, ChatTemplate, Event, OutputParser,  # noqa: E402
                             EFFORT_WORDS, QWEN_EFFORT, anthropic_to_messages, check_messages, config_effort,
                             deepseek_effort_kwargs,
                             deepseek_images,
                             effort_kwargs,
                             effort_level, effort_name, literal_tags, mark_literals, media_of, openai_to_messages,
-                            unmark_literals, LiteralMemo, TemplateError)
+                            plain_spans_for_prompt, unmark_literals, LiteralMemo, TemplateError)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
@@ -200,6 +201,33 @@ def mac_free_bytes() -> int | None:
     return sum(int(c.group(1)) for c in counts) * int(size.group(1))
 
 
+def pid_gone(pid: int) -> bool:
+    """Whether a process has ended (gone, or a zombie that only waits to be reaped: its memory is already freed)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:                                    # (EPERM: someone else's process by that number - alive)
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] == "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def linux_avail_bytes() -> int | None:
+    """MemAvailable of /proc/meminfo in bytes (Linux; an APU's GPU memory is this RAM), or None."""
+    try:
+        with open("/proc/meminfo", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
 def wait_gpu_release(pid: int, timeout: float = 60.0):
     """An engine that has ended still holds its GPU memory for a few seconds - the driver frees tens of GB of VRAM and
     its pinned RAM tier after the process is gone - and an engine started at once finds the cards full (the split
@@ -225,7 +253,26 @@ def wait_gpu_release(pid: int, timeout: float = 60.0):
     while time.time() - t0 < timeout:
         pids = gpu_pids() if gpu_pids else None
         if pids is None:
+            # (AMD, no NVML: no GPU list to ask.  The old engine's process gone first, then on Linux - where a
+            #  unified-memory APU's memory is the PC's RAM - until MemAvailable stops rising: a new engine started
+            #  while 100+ GB were still held planned its experts into memory that was not there (Sun, 15 Dec 2026).
+            #  At least the 5 s of before)
+            while time.time() - t0 < timeout and not pid_gone(pid):
+                time.sleep(0.5)
+            if sys.platform.startswith("linux"):
+                prev = linux_avail_bytes()
+                while prev is not None and time.time() - t0 < timeout:
+                    time.sleep(MAC_FREE_POLL_S)
+                    cur = linux_avail_bytes()
+                    if cur is None or cur - prev < MAC_FREE_SETTLE_BYTES:
+                        break
+                    prev = cur
             time.sleep(max(0.0, 5.0 - (time.time() - t0)))
+            took = time.time() - t0
+            if took >= timeout:
+                print(f"[maya] the old engine's memory was not all back after {timeout:.0f} s; starting anyway", flush=True)
+            elif took > 6:
+                print(f"[maya] the old engine has ended and its memory is back ({took:.0f} s)", flush=True)
             return
         if pid not in pids:
             if time.time() - t0 > 1:
@@ -631,6 +678,9 @@ def answer_salad(text: str) -> bool:
 
 # a request's max_tokens lowers the thinking budget only at or below this (Service.run)
 THINK_TINY_LIMIT = 1024
+# NemoChonk (Mistral 5 Nano) thinks at length (5-6K tokens on coding tasks): even with no configured thinking budget,
+# a client max_tokens at or below this keeps an answer reserve and closes [THINK] cleanly at a sentence end.
+NC_THINK_RESERVE_LIMIT = 4096
 # A reasoning block that reaches the thinking budget is closed at the end of its sentence or line, not mid-sentence
 # (#613: an agent's turn closed in the middle of a formula, and the answer after it was garbled): Service._sliced
 # closes it at the first boundary past the budget, and the engine's own close (its think_budget) only comes this many
@@ -926,6 +976,27 @@ def loop_guard_setting(cfg: dict | None, env=None) -> bool:
         return str(v).strip().lower() not in off
     v = (cfg or {}).get("loop_guard")
     return str(v).strip().lower() not in off if isinstance(v, str) else v is not False and v != 0
+
+
+def idle_unload_setting(cfg: dict | None, cli: float | None = None, env=None) -> float:
+    """Seconds without a request before the engine unloads (--idle-unload, "idle_unload_s" in the run config, or the
+    MAYA_IDLE_UNLOAD_S fallback so the setting survives dashboard model switches; 0 = never)."""
+    if cli is not None:
+        return max(0.0, float(cli))
+    v = (cfg or {}).get("idle_unload_s")
+    if v is not None:
+        try:
+            return max(0.0, float(v))
+        except (TypeError, ValueError):
+            return 0.0
+    env = os.environ if env is None else env
+    raw = maya_names.lookup(env, "MAYA_IDLE_UNLOAD_S")
+    if raw is not None and str(raw).strip():
+        try:
+            return max(0.0, float(str(raw).strip()))
+        except ValueError:
+            return 0.0
+    return 0.0
 
 
 def client_stop_strings(req: dict | None) -> list[str]:
@@ -1238,6 +1309,53 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
             print(f"[maya] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
 
 
+_HOST_OOM_RE = re.compile(
+    r"std::bad_alloc|\b(?:cudaHostAlloc|cudaMallocHost|hipHostMalloc|hipHostAlloc|malloc_host|"
+    r"VirtualAlloc|posix_memalign)\b|ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY|"
+    r"\bout of host memory\b|\bhost (?:memory|buffer|allocation)\b|"
+    r"\bsystem ram\b|\bpinned host\b|\bpagefile\b|\bcommit limit\b|\bmmap failed\b",
+    re.I,
+)
+_RECOVERED_WARN_RE = re.compile(
+    r"\bWARNING\b|can fail with out of memory|stages them as before|falling back|recovered|skipped",
+    re.I,
+)
+_GPU_OOM_DIRECT = re.compile(
+    r"cudaErrorMemoryAllocation|hipErrorOutOfMemory|CL_MEM_OBJECT_ALLOCATION_FAILURE|"
+    r"ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY|PI_ERROR_OUT_OF_DEVICE_MEMORY|UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY|"
+    r"this GPU is full|scratch did not allocate|"
+    r"\b(?:cudaMalloc|hipMalloc|cudaMallocAsync|hipMallocAsync)\b.*"
+    r"(?:out of memory|cudaErrorMemoryAllocation|hipErrorOutOfMemory|memory allocation)",
+    re.I,
+)
+_GPU_OOM_CTX = re.compile(
+    r"\b(?:cuda\d*|hip|sycl|level[\s_-]?zero|gpu\s*\d*|vram|cublas|rocblas|exl3|launch)\b",
+    re.I,
+)
+_GPU_OOM_EXPLICIT_DEV_TEXT = re.compile(r"\bout of (?:gpu|device|video)\s+memory\b|\bout of vram\b", re.I)
+_GPU_OOM_TEXT = re.compile(r"\bout of memory\b", re.I)
+
+
+def gpu_oom_line(tail: str) -> str:
+    """Return the last terminal engine log line indicating GPU VRAM exhaustion, or '' if none (#1912)."""
+    for raw in reversed(tail.splitlines()):
+        ln = raw.strip()
+        if not ln:
+            continue
+        # Stop at the previous completed request so earlier warnings cannot mask a later unrelated exit.
+        if "[maya] done:" in ln or ln.startswith("DONE "):
+            break
+        if "[maya]" in ln or "dmesg" in ln or "running out of RAM" in ln:
+            continue
+        if _RECOVERED_WARN_RE.search(ln) or _HOST_OOM_RE.search(ln):
+            continue
+        if _GPU_OOM_DIRECT.search(ln) or _GPU_OOM_EXPLICIT_DEV_TEXT.search(ln):
+            return ln
+        if _GPU_OOM_TEXT.search(ln) and _GPU_OOM_CTX.search(ln):
+            return ln
+    return ""
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -1280,6 +1398,8 @@ class StrataEngine:
         self.vram = []                   # VRAM lines: what each part holds on its GPU (the Monitor's GPU map)
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total, reuse, ms) prompt progress while a prompt is read, from PP lines
+        self.stat = None                 # latest STAT line (cleared on reload/restart so Monitor tiers never go stale)
+        self.stat_history = collections.deque(maxlen=120)
         try:                             # a ready-made engine's BUILD.json says its version
             self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
         except (OSError, ValueError):
@@ -1436,8 +1556,28 @@ class StrataEngine:
             return True
         if line.startswith("NOTE "):
             print("[maya] " + line[5:].strip(), flush=True)
+            if line.startswith("NOTE reuse-check "):
+                self._reuse_note(line)
             return True
         return False
+
+    def _reuse_note(self, line: str, turns=None) -> None:
+        """MAYA_REUSE_CHECK=1: the engine's reuse-check line (maya-ds4's DS4_REUSE_CHECK=1) read against its
+        request's turns (Service.reuse_turns; one conversation: `turns`, --parallel: by its rid) - the line that says
+        which turn its first difference falls in.  Never raises: it runs on the engine's output thread."""
+        if not reuse_check_on():
+            return
+        try:
+            f = dict(kv.split("=", 1) for kv in line.split()[2:] if "=" in kv)
+            rid = int(f.get("rid", "-1"))
+            if turns is None:
+                turns = self.__dict__.get("_reuse_turns", {}).get(rid)
+            if not turns:
+                return
+            print(reuse_check_text(turns["turns"], turns["n"], int(f["first_diff"]), rid, int(f.get("reused", "-1"))),
+                  flush=True)
+        except Exception as e:   # (a line this server does not know: said, never fatal)
+            print(f"[maya] reuse-check: the engine's line was not read ({type(e).__name__})", flush=True)
 
     def death_note(self) -> str:
         """Why the engine most likely ended, from the end of its log: its own watchdog (issue #29), a GPU's fault it
@@ -1470,12 +1610,29 @@ class StrataEngine:
                     "failed - not a lack of RAM; a fresh engine starts with the next request. "
                     + (f"Its log line: {hit[:600]} - please" if hit else "The lines above in its log name it; please")
                     + " report it at github.com/mw00/project-maya/issues.")
-        if rc == 1:   # (#1306: an engine that stops itself names why in its last line, "maya-ik2: ..." - not a lack of RAM)
+        if rc in (-11, 3221225477, -1073741819):   # (#1533: SIGSEGV, Windows' 0xC0000005 - definitive crash beats earlier log lines)
+            kind = "a segmentation fault (SIGSEGV)" if rc == -11 else "an access violation (0xC0000005)"
+            hit = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), "")
+            return (f"The engine crashed with {kind} - a bug, not a lack of RAM; a fresh engine starts with the "
+                    "next request. " + (f"Its last log line: {hit[:600]} - please" if hit else "Please")
+                    + " report it at github.com/mw00/project-maya/issues with its log, the model, the settings and "
+                    "maya-report.txt.")
+        if rc == 1:   # (#1306: terminal engine diagnostic takes priority over any earlier warning)
             hit = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), "")
             if re.match(r"maya-[\w.-]+: \S", hit):
+                if gpu_oom_line(hit):
+                    return ("The engine ran out of GPU VRAM (not system RAM); a fresh engine starts with the next request. "
+                            f"Its log line: {hit[:600]} - raise --vram-reserve-mib / --reserve-mib, close other programs "
+                            "using the GPU, or lower --max-context.")
                 return ("The engine stopped itself with an error, not for a lack of RAM; a fresh engine starts with "
                         f"the next request. Its log line: {hit[:600]} - please report it at "
                         "github.com/mw00/project-maya/issues.")
+        if rc != -9:   # (#1912: explicit GPU VRAM OOM is not a system RAM kill; SIGKILL -9 stays Linux's RAM OOM killer)
+            oom = gpu_oom_line(tail)
+            if oom:
+                return ("The engine ran out of GPU VRAM (not system RAM); a fresh engine starts with the next request. "
+                        f"Its log line: {oom[:600]} - raise --vram-reserve-mib / --reserve-mib, close other programs "
+                        "using the GPU, or lower --max-context.")
         return ("The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | "
                 "grep -i -E 'killed process|out of memory'); Windows slows down instead. Close other programs or use a "
                 "smaller model (Q2_0 / IQ2_XS).")
@@ -1925,6 +2082,8 @@ class StrataEngine:
                     self._parse_stat(line)
                 elif line.startswith("NOTE "):                # what happens to the kept conversations
                     print("[maya] " + line[5:].strip(), flush=True)
+                    if line.startswith("NOTE reuse-check "):  # (MAYA_REUSE_CHECK: this request's own)
+                        self._reuse_note(line, (sampling or {}).get("_turns"))
                 elif line.startswith("DP "):                 # the drafts' split, right before this request's DONE
                     self._parse_dp(line)
                 elif line.startswith("DONE"):
@@ -2051,6 +2210,9 @@ class StrataEngine:
         rid = next(self._rids)
         ends0 = self._asked_end()                         # (_ended_itself: what the server asked of the engine)
         q: queue.Queue = queue.Queue()
+        turns = (sampling or {}).get("_turns")             # (MAYA_REUSE_CHECK: _route reads its reuse-check line)
+        if turns is not None:
+            self.__dict__.setdefault("_reuse_turns", {})[rid] = turns
         with self._routes_lock:
             self._routes[rid] = q
         self._tls.rid = rid
@@ -2058,6 +2220,9 @@ class StrataEngine:
         self.progress = None
         self.prefill_tok_s_mean = None
         keys = self.sampling_keys(sampling or {}) + f" rid={rid}"
+        slot = (sampling or {}).get("id_slot")           # llama.cpp's id_slot: this conversation only (GEN slot=<n>)
+        if isinstance(slot, int) and not isinstance(slot, bool) and slot >= 0:
+            keys += f" slot={slot}"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         done = False
         try:
@@ -2181,6 +2346,7 @@ class StrataEngine:
                 if self._routes.get(rid) is q:                # (a restarted engine's table may hold another one)
                     del self._routes[rid]
             self.__dict__.get("_paused", set()).discard(rid)
+            self.__dict__.get("_reuse_turns", {}).pop(rid, None)
             self._tls.rid = None
 
     def pause(self, keep: bool = False):
@@ -2201,7 +2367,7 @@ class StrataEngine:
         except OSError:
             pass
 
-    def stop(self):
+    def cut(self):
         """End the request in flight at its next step (its answer is cut there)."""
         self._ask_end()
         if self.can_stop:
@@ -2306,8 +2472,11 @@ class Vision:
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True):
         # (no "model": no text model - Inkling 2's encoder reads its pictures from the mmproj alone)
         args = [cfg["exe"], "--mmproj", cfg["mmproj"]] + (["--model", cfg["model"]] if cfg.get("model") else [])
-        if cfg.get("gpu") is True or isinstance(cfg.get("gpu"), int):   # "gpu": <n> means GPU <n>: still --gpu
+        gpu = cfg.get("gpu")   # "gpu": <n> means GPU <n>: still --gpu ("gpu": false is a bool, not GPU 0)
+        if gpu is True or type(gpu) is int:
             args.append("--gpu")
+        else:   # on the CPU with CUDA hidden: no context on a GPU either (as the on-demand CPU start)
+            env = dict(env if env is not None else os.environ, CUDA_VISIBLE_DEVICES="")
         if cfg.get("threads"):
             args += ["--threads", str(cfg["threads"])]
         if cfg.get("max_tokens"):
@@ -2677,7 +2846,21 @@ def vision_footprint(vcfg: dict, env: dict, cache_file: Path, gpu: int) -> tuple
 
 
 trained_context = models.trained_context            # (the context a model was trained for: serve/models.py)
+
+
+def start_trained_context(svc, cfg: dict) -> threading.Thread | None:
+    """Qwen4-35B-A3B's trained context (its GGUF's qwen4exp.context_length, a FITQ file's max_position_embeddings:
+    serve/models.py trained_context_of), read in the background into svc.trained_context - the top of the dashboard's
+    Context size slider; the config's own --max-context and everything else stay as they are.  None: no model file
+    named."""
+    args = [str(x) for x in cfg.get("args") or []]
+    if not any(f in args[:-1] for f in ("--model", "--gguf", "-m")):
+        return None
+    t = threading.Thread(target=lambda: setattr(svc, "trained_context", models.trained_context_of(cfg)), daemon=True)
+    t.start()
+    return t
 trained_context_ds4 = models.trained_context_ds4
+pack_model_name_ds4 = models.pack_model_name_ds4
 
 
 def gpu_list(cfg: dict) -> list[int]:
@@ -2695,7 +2878,19 @@ def engine_args(cfg: dict) -> list[str]:
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32")."""
     args = list(cfg["args"])
     # (maya-ik2 on two GPUs splits by experts, not layers - its --gpus 2 is in the config's args)
-    if len(gpu_list(cfg)) > 1 and "--layer-split" not in args and models.family(cfg) not in ("ik2", "ling"):
+    gl = gpu_list(cfg)
+    if len(gl) > 1 and models.family(cfg) in ("qwen4moe", "nemochonk") and cfg.get("backend") not in ("metal", "intel"):
+        # child_env exposes the selected cards via CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES, so the engine sees
+        # runtime ordinals 0..N-1.  Remap legacy configs that stored physical card ids (e.g. --gpus 1,2) and add
+        # --gpus when absent.
+        vis = ",".join(str(i) for i in range(len(gl)))
+        if "--gpus" in args:
+            idx = args.index("--gpus")
+            if idx + 1 < len(args):
+                args[idx + 1] = vis
+        else:
+            args += ["--gpus", vis]
+    if len(gl) > 1 and "--layer-split" not in args and models.family(cfg) not in ("ik2", "ling"):
         args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
     # --parallel N: each extra conversation's rings and KV come out of the experts' room, and the prompt path
     # needs its own room there.  On a card the model already fills (Maya-XS leaves ~130 MB) the third
@@ -2857,6 +3052,14 @@ def child_env(cfg: dict) -> dict:
     # engine settings the config carries (AMD: the GEMM tuning table), under BOTH names: env_in left the config with the
     # older MAYA_ one, and some of the engines' settings are read by their MAYA_ name alone (issue #686)
     maya_names.export_env(env, cfg.get("env"))
+    # Intel Arc SYCL on Linux/WSL2: enable Level Zero immediate command lists by default when the user has not set
+    # them (neither in the shell environment nor in cfg["env"]). Windows is left untouched.
+    _sycl_args = cfg.get("args") or []
+    _is_sycl = (cfg.get("backend") in ("intel", "sycl") or
+                ("--backend" in _sycl_args[:-1] and _sycl_args[_sycl_args.index("--backend") + 1] == "sycl"))
+    if _is_sycl and sys.platform.startswith("linux"):
+        env.setdefault("UR_L0_USE_IMMEDIATE_COMMANDLISTS", "1")
+        env.setdefault("SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS", "1")
     # DeepSeek's fast prompt reading (the config's "fast_prefill", the Models page's switch, --fast-prefill on|off):
     # the long prompt's skip as a per-layer cone in maya-ds4 (DS4_YOCO_CONE).  Opt-in - the same sums, but a kernel's
     # choice goes by its row count, so the bits (and an answer) can shift slightly; a config without it: the engine's
@@ -3160,6 +3363,81 @@ def deepseek_restore_points_fast(ids, user_id, system_id=None, tail=512, least=N
     return out
 
 
+# MAYA_REUSE_CHECK=1: a long conversation read again from far back although the engine held it.  The DeepSeek
+# engine's DS4_REUSE_CHECK=1 says, for each request, where its prompt first differs from the states it holds
+# (`NOTE reuse-check rid=<id> ... first_diff=<n> ...`); the server names the turn of the conversation as rendered that
+# token falls in - its place among the turns, its role, how deep into it - so a change a client made to its history
+# shows without its text.  Off by default; off, nothing is computed and no line is added.
+def reuse_check_on() -> bool:
+    """MAYA_REUSE_CHECK=1: the reuse-check lines (anything else: off)."""
+    return os.environ.get("MAYA_REUSE_CHECK", "") == "1"
+
+
+def deepseek_turns(ids, openers: dict, tool_head=(), think_end=None) -> list:
+    """The turns of a DeepSeek prompt as the template rendered it -> [(start, role, think_end_at), ...] in order.  A
+    turn opens with its role's special token (openers: id -> role; <｜System｜>, <｜User｜>, <｜Assistant｜>,
+    <｜latest_reminder｜>), the template's own and never a message's text (render_ids).  So the tool results after an
+    answer and a user message after them are one user turn, as DeepSeek renders them (merge_tool_messages), and the
+    prompt's last turn is the open answer's <｜Assistant｜>.  A user turn whose first block is a tool result (its ids
+    start with tool_head, <tool_result>'s leading pieces) is "tool".  think_end_at: an assistant turn's </think> (-1:
+    none).  By list.index, a pass an opener (DeepSeek's tokenizer: 6.5 ms for 190K ids, 399 turns, measured)."""
+    ids = ids if isinstance(ids, list) else list(ids)
+    found = []
+    for oid, role in openers.items():
+        if oid is None:
+            continue
+        i = -1
+        while True:
+            try:
+                i = ids.index(oid, i + 1)
+            except ValueError:
+                break
+            found.append((i, role))
+    found.sort()
+    head, turns = list(tool_head), []
+    for k, (s, role) in enumerate(found):
+        end = found[k + 1][0] if k + 1 < len(found) else len(ids)
+        if role == "user" and head and ids[s + 1:s + 1 + len(head)] == head:
+            role = "tool"
+        te = -1
+        if role == "assistant" and think_end is not None:
+            try:
+                te = ids.index(think_end, s + 1, end)
+            except ValueError:
+                pass
+        turns.append((s, role, te))
+    return turns
+
+
+def turn_at(turns: list, pos: int) -> tuple:
+    """(k, role, into, part) of token `pos` in deepseek_turns' turns: k counts from 1 (0: before the first turn, the
+    BOS), into = pos - its turn's opener, part = "reasoning" (up to its </think>) or "answer" (after it) in an
+    assistant turn that has a </think>, else ""."""
+    k = bisect.bisect_right([t[0] for t in turns], pos)
+    if k == 0:
+        return 0, "start", pos, ""
+    s, role, te = turns[k - 1]
+    part = ("answer" if pos > te else "reasoning") if role == "assistant" and te >= 0 else ""
+    return k, role, pos - s, part
+
+
+def reuse_check_text(turns: list, n: int, first_diff: int, rid=None, reused=None) -> str:
+    """The server's reuse-check line for the engine's: where first_diff (and the reuse the engine took) fall in
+    the conversation as rendered.  Positions, roles and counts only - no text, no token ids."""
+    def where(pos, short=False):
+        if pos >= n:   # (an identical prompt sent again; or a continuation's longer prompt - the server's own call)
+            return f"the end of the {n}-token prompt or past it (no difference inside it)"
+        k, role, into, part = turn_at(turns, pos)
+        return (f"message #{k}{'' if short else f' of {len(turns)}'} (role {role}{', ' + part if part else ''}, "
+                f"{into} tokens into that message)")
+    s = f"[maya] reuse-check: first_diff token {first_diff} = {where(first_diff)}"
+    if reused is not None and reused >= 0:
+        s += f"; reused {reused} = " + (where(reused, True) if reused > 0 else "none")
+    if rid is not None and rid >= 0:
+        s += f"; rid {rid}"
+    return s
+
+
 class Detokenizer:
     """Incremental decode: each token's bytes go through an incremental UTF-8 decoder, which emits the complete
     characters and holds a multi-byte character split across tokens until it is complete (invalid bytes become
@@ -3191,9 +3469,9 @@ def speculation_modes(info: dict, dspark=None, lookup=None) -> list:
             return float(v) > 0
         except (TypeError, ValueError):
             return False
-    if info.get("engine_kind") == "ling" and "spec" in info:
-        # (maya-ling's INFO spec=: what its start decided - mtp+lookup, mtp, lookup or off; its mtp= says only that the
-        #  draft block is loaded, also where the measurement then kept drafting off)
+    if info.get("engine_kind") in ("ling", "nemochonk", "qwen4moe") and "spec" in info:
+        # (maya-ling / maya-nemochonk / maya-qwen4moe INFO spec=: what its start decided - mtp+lookup, mtp, lookup or off/none;
+        #  mtp= alone only says whether the draft block is loaded)
         return [{"mtp": "MTP", "lookup": "Lookup"}[p] for p in str(info["spec"]).split("+") if p in ("mtp", "lookup")]
     modes = []
     ds = dspark if dspark is not None else info.get("dspark")
@@ -3224,6 +3502,11 @@ class RequestStat:
     def __init__(self):
         self.first_token = None
         self.spec_off = False                           # it asked for no drafting (spec=1)
+        self.generated = 0
+        self.phase = "reading the prompt"
+        self.prompt_tokens = 0
+        self.started = None
+        self.max_tokens = None
         self.base = None                                # (time, generated) at the window's start: the rate counts from it
         self.samples = collections.deque(maxlen=4096)   # the samples inside the window, oldest first
 
@@ -3301,6 +3584,7 @@ class Service:
         self.config_path = None                          # the run config (a context change is saved into it)
         self.savings = None                              # serve/savings.py's Ledger: what the API would have charged
         self.model_dir = None                            # the model's folder (free disk on the dashboard)
+        self.pack_model_name = None                      # GGUF general.name recorded in ds4.txt (1017 vs 1214)
         self.model_label = None                          # what runs, as users see it: "MiniMax M3.1 · Maya-XS"
         self.trained_context = None                      # what the model was trained for (its GGUF): the slider's top
         self.lookup = None                               # DeepSeek's prompt lookup (--suffix-draft above 0); the others' INFO says
@@ -3331,8 +3615,8 @@ class Service:
         glm_turn_ids = (_special_ids("<|assistant|>") + _special_ids("<|system|>")) \
             if (glm_role_stop and _special_ids("<|user|>") and _special_ids("<|observation|>") and
                 _special_ids("<|assistant|>")) else []
-        self.stop_ids = set(_special_ids(IM_END) + _special_ids("<|endoftext|>") + _special_ids("<|user|>") +
-                            _special_ids("<|observation|>") + glm_turn_ids +
+        self.stop_ids = set(_special_ids(IM_END) + _special_ids("</s>") + _special_ids("<|endoftext|>") +
+                            _special_ids("<|user|>") + _special_ids("<|observation|>") + glm_turn_ids +
                             # DeepSeek-V4.1 ends a turn with its EOS (and would start the next with <｜User｜>)
                             _special_ids("<｜end▁of▁sentence｜>") + _special_ids("<｜User｜>") +
                             # MiniMax-M3.1 with [e~[ (and would start the next turn with ]~b])
@@ -3366,7 +3650,8 @@ class Service:
         # (Hy4-flash with its suffixed </think:..>, which the pack's tokenizer names </think> in what the server reads)
         end = _special_ids("</mm:think>") if getattr(template, "minimax", False) else \
             (_special_ids("</think%s>" % template.hy4_tag) or _special_ids("</think>")) \
-            if getattr(template, "hy4", False) else _special_ids("</think>")
+            if getattr(template, "hy4", False) else (_special_ids("[/THINK]") if getattr(template, "nemochonk", False)
+                                                       else _special_ids("</think>"))
         self.think_end_id = end[0] if end else None
         # Inkling 2 writes no think tags: its reasoning is a typed segment, <|content_thinking|> ... <|end_message|>,
         # and its answer the next message's <|message_model|><|content_text|> (or a call).  Its thinking budget closes
@@ -3378,6 +3663,12 @@ class Service:
                                                        "<|content_text|>"))
             if op and em and mm and tx:
                 self.think_open_id, self.think_close_ids, self.think_text_id = op[0], [em[0], mm[0]], tx[0]
+        # NemoChonk / Mistral 5: the model writes [THINK] as token 34 before its reasoning and [/THINK] as token 35
+        # at its end (the end id is set above from [/THINK]); the opening token's text is dropped from the reasoning.
+        if getattr(template, "nemochonk", False):
+            op = _special_ids("[THINK]")
+            if op:
+                self.think_open_id = op[0]
         # the tokens the engine itself ends a request at, whatever the server does (see THINK_RESTARTS): a pack
         # tokenizer that names its "eos" (DeepSeek's, MiniMax's: their engines' --eos default) ends there only; the
         # GLM/Qwen engine ends at every turn-end token of its vocabulary (GLM: <|endoftext|>, <|user|>,
@@ -3444,13 +3735,45 @@ class Service:
         if n is not None and not (isinstance(top, int) and top >= n):
             raise ValueError("logprobs: this model's engine does not report token log-probabilities (the DeepSeek "
                              "engine does - update Maya (./maya.sh --setup) if it is that one)")
+        # id_slot (llama.cpp's): pin the request to one conversation (GEN slot=<n>); only engines that advertise
+        # INFO slot=1 honour it - others would silently ignore it
+        slot = req.get("id_slot")
+        if slot is not None:
+            if isinstance(slot, bool) or not isinstance(slot, int) or slot < -1:
+                raise ValueError("id_slot: an integer >= 0 (or -1 for auto) is needed")
+            if slot >= 0:
+                info = getattr(self.engine, "info", None) or {}
+                if info.get("slot") != 1:
+                    eng = info.get("engine_kind") or info.get("engine") or "this engine"
+                    raise ValueError(f"id_slot is not supported by {eng}")
+                n_slots = getattr(self.engine, "multi", 0) or 1
+                if slot >= n_slots:
+                    raise ValueError(
+                        f"id_slot={slot} is out of range (this engine has {n_slots} "
+                        f"conversation{'s' if n_slots != 1 else ''}: 0..{n_slots - 1})")
+
+    def _is_deepseek_1214(self) -> bool:
+        """Select DeepSeek-V4.1-Flash-1214's span-based tokenization (keeps 1017 models unchanged)."""
+        if not getattr(self.template, "deepseek", False):
+            return False
+        if getattr(self.template, "deepseek_1214", False):
+            return True
+        return any("1214" in str(v or "") for v in (self.model, self.model_label, self.model_dir, self.pack_model_name))
 
     def render_ids(self, messages, tools, kwargs, suffix="") -> list[int]:
         """The template rendered for `messages` and `tools` (+ `suffix`, text the server appends to the prompt) and
         tokenized.  A special token's text inside a message or a tool is encoded as that text; only the literals the
         template (or the suffix) writes are special tokens."""
-        memo = prompt_memo_on()
         turn_mark("render_start")
+        if self._is_deepseek_1214():
+            # DeepSeek-V4.1-Flash-1214: encoding.py returns a _Prompt whose special_spans mark every template control
+            # token, genuine image placeholder, and assistant-only grounding marker (<｜ref｜>, <｜box｜>, <｜point｜>,
+            # <｜polygon｜>).  Everything outside those spans is tokenized as ordinary literal text.
+            prompt = self.template.render(messages, tools=tools, **kwargs)
+            turn_mark("rendered")
+            plain = plain_spans_for_prompt(prompt)
+            return self.tok.encode(str(prompt) + suffix, parse_special=True, plain=plain)
+        memo = prompt_memo_on()
         if memo:
             if getattr(self, "_lit_memo", None) is None:   # (_prompt_memo first: another request's thread reads it once _lit_memo is set)
                 self._prompt_memo = PromptMemo(self.tok, self.literals)
@@ -3483,6 +3806,21 @@ class Service:
             return self.tok.encode(prompt + suffix, parse_special=True)
         prompt, plain = unmark_literals(prompt, self.literals)
         return self.tok.encode(prompt + suffix, parse_special=True, plain=plain)
+
+    def reuse_turns(self, ids) -> dict:
+        """MAYA_REUSE_CHECK=1: a DeepSeek prompt's turns (deepseek_turns) for the engine's reuse-check line ->
+        {"n": len(ids), "turns": [...]}.  The openers' ids and <tool_result>'s leading pieces are found once."""
+        spec = getattr(self, "_ds_turn_spec", None)
+        if spec is None:
+            def one(s):
+                v = self.tok.encode(s, parse_special=True)
+                return v[0] if len(v) == 1 else None
+            openers = {one("<｜System｜>"): "system", one("<｜User｜>"): "user", one("<｜Assistant｜>"): "assistant",
+                       one("<｜latest_reminder｜>"): "latest_reminder"}
+            head = list(self.tok.encode("<tool_result>"))
+            spec = self._ds_turn_spec = (openers, head[:-1] or head)   # (its last piece may join the result's text)
+        openers, head = spec
+        return {"n": len(ids), "turns": deepseek_turns(ids, openers, head, self.think_end_id)}
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
@@ -3569,6 +3907,8 @@ class Service:
                       "(a minute or two) ...", flush=True)
             self.engine.restart()
             self.unloaded = False
+            with self.status_lock:
+                self.last_request_at = time.time()
             # the FIFO's places are the conversations the restarted engine reports: a start that came back with other
             # numbers (a different --parallel, no multi= at all) queued or over-admitted every request from here on
             places = max(1, int(getattr(self.engine, "multi", 0) or 1))
@@ -3680,16 +4020,17 @@ class Service:
 
     def _restart_with(self, n: int):
         if hasattr(self.engine, "set_context"):
-            # QUIT, not a kill: an engine writes what it keeps (its conversations) before the restart (PROTOCOL 1.1)
-            proc = getattr(self.engine, "proc", None)
-            if proc is not None and proc.poll() is not None:
-                pass                                     # (it has ended already: a failed start, nothing to QUIT)
-            elif hasattr(self.engine, "close"):
-                self.engine.close()
-            else:
-                self.engine.stop()
-            self.engine.set_context(n)
-            self.engine.restart()
+            with self._engine_start:
+                # QUIT, not a kill: an engine writes what it keeps (its conversations) before the restart (PROTOCOL 1.1)
+                proc = getattr(self.engine, "proc", None)
+                if proc is not None and proc.poll() is not None:
+                    pass                                     # (it has ended already: a failed start, nothing to QUIT)
+                elif hasattr(self.engine, "close"):
+                    self.engine.close()
+                else:
+                    self.engine.stop()
+                self.engine.set_context(n)
+                self.engine.restart()
         else:                                            # the mock engine: nothing to start
             time.sleep(float(os.environ.get("MAYA_MOCK_RELOAD_S", "2")))
             self.engine.max_context = n
@@ -4155,12 +4496,22 @@ class Service:
         """The hardware sampler behind GET /metrics (serve/telemetry.py), recording this server's tok/s too."""
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
+            extra_amd, extra_nv = None, None
+            if getattr(self.engine, "mixed_on", False):
+                mcfg = getattr(self.engine, "mixed_cfg", None) or {}
+                h_be = mcfg.get("helper_backend") or ("cuda" if getattr(self, "backend", None) == "hip" else "hip")
+                h_gpu = int(mcfg.get("gpu", 0) or 0)
+                if h_be == "hip":
+                    extra_amd = [h_gpu]
+                elif h_be == "cuda":
+                    extra_nv = [h_gpu]
             self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
                                                     "prefill_tok_s_mean": self._prefill_tok_s_mean()},
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
                                        amd=getattr(self, "backend", None) == "hip",
                                        intel=getattr(self, "backend", None) == "intel",
+                                       extra_amd=extra_amd, extra_nv=extra_nv,
                                        busy=lambda: bool(self.active or self.status.get("busy") or self.status.get("queued")))
             if isinstance(self.engine, StrataEngine):
                 self.engine.gpu_busy = self._gpu_busy     # the stall watchdog's third sign of work
@@ -4238,7 +4589,7 @@ class Service:
             r = self.latest_request if self.latest_request in self.current_requests else None
         if not s.get("busy") or r is None:
             return 0.0
-        return s["generated"] / max(1e-6, time.time() - r.first_token)
+        return r.generated / max(RATE_MIN_SPAN_S, time.time() - r.first_token)
 
     def _prefill_tok_s_mean(self):
         """Engine-reported mean over newly read tokens, excluding the cached prefix."""
@@ -4316,11 +4667,15 @@ class Service:
         if not report:
             return None
         proc = getattr(self.engine, "proc", None)
+        part = getattr(self.engine, "part", None)
         v = self.vision
         vproc = getattr(v, "proc", None) if v is not None else None
         lent = v is not None and getattr(v, "lend", None) is not None and (vproc is not None or getattr(v, "owed", False))
         listed = {pid for c in cards or [] for pid in c.get("procs") or {}}
-        return gpu_map.view(report, cards, nvml_pids(proc.pid if proc is not None else None, listed),
+        eng_pids = set(nvml_pids(proc.pid if proc is not None else None, listed) or ())
+        if part is not None:
+            eng_pids |= set(nvml_pids(part.pid, listed) or ())
+        return gpu_map.view(report, cards, eng_pids or None,
                             nvml_pids(vproc.pid if vproc is not None else None, listed), lent)
 
     # the GLM engine's live STAT values (StrataEngine._parse_stat) exported as gauges: key -> help
@@ -4348,6 +4703,13 @@ class Service:
                  "vram_used": "Expert slots in use in VRAM", "vram_slots": "Expert slots in VRAM",
                  "ram_used": "Expert slots in use in RAM", "ram_slots": "Expert slots in RAM"}
     PROM_STAT_COUNTERS = {"eg_lookup_rows", "eg_lookup_hits", "eg_lookup_reads"}
+    # the DeepSeek engine's turns by how many answers shared them (--parallel's STAT, #1352): a round's tokens and time
+    # by the answers in it, a prompt piece's by the answers beside it (0: read alone) - totals since the engine started
+    PROM_TURNS = {"dec_tok": ("maya:decode_tokens_total", "Tokens written in rounds of that many answers", 1),
+                  "dec_ms": ("maya:decode_seconds_total", "Time of the rounds of that many answers", 1000),
+                  "pp_tok": ("maya:read_tokens_total", "Prompt tokens read with that many answers beside", 1),
+                  "pp_ms": ("maya:read_seconds_total", "Time of the prompt pieces read with that many answers beside",
+                            1000)}
 
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
@@ -4410,13 +4772,24 @@ class Service:
         rows += [(f"maya:engine_{k}", "counter" if k in self.PROM_STAT_COUNTERS else "gauge", h, stat[k])
                  for k, h in self.PROM_STAT.items()
                  if isinstance(stat.get(k), (int, float)) and not isinstance(stat.get(k), bool)]
+        turns = sorted((name, int(n), v) for k, v in stat.items() for name, _, n in [k.rpartition("_")]
+                       if name in self.PROM_TURNS and n.isdigit() and isinstance(v, (int, float)))
+        for name, n, v in turns:
+            metric, help_, unit = self.PROM_TURNS[name]
+            rows.append((f'{metric}{{answers="{n}"}}', "counter", help_, v / unit))
         for category, values in (("cache", self.responses.stats()), ("jobs", self.response_jobs.stats())):
             gauges = {"entries", "blocks", "bytes", "inflight_bytes", "peak_inflight_bytes", "max_entries",
                       "max_bytes", "ttl_s", "records", "running", "queued", "event_bytes", "readers"}
             rows += [(f"maya:responses_{category}_{key}", "gauge" if key in gauges else "counter",
                       f"Responses {category} {key}", value) for key, value in values.items()]
-        return "".join(f"# HELP {name} {help_}\n# TYPE {name} {kind}\n{name} {value}\n"
-                       for name, kind, help_, value in rows)
+        out, said = [], set()
+        for name, kind, help_, value in rows:   # (a labelled metric's HELP and TYPE once, before its first series)
+            base = name.split("{", 1)[0]
+            if base not in said:
+                said.add(base)
+                out.append(f"# HELP {base} {help_}\n# TYPE {base} {kind}\n")
+            out.append(f"{name} {value}\n")
+        return "".join(out)
 
     def v1_status(self) -> dict:
         """GET /v1/status: what this server is and does, for a client that would rather ask than guess (a front-end
@@ -4542,6 +4915,8 @@ class Service:
                     # which the model may still go on with in words.  Where the engine reads starts= (maya-ik2), the
                     # message opens with one of the tools' names and the call's segment, as the model picks
                     starts = self._call_openings(tools)
+            elif getattr(self.template, "nemochonk", False):
+                prefill = "[TOOL_CALLS]" + (f"{force}[ARGS]" if force else "")
             else:
                 prefill = CALL_START + (force if glm_calls else "\n" + (f"<function={force}>\n" if force else ""))
         if not prefill and not tools and getattr(self.template, "inkling", False) and \
@@ -4574,9 +4949,21 @@ class Service:
                 given["_blocked"] = {**(given["_blocked"] or {}), "_keep": keep + (loop_guard.said_before(asked),)}
         if getattr(self.template, "hy4", False) and getattr(self, "vision", None) is None:
             messages = hy4_tool_pictures_noted(messages)   # (a tool result's picture: a text note, not a 400)
-        ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: the model's own ids)
-        self.embeddings.path = None
         media = media_of(messages)
+        if (isinstance(self.vision, ENGINE_VISION) or getattr(self.template, "nemochonk", False)) and \
+                any(kind == "video" for kind, _ in media):
+            # the engines' own vision towers (DeepSeek, MiniMax, Hy4, Qwen4, NemoChonk) read pictures only: check
+            # before render_ids() so a template that only knows image chunks does not raise a Jinja TemplateError first
+            raise ValueError(("Ling-3.2-air" if isinstance(self.vision, ling_vision.Vision) else
+                              "Hy4-flash" if isinstance(self.vision, hy4_vision.Vision) else
+                              "MiniMax-M3.1" if isinstance(self.vision, mm3_vision.Vision) else
+                              "Qwen4" if isinstance(self.vision, qwen4moe_vision.Vision) else
+                              "NemoChonk" if (isinstance(self.vision, nemochonk_vision.Vision)
+                                              or getattr(self.template, "nemochonk", False)) else
+                              "DeepSeek-V4.1-Flash")
+                             + " reads pictures, not videos")
+        ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x / Hy4: the model's own ids)
+        self.embeddings.path = None
         if media and self.text_only() and getattr(self.template, "glm_dsa", False) and \
                 not media_of([m for m in messages if m.get("role") != "tool"]):
             # GLM-5.3 (glm-dsa, text only): pictures in tool results alone (an agent read an image file, a tool took a
@@ -4585,15 +4972,6 @@ class Service:
             media = []
         images = (deepseek_images(messages) if getattr(self.template, "deepseek", False)
                   else [src for kind, src in media if kind == "image"])
-        if isinstance(self.vision, ENGINE_VISION) and any(kind == "video" for kind, _ in media):
-            # the engines' own vision towers (DeepSeek, MiniMax, Hy4) read pictures only: say so instead of dropping
-            # the video (with a picture next to it) or failing on a missing video encoder (without one)
-            raise ValueError(("Ling-3.2-air" if isinstance(self.vision, ling_vision.Vision) else
-                              "Hy4-flash" if isinstance(self.vision, hy4_vision.Vision) else
-                              "MiniMax-M3.1" if isinstance(self.vision, mm3_vision.Vision) else
-                              "Qwen4" if isinstance(self.vision, qwen4moe_vision.Vision) else
-                              "DeepSeek-V4.1-Flash")
-                             + " reads pictures, not videos")
         if images and isinstance(self.vision, ENGINE_VISION):
             # DeepSeek: the engine encodes the pictures itself; each placeholder the template wrote (user text's are
             # plain text, see render_ids) becomes its picture's span, the resized pixels go in the GENI file
@@ -4720,7 +5098,14 @@ class Service:
                     raise ValueError("the prompt and its videos do not match")
                 ids = out
             self.embeddings.path = combined
-        if self.engine.max_context <= 0:   # (a reload / /models/load: the start has not reported its context yet)
+        if self.engine.max_context <= 0:   # (a reload / /models/load: wait for an in-flight start instead of 503)
+            while self.engine.max_context <= 0:
+                if cancel is not None and cancel.is_set():
+                    raise BadBody(499, "request cancelled while model was starting")
+                if self._engine_start.acquire(timeout=0.5):
+                    self._engine_start.release()
+                    break
+        if self.engine.max_context <= 0:
             raise BadBody(503, "the model is starting; try again in a moment")
         room = self.engine.max_context - CTX_SLACK - len(ids)
         if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
@@ -4749,7 +5134,8 @@ class Service:
         """A chat request's template messages, tools and kwargs as prepare() gets them (the run config's thinking
         level included), for measuring its prompt without running it."""
         messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False), glm_dsa=getattr(self.template, "glm_dsa", False), inkling=getattr(self.template, "inkling", False),
-                                                 qwen4=getattr(self.template, "qwen4", False))
+                                                 qwen4=getattr(self.template, "qwen4", False),
+                                                 nemochonk=getattr(self.template, "nemochonk", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
         if req.get("strata_mcp") is True and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
@@ -4791,7 +5177,8 @@ class Service:
         marker, so the count is approximate then).  The web app's context meter."""
         messages, tools, kw = self.chat_prompt(req)
         if getattr(self.template, "deepseek", False) or isinstance(self.vision, (mm3_vision.Vision,
-                                                                               qwen4moe_vision.Vision)):
+                                                                               qwen4moe_vision.Vision,
+                                                                               nemochonk_vision.Vision)):
             # (DeepSeek, MiniMax, Qwen4: the engine's own vision tower - a picture's span is its resize's)
             sources = (deepseek_images(messages) if getattr(self.template, "deepseek", False)
                        else [src for kind, src in media_of(messages) if kind == "image"])
@@ -4816,11 +5203,14 @@ class Service:
             body = parser.malformed.pop(0)
             print(f"[maya] a malformed tool call, sent on as written instead of failing the answer "
                   f"({len(body)} characters): {body!r}", flush=True)
+        while getattr(parser, "implied", None):
+            print(f"[maya] {parser.implied.pop(0)}", flush=True)
 
     def _note(self, n, evs, stat):
         with self.status_lock:
             s = self.status
             s["generated"] = n
+            stat.generated = n
             now = time.time()
             if stat.first_token is None:
                 stat.first_token = now
@@ -4828,31 +5218,47 @@ class Service:
             stat.note(now, n)                           # this request's window over the last RATE_WINDOW_S
             for ev in evs:
                 if ev.kind == "reasoning":
-                    s["phase"] = "thinking"
+                    s["phase"] = stat.phase = "thinking"
                 elif ev.kind == "content":
-                    s["phase"] = "answering"
+                    s["phase"] = stat.phase = "answering"
                 elif ev.kind == "tool_start":
-                    s["phase"], s["tool"] = f"writing a tool call: {ev.call.name}", ev.call.name
+                    s["phase"] = stat.phase = f"writing a tool call: {ev.call.name}"
+                    s["tool"] = ev.call.name
                 elif ev.kind == "tool_call":
-                    s["phase"] = "tool call complete"
+                    s["phase"] = stat.phase = "tool call complete"
                 s["tail"] = (s["tail"] + (ev.text or ""))[-600:]
 
-    def _progress(self, last_print, every=1.0):
+    def _progress(self, last_print, every=1.0, stat=None):
         """A progress line in the server window every `every` seconds while a request runs."""
         now = time.time()
         if now - last_print < every:
             return last_print
         with self.status_lock:
-            s = dict(self.status)
-            r = self.latest_request if self.latest_request in self.current_requests else None
-        el = now - s.get("started", now)
-        if r is None:
-            pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
-            done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"   # as read (#29)
+            if stat is not None:
+                started = stat.started if stat.started is not None else now
+                prompt_tokens = stat.prompt_tokens
+                max_tokens = stat.max_tokens
+                phase = stat.phase
+                generated = stat.generated
+                first_token = stat.first_token
+            else:
+                s = self.status
+                r = self.latest_request if self.latest_request in self.current_requests else None
+                started = s.get("started", now)
+                prompt_tokens = s.get("prompt_tokens", 0)
+                max_tokens = s.get("max_tokens")
+                phase = s.get("phase", "reading the prompt")
+                generated = r.generated if r is not None else s.get("generated", 0)
+                first_token = r.first_token if r is not None else None
+        el = now - started
+        if first_token is None:
+            own = getattr(self.engine, "own_progress", None)
+            pr = own() if stat is not None and callable(own) else getattr(self.engine, "progress", None)
+            done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{prompt_tokens:,}"   # as read (#29)
             print(f"[maya] reading the prompt: {done} tokens, {el:.0f} s so far", flush=True)
         else:
-            rate = s["generated"] / max(1e-6, now - r.first_token)
-            print(f"[maya] {s['phase']}: {s['generated']} of max {s.get('max_tokens')} tokens, {rate:.1f} tok/s, "
+            rate = generated / max(RATE_MIN_SPAN_S, now - first_token)
+            print(f"[maya] {phase}: {generated} of max {max_tokens} tokens, {rate:.1f} tok/s, "
                   f"{el:.0f} s", flush=True)
         return now
 
@@ -4906,19 +5312,26 @@ class Service:
                 self.fifo.leave(place)
 
     @staticmethod
-    def lowered_think_budget(budget: int, max_new, forced: int = 1) -> tuple[int, int | None]:
+    def lowered_think_budget(budget: int, max_new, forced: int = 1, *,
+                             reserve_answer: bool = False) -> tuple[int, int | None]:
         """-> (budget, soft) for a request whose output limit is `max_new` (None or 0: none): `forced` tokens of the
         close count toward that limit (</think>: 1; Inkling 2's segment end, message opening and text segment: 3).  A
         limit of THINK_TINY_LIMIT or less lowers the budget (a side request such as a title must still get an answer:
-        a reserve is kept for it); a larger one is the client's cap on the whole output and leaves it.  Otherwise
-        `soft` is the budget at which the reasoning is closed at its next sentence or line end, and `budget` the hard
-        one THINK_GRACE tokens later (at most half the room the limit leaves after it; no room: no soft, #613)."""
+        a reserve is kept for it); a larger one is the client's cap on the whole output and leaves it unless
+        `reserve_answer` is set (Qwen4: keeps a quarter of `max_new`, 512..8192 tokens, so a client's `max_tokens` at
+        or below the thinking budget still closes the thinking and leaves room for the answer) or
+        MAYA_GLM_ANSWER_RESERVE is on.  Otherwise `soft` is the budget at which the reasoning is closed at its next
+        sentence or line end, and `budget` the hard one THINK_GRACE tokens later (at most half the room the limit
+        leaves after it; no room: no soft, #613)."""
         if max_new and int(max_new) <= THINK_TINY_LIMIT:
             reserve_floor = max(0, int(os.environ.get("MAYA_GLM_THINK_RESERVE", "1024") or 1024))
             reserve = max(int(max_new) // 4, min(reserve_floor, max(1, int(max_new) // 2)))
             return max(1, min(budget, int(max_new) - reserve - forced)), None
         if max_new and (os.environ.get("MAYA_GLM_ANSWER_RESERVE") or "").strip().lower() in ("1", "true", "on", "yes"):
             reserve = min(max(int(max_new) * 2 // 5, 512), 2048)
+            budget = max(1, min(budget, int(max_new) - reserve - forced))
+        elif max_new and reserve_answer:
+            reserve = min(max(int(max_new) // 4, 512), 8192)
             budget = max(1, min(budget, int(max_new) - reserve - forced))
         room = (int(max_new) - budget - forced) // 2 if max_new else THINK_GRACE
         grace = max(0, min(THINK_GRACE, room))
@@ -4928,6 +5341,11 @@ class Service:
     def _resumed_sampling(sampling, produced):
         """The sampling for an engine call that goes on after `produced`: the thinking budget counts from where it got
         to (and is gone once the thinking was closed)."""
+        nc = (sampling or {}).get("_think_nc")
+        if isinstance(nc, dict) and nc.get("end") in produced:
+            smp = dict(sampling)
+            smp.pop("_think_nc", None)
+            return smp
         tb = (sampling or {}).get("_think_budget")
         if not (isinstance(tb, int) and tb > 0):
             return sampling
@@ -4995,8 +5413,23 @@ class Service:
 
     def _note_written(self, ids, produced, emb) -> None:
         """A finished answer's tokens as the engine read and wrote them (prompt + answer up to its end-of-turn token),
-        for _as_written: Qwen3.x templates, text prompts, answers that ended at a stop token.  The last 4 kept."""
-        if not getattr(self.template, "qwen", False) or emb or not produced or produced[-1] not in self.stop_ids or \
+        for _as_written: Qwen3.x always, Hy4 with MAYA_HY4_REPLY_REUSE=1, GLM with MAYA_GLM_REPLY_REUSE=1,
+        IK2 with MAYA_IK2_REPLY_REUSE=1, Ling with MAYA_LING_REPLY_REUSE=1, DS4 with MAYA_DS4_REPLY_REUSE=1,
+        MiniMax with MAYA_MM3_REPLY_REUSE=1, text prompts, answers ended at a stop token.  The last 4 kept."""
+        hy4 = getattr(self.template, "hy4", False)
+        glm = getattr(self.template, "glm_effort", False) or getattr(self.template, "glm_dsa", False)
+        ik2 = getattr(self.template, "inkling", False)
+        ling = getattr(self.template, "ling", False)
+        ds4 = getattr(self.template, "deepseek", False)
+        mm3 = getattr(self.template, "minimax", False)
+        written = getattr(self.template, "qwen", False) or \
+                  (hy4 and os.environ.get("MAYA_HY4_REPLY_REUSE", "0") == "1") or \
+                  (glm and os.environ.get("MAYA_GLM_REPLY_REUSE", "0") == "1") or \
+                  (ik2 and os.environ.get("MAYA_IK2_REPLY_REUSE", "0") == "1") or \
+                  (ling and os.environ.get("MAYA_LING_REPLY_REUSE", "0") == "1") or \
+                  (ds4 and os.environ.get("MAYA_DS4_REPLY_REUSE", "0") == "1") or \
+                  (mm3 and os.environ.get("MAYA_MM3_REPLY_REUSE", "0") == "1")
+        if not written or emb or not produced or produced[-1] not in self.stop_ids or \
                 not hasattr(self.tok, "token_bytes"):
             return
         seq = list(ids) + list(produced)
@@ -5009,7 +5442,7 @@ class Service:
         left the session at the first such spot and the engine read the rest of the answer again (an ISO-8601 parser's
         thinking: 2,055 of 2,134 tokens).  Where the new prompt holds a remembered answer's text byte for byte (and
         the same special tokens), the engine's ids go in its place - the text the model reads is unchanged.  Qwen3.x
-        templates only (_note_written).  Anything unexpected: the prompt as rendered (never a failed request)."""
+        templates for Qwen3.x / Hy4 / GLM / IK2 / Ling / DS4 (_note_written).  Anything unexpected: the prompt as rendered (never a failed request)."""
         try:
             return self._as_written_ids(new)
         except Exception as e:  # noqa: BLE001
@@ -5017,6 +5450,14 @@ class Service:
             return new
 
     def _as_written_ids(self, new: list[int]) -> list[int]:
+        hy4 = getattr(self.template, "hy4", False)
+        glm = getattr(self.template, "glm_effort", False) or getattr(self.template, "glm_dsa", False)
+        ik2 = getattr(self.template, "inkling", False)
+        ling = getattr(self.template, "ling", False)
+        ds4 = getattr(self.template, "deepseek", False)
+        mm3 = getattr(self.template, "minimax", False)
+        family = "hy4" if hy4 else "glm" if glm else "ik2" if ik2 else "ling" if ling else "ds4" if ds4 else "mm3" if mm3 else ""
+        debug = os.environ.get("MAYA_REPLY_REUSE_DEBUG") == "1"
         for plen, seq in getattr(self, "_written", None) or []:
             m = min(len(new), len(seq))
             k = 0
@@ -5025,7 +5466,42 @@ class Service:
             if k == len(seq):
                 return new                    # (it goes on from all of it already)
             if k < plen:
-                continue                      # (it left that conversation before the answer: not this one)
+                # A turn whose head may have been re-tokenized: report it before the text splice is tried.
+                if debug and family:
+                    sp_ids = self._special_ids()
+                    print(f"[maya] {family}: k<plen: old answer re-tokenized, trying the text splice: k={k} plen={plen} "
+                          f"token={new[k] if k < len(new) else None}/{seq[k] if k < len(seq) else None} "
+                          f"special={new[k] in sp_ids if k < len(new) else None}/{seq[k] in sp_ids if k < len(seq) else None} "
+                          f"new={self.tok.decode(new[max(0, k - 40):k + 40])!r} "
+                          f"kept={self.tok.decode(seq[max(0, k - 40):k + 40])!r}", flush=True)
+                # An older answer in the head can come back with different token boundaries: the same text,
+                # other ids before this turn's answer. The text splice below covers that case too.
+                if not family:
+                    continue                  # no answer to compare for this template
+            sp = self._special_ids()
+            if family:
+                # a client may trim the reasoning's whitespace: compare the answer's text without it
+                ei = next((x for x in range(k, len(new)) if new[x] in self.stop_ids), len(new))
+                ej = next((x for x in range(k, len(seq)) if seq[x] in self.stop_ids), len(seq))
+                new_text = re.sub(r"\s+", "", self.tok.decode(new[k:ei]))
+                kept_text = re.sub(r"\s+", "", self.tok.decode(seq[k:ej]))
+                new_special = [t for t in new[k:ei] if t in sp]
+                kept_special = [t for t in seq[k:ej] if t in sp]
+                if ei > k and ej > k and new_text == kept_text and new_special == kept_special:
+                    print(f"[maya] {family}: {ej - k} answer ids kept as written", flush=True)
+                    return seq[:ej] + new[ei:]
+                if debug:
+                    j = next((i for i, (a, b) in enumerate(zip(new_text, kept_text)) if a != b),
+                             min(len(new_text), len(kept_text)))
+                    a = new_text[j] if j < len(new_text) else None
+                    b = kept_text[j] if j < len(kept_text) else None
+                    print(f"[maya] {family}: splice missed: k={k} plen={plen} new_stop={ei} kept_stop={ej} "
+                          f"text={len(new_text)}/{len(kept_text)} first_diff={j} new={a!r} {new_text[max(0, j - 40):j + 40]!r} "
+                          f"kept={b!r} {kept_text[max(0, j - 40):j + 40]!r} "
+                          f"token={new[k] if k < len(new) else None}/{seq[k] if k < len(seq) else None} "
+                          f"special_new={new_special[:8]}({len(new_special)}) "
+                          f"special_kept={kept_special[:8]}({len(kept_special)})", flush=True)
+                continue
             tb = self.tok.token_bytes
             want = b"".join(tb(t) for t in seq[k:])
             got, j = 0, k
@@ -5034,7 +5510,6 @@ class Service:
                 j += 1
             if got != len(want) or b"".join(tb(t) for t in new[k:j]) != want:
                 continue
-            sp = self._special_ids()
             if [t for t in seq[k:] if t in sp] != [t for t in new[k:j] if t in sp]:
                 continue
             return seq + new[j:]
@@ -5071,6 +5546,8 @@ class Service:
             call_end = f"</{dsml_token}{tool_calls_block_name}>"
         elif getattr(self.template, "hy4", False):   # (Hy4-flash: the end of its wrapper, after the last call's own)
             call_end = "</tool_calls%s>" % self.template.hy4_tag
+        elif getattr(self.template, "nemochonk", False):
+            call_end = "</s>"
         out = {}
         for key, rep in blocked.items():
             call = {"id": "call_loop_guard", "type": "function",
@@ -5207,6 +5684,13 @@ class Service:
         # the server's own close is not made inside the call
         end_also = (sampling or {}).get("_think_end_also")
         tail_text = ""
+        # NemoChonk ([THINK]...[/THINK]): the model opens its reasoning itself with nc["open"] (not in the prompt),
+        # so track thinking tokens only after that token appears and close with nc["end"] at a sentence end (soft) or
+        # at the hard budget; a direct answer without [THINK] is never touched.
+        nc_cfg = (sampling or {}).get("_think_nc")
+        nc_cfg = dict(nc_cfg) if isinstance(nc_cfg, dict) else None
+        nc_in, nc_n, nc_tail = False, 0, ""
+        nc_piece = self._guard_piece() if nc_cfg is not None else None
         while True:
             last0 = getattr(self.engine, "last", None)
             if produced and starts0:   # (a later call - a fair slice, a restart - goes on after the opening)
@@ -5215,11 +5699,11 @@ class Service:
             gen = self.engine.generate(cur, n_call, smp_call, cancel, embeddings=emb) if emb else \
                 self.engine.generate(cur, n_call, smp_call, cancel)
             slice_s, t0, cut, pausing, claimed = fair_slice_seconds(), None, False, False, False
-            act, got, closed = None, 0, False           # the loop guard's action; this call's tokens; a soft close
+            act, got, closed, closed_soft = None, 0, False, True   # loop guard; call tokens; budget close; soft vs hard
             try:
                 for t in gen:
                     if t is not None and t in self.stop_ids:   # (the caller may stop reading right at it)
-                        self._note_written(ids, produced + [t], emb)   # (Qwen3.x: the next history in these ids)
+                        self._note_written(ids, produced + [t], emb)   # (Qwen3.x / Hy4: the next history in these ids)
                     if guard is None:
                         yield t
                     elif t is None:
@@ -5234,6 +5718,21 @@ class Service:
                             tail_text = (tail_text + (soft_text(t) or ""))[-16:]
                             if len(produced) >= soft and think_boundary(tail_text) and len(produced) < max_new - 1:
                                 closed = True
+                    elif nc_cfg is not None:
+                        if not nc_in:
+                            if t == nc_cfg["open"]:
+                                nc_in, nc_n, nc_tail = True, 0, ""
+                        elif t == nc_cfg["end"]:
+                            nc_in, nc_cfg = False, None   # (closed by the model itself)
+                        elif t not in self.stop_ids:
+                            nc_n += 1
+                            nc_tail = (nc_tail + (nc_piece(t) or ""))[-16:]
+                            nc_soft, nc_hard = nc_cfg.get("soft"), nc_cfg["hard"]
+                            if len(produced) < max_new - 1:
+                                if isinstance(nc_soft, int) and nc_n >= nc_soft and think_boundary(nc_tail):
+                                    closed, closed_soft = True, True
+                                elif nc_n >= nc_hard:
+                                    closed, closed_soft = True, False
                     if guard is not None:
                         got += 1
                         act = guard.push(t, len(produced)) if not closed else None
@@ -5268,20 +5767,37 @@ class Service:
                 fresh = getattr(self.engine, "last", None)
                 if fresh is not None and fresh is not last0:
                     segments.append(fresh)
-            if closed:                                  # the budget, at a sentence's or line's end: the thinking ends
-                later = len(produced) - soft
-                canon = self._closed_as_rendered(ids, produced, think_end)
-                if canon is not None:                   # (the engine goes on from a checkpoint inside the answer)
-                    produced[:] = canon
+            if closed:                                  # the budget, at a sentence's or line's end (or hard limit)
+                if nc_cfg is not None:
+                    close_id = nc_cfg["end"]
+                    nc_soft, nc_hard = nc_cfg.get("soft"), nc_cfg["hard"]
+                    produced.append(close_id)
+                    sent = len(produced)
+                    nc_in, nc_cfg = False, None
+                    yield close_id
+                    if guard is not None:
+                        guard.thinking_closed(produced)
+                    if closed_soft and isinstance(nc_soft, int):
+                        print(f"[maya] thinking reached its budget ({nc_soft} tokens): closed at the end of a "
+                              f"sentence or line, {nc_n - nc_soft} tokens later; answering", flush=True)
+                    else:
+                        print(f"[maya] thinking reached its budget ({nc_hard} tokens"
+                              f"{f', {nc_soft} + {nc_hard - nc_soft} without a sentence end' if nc_soft else ''})"
+                              ": closed, answering", flush=True)
                 else:
-                    produced.append(think_end)
-                sent = len(produced)
-                soft_text = None
-                yield think_end
-                if guard is not None:
-                    guard.thinking_closed(produced)
-                print(f"[maya] thinking reached its budget ({soft} tokens): closed at the end of a sentence or line, "
-                      f"{later} tokens later; answering", flush=True)
+                    later = len(produced) - soft
+                    canon = self._closed_as_rendered(ids, produced, think_end)
+                    if canon is not None:               # (the engine goes on from a checkpoint inside the answer)
+                        produced[:] = canon
+                    else:
+                        produced.append(think_end)
+                    sent = len(produced)
+                    soft_text = None
+                    yield think_end
+                    if guard is not None:
+                        guard.thinking_closed(produced)
+                    print(f"[maya] thinking reached its budget ({soft} tokens): closed at the end of a sentence or "
+                          f"line, {later} tokens later; answering", flush=True)
                 if cancel.is_set() or self.stopping:
                     break
                 cur, left = list(ids) + produced, max_new - len(produced)
@@ -5291,6 +5807,14 @@ class Service:
                 del produced[max(sent, len(produced) - act.drop):]   # (what was sent stays sent: only the held tail goes)
                 if act.kind == loop_guard.CLOSE_THINKING:
                     produced.append(guard.think_end)
+                if nc_cfg is not None:
+                    if nc_cfg["end"] in produced:
+                        nc_in, nc_cfg = False, None
+                    elif nc_cfg["open"] in produced:
+                        nc_in = True
+                        nc_n = len(produced) - 1 - produced.index(nc_cfg["open"])
+                    else:
+                        nc_in, nc_n = False, 0
                 guard.resume(produced, act)
                 self._loop_noted(act, len(produced))
                 if act.kind == loop_guard.STOP or len(produced) >= max_new or cancel.is_set() or self.stopping:
@@ -5359,7 +5883,8 @@ class Service:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).  Inkling 2's
         hidden thinking (prepare: a picture with thinking off, IK2_HIDDEN_THINK) has its reasoning events left out."""
         answer = self._answer(ids, thinking, tools, max_new, sampling, cancel)
-        if getattr(self.template, "deepseek", False) and self.think_end_id is not None:
+        if (getattr(self.template, "deepseek", False) or getattr(self.template, "nemochonk", False)) and \
+                self.think_end_id is not None:
             answer = reclose_as_reasoning(answer)      # (its THINK_CLOSED items: #1392)
         if getattr(self.template, "inkling", False) and (sampling or {}).get("_prefill") == IK2_HIDDEN_THINK:
             return without_reasoning(answer)
@@ -5377,14 +5902,19 @@ class Service:
         reject_tool_protocol = glm and (sampling or {}).get("_api") in ("openai", "web")
         def new_parser(in_thinking=None, note=False):
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
-            # is the answer's, not the reasoning's)
-            return OutputParser(thinking=thinking if in_thinking is None else thinking and in_thinking, tools=tools,
+            # is the answer's, not the reasoning's; NemoChonk opens its reasoning itself with [THINK])
+            nemochonk = getattr(self.template, "nemochonk", False)
+            t_init = False if (nemochonk and in_thinking is None) else (
+                thinking if in_thinking is None else thinking and in_thinking)
+            return OutputParser(thinking=t_init, tools=tools,
                                 stream_tools=True, dsml=getattr(self.template, "deepseek", False),
-                                token_only_end=getattr(self.template, "deepseek", False) and self.think_end_id is not None,
+                                token_only_end=(getattr(self.template, "deepseek", False) or
+                                                nemochonk) and self.think_end_id is not None,
                                 quoted_think_end=(getattr(self.template, "glm_effort", False)
                                                   or getattr(self.template, "glm_dsa", False)),
                                 minimax=getattr(self.template, "minimax", False),
                                 inkling=getattr(self.template, "inkling", False),
+                                nemochonk=nemochonk,
                                 strict_tools=responses, single_tool=single_tool,
                                 unions=getattr(self.template, "glm_dsa", False), inkling_note=note,
                                 qwen4=getattr(self.template, "qwen4", False),
@@ -5483,12 +6013,16 @@ class Service:
                     self.touch_telemetry()
                     counted = hold[1] = True
                     my_started = self.status["started"]
+                    stat.started = my_started
+                    stat.prompt_tokens = len(ids)
+                    stat.max_tokens = max_new
                     self.last_request_at = time.time()
                 before = getattr(self.engine, "last", None)
                 last_print = time.time()
                 # the thinking budget goes to the engine with the request: a reasoning block still open after that many
                 # tokens is closed there (its next token is </think>) and the answer follows in the same decode
-                in_think = bool(thinking) and self.think_end_id is not None   # (tracked with no budget too, #786)
+                is_nc = bool(getattr(self.template, "nemochonk", False))
+                in_think = bool(thinking) and self.think_end_id is not None and not is_nc   # (tracked with no budget too, #786)
                 budgeted = in_think and self.think_budget > 0   # (0 = no budget: the end token is still tracked)
                 # Inkling 2 (no think tags): the server closes a thinking segment itself (_sliced: think_close_ids)
                 # (no budget set - Inkling's default - and a tiny output limit: the limit is the budget, lowered below
@@ -5497,7 +6031,18 @@ class Service:
                 ink_tiny = not self.think_budget and bool(max_new) and int(max_new) <= THINK_TINY_LIMIT
                 ink_think = bool(thinking) and bool(self.think_close_ids) and (self.think_budget > 0 or ink_tiny) and \
                     (getattr(self.engine, "info", None) or {}).get("think") == 1
-                budgeted = budgeted or ink_think
+                # NemoChonk ([THINK]...[/THINK]): opens reasoning itself with think_open_id (not in the prompt), so
+                # _sliced tracks thinking only once [THINK] appears and closes with [/THINK] at a sentence end. When
+                # the client caps max_tokens, keep an answer reserve so small caps (<= 4096 etc.) never come back
+                # empty; when uncapped, leave the default output unchanged.
+                nc_client_cap = int((sampling or {}).get("max_completion_tokens") or
+                                    (sampling or {}).get("max_tokens") or 0)
+                nc_room = max(0, self.engine.max_context - CTX_SLACK - len(ids))
+                nc_capped = nc_client_cap > 0 or (bool(max_new) and nc_room > 0 and int(max_new) < nc_room)
+                nc_small = nc_capped and not self.think_budget and bool(max_new) and int(max_new) <= NC_THINK_RESERVE_LIMIT
+                nc_think = is_nc and self.think_open_id is not None and self.think_end_id is not None and \
+                    nc_capped and (self.think_budget > 0 or nc_small)
+                budgeted = budgeted or ink_think or nc_think
                 # The thinking budget is the config's ("thinking_budget"); a request's max_tokens (or the context
                 # left) lowers it only when that output limit is tiny, THINK_TINY_LIMIT (1024) tokens or fewer - a
                 # side request such as a title, which must still get an answer: a reserve is kept for it (a quarter,
@@ -5505,7 +6050,7 @@ class Service:
                 # limit is the client's cap on the whole output and leaves the budget alone: a chat client's
                 # max_tokens=4096 used to cut the thinking to ~3K tokens and close it while the model was still
                 # reasoning. The forced </think> also consumes one token of max_new, so account for it.
-                think_budget = self.think_budget or (int(max_new) if ink_think else 0)
+                think_budget = self.think_budget or (int(max_new) if (ink_think or nc_think) else 0)
                 # GLM-5.3, a request that asks for Max itself (asked_max) while the budget is the default: the long
                 # budget (think_budget_max, 65536; the owner, 2026-11-07) as far as its room allows - max_new (its
                 # max_tokens, or the context left) keeps THINK_LONG_RESERVE for the answer - and never below the
@@ -5517,7 +6062,8 @@ class Service:
                 if budgeted:
                     # Inkling: the forced close is its segment's end, the next message's opening and the text segment
                     think_budget, soft = self.lowered_think_budget(
-                        think_budget, max_new, len(self.think_close_ids) + 1 if ink_think else 1)
+                        think_budget, max_new, len(self.think_close_ids) + 1 if ink_think else 1,
+                        reserve_answer=bool(getattr(self.template, "qwen4", False)) or (nc_think and nc_capped))
                 if ink_think:
                     # (the engine closes the segment in its decode, GEN's think_*: StrataEngine.sampling_keys; the
                     #  forced tokens are the segment's end and the next message's opening, then its pick among `after`:
@@ -5530,6 +6076,10 @@ class Service:
                                 "_think_ink": {"soft": soft if soft is not None else think_budget, "hard": think_budget,
                                                "open": self.think_open_id, "end": self.think_close_ids[0],
                                                "after": [[self.think_close_ids[1], *q] for q in after], "stops": stops}}
+                elif nc_think:
+                    sampling = {**(sampling or {}),
+                                "_think_nc": {"open": self.think_open_id, "end": self.think_end_id,
+                                              "soft": soft, "hard": think_budget}}
                 elif budgeted:
                     sampling = {**(sampling or {}), "_think_budget": think_budget, "_think_end": self.think_end_id}
                     if getattr(self, "q4_call_id", None) is not None:
@@ -5565,6 +6115,12 @@ class Service:
                     pts = self.q4_turns.restore_points(ids, tail, RESTORE_LEAST)
                     if pts:
                         sampling = {**(sampling or {}), "_restore": pts}
+                # MAYA_REUSE_CHECK=1: the prompt's turns, which the engine's reuse-check line is read against
+                # (StrataEngine._reuse_note) - never a client's own `_turns`
+                if sampling and "_turns" in sampling:
+                    sampling = {k: v for k, v in sampling.items() if k != "_turns"}
+                if reuse_check_on() and getattr(self.template, "deepseek", False) and ids:
+                    sampling = {**(sampling or {}), "_turns": self.reuse_turns(ids)}
 
                 def attempts(prompt, left):
                     """The engine's tokens.  When its numbers went non-finite (a NaN or an infinity in a route: the
@@ -5638,7 +6194,7 @@ class Service:
                 try:
                     for t in gen:
                         if t is None:                   # heartbeat while the engine is quiet
-                            last_print = self._progress(last_print)
+                            last_print = self._progress(last_print, stat=stat)
                             own = getattr(self.engine, "own_progress", None)   # this request's (multi: not the latest
                             pr = own() if callable(own) else getattr(self.engine, "progress", None)   # of any)
                             yield "ping", ({"total": pr[1], "cache": pr[2], "processed": pr[0],
@@ -5667,10 +6223,15 @@ class Service:
                         end_think = bool(in_think and t == self.think_end_id)
                         if end_think:
                             in_think = False
-                            if think_budget > 0 and n == think_budget + 1:
+                            if not nc_think and think_budget > 0 and n == think_budget + 1:
                                 print(f"[maya] thinking reached its budget ({think_budget} tokens"
                                       f"{f', {soft} + {think_budget - soft} without a sentence end' if soft else ''})"
                                       ": closed, answering", flush=True)
+                            elif soft and soft < n <= think_budget and \
+                                    qwen4moe_chat.engine_closes_thinking(self.template, sampling,
+                                                                         getattr(self.engine, "info", None)):
+                                print(f"[maya] thinking reached its budget ({soft} tokens): closed at the end of a "
+                                      f"sentence or line, {n - 1 - soft} tokens later; answering", flush=True)
                             # #1286: GLM closed at its budget (the hard one, or at a sentence's end past the soft
                             # one) goes on with its working in the answer and closes it again itself - that second
                             # </think> ends the thinking (OutputParser.late_close).  GLM's text tag only (DeepSeek's
@@ -5679,13 +6240,20 @@ class Service:
                                     and not parser.token_only_end and LATE_CLOSE:
                                 parser.late_close = True
                         text, stopped = detok.push(t), False
+                        if is_nc and t == self.think_open_id:
+                            # NemoChonk emits [THINK]...[/THINK] even at reasoning_effort="low" (when a client asked
+                            # enable_thinking=false / reasoning_effort="none"): once THINK_AGAIN puts the parser into
+                            # reasoning state, in_think must be True so [/THINK] closes it instead of trapping the answer.
+                            if self.think_end_id is not None:
+                                in_think = True
+                            text = THINK_AGAIN if parser.state != "reasoning" else ""
                         if t == self.think_end_id and parser.token_only_end:
                             # the token's own text: the tag is no one's text.  Not only when it closes the reasoning
                             # (end_think): a model that closes twice - or the answer's continuation, a reasoning that
                             # was already closed (see the last restart) - would otherwise put the tag verbatim into
                             # the answer's text (measured: 46 turns of 11-23; an 8-char piece each)
                             text = ""
-                            if thinking and (end_think or parser.state == "content"):
+                            if (thinking or is_nc or end_think) and (end_think or parser.state == "content"):
                                 yield THINK_CLOSED, n      # (run(): a second close moves the text between, #1392)
                         if t in self.stop_ids and parser.state == "reasoning" and not answered and not called \
                                 and not pending:
@@ -5724,7 +6292,8 @@ class Service:
                                 # text no one swallows now (a literal </think> in the answer).  The keep path strips
                                 # the same keys for the same reason.
                                 sampling = {k: v for k, v in (sampling or {}).items()
-                                            if k not in ("_think_budget", "_think_soft", "_think_end", "_think_stops")}
+                                            if k not in ("_think_budget", "_think_soft", "_think_end", "_think_stops",
+                                                         "_think_nc")}
                             steer = self.tok.encode(loop_guard.keep_steer(think_restarts)) if thinks else []
                             seg["next"] = list(seg["prompt"]) + seg["ids"] + ids_k + steer
                             # (reason_said stays: the restarts are one continuous thinking, and a call the model
@@ -5761,7 +6330,8 @@ class Service:
                                 if answered and thinks and self.think_end_id is not None:
                                     ids_k, thinks = [*ids_k, self.think_end_id], False
                                     sampling = {k: v for k, v in (sampling or {}).items()
-                                                if k not in ("_think_budget", "_think_soft", "_think_end", "_think_stops")}
+                                                if k not in ("_think_budget", "_think_soft", "_think_end",
+                                                             "_think_stops", "_think_nc")}
                                 steer = self.tok.encode(loop_guard.keep_steer(kept)) if thinks else []
                                 seg["next"] = list(seg["prompt"]) + seg["ids"] + ids_k + steer
                                 sampling = loop_guard.block_sampling(sampling, kept)
@@ -5783,7 +6353,7 @@ class Service:
                             seg["next"] = list(seg["prompt"]) + seg["ids"] + suffix + steer
                             sampling = loop_guard.block_sampling(sampling, tries[key])
                             parser, detok, held, said[:], reason_said[:] = new_parser(), Detokenizer(self.tok), "", [], []
-                            in_think = bool(thinking) and self.think_end_id is not None
+                            in_think = bool(thinking) and self.think_end_id is not None and not getattr(self.template, "nemochonk", False)
                             continue
                         seg["ids"].append(t)
                         if parser.state == "reasoning":
@@ -5827,7 +6397,7 @@ class Service:
                             reasoning_tokens += note_tokens if parser.noted else 0
                             note_tokens = 0
                         self._note(n, evs, stat)
-                        last_print = self._progress(last_print)
+                        last_print = self._progress(last_print, stat=stat)
                         for ev in evs:
                             if ev.kind == "content" and join is not None:
                                 # the continuation after a keep: in the client's text it starts a new paragraph (its
@@ -6120,10 +6690,15 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
 
 
 # ------------------------------------------------------------------------------------------------ MCP tool loop
+MCP_LIMIT_NOTE = ("Not run: this answer has used its {n} rounds of tool calls. Answer the user now from the earlier "
+                  "results, and say what is still unknown.")
+
+
 def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
                  mcp_names):
     """Service.run with the MCP tools executed here: the model writes a call to an MCP tool, the server runs it, adds
-    the call and its result to the conversation and lets the model continue - up to `max_rounds` times.  Yields what
+    the call and its result to the conversation and lets the model continue - up to `max_rounds` times, then once more
+    with MCP_LIMIT_NOTE as the result of the calls it still wrote, so the turn ends in an answer.  Yields what
     Service.run yields (text, thinking, the request's own tool calls) plus ("mcp", {...}) for the tool activity, and
     one ("done", ...) at the very end with the output tokens of every round.
 
@@ -6131,7 +6706,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
     turn as always (the client answers it).  MCP calls written in the same answer are then not run (their results
     could not reach the model before the client's)."""
     max_rounds = int(hub.settings["max_rounds"])
-    total, rounds, done = 0, 0, None
+    total, rounds, done, final = 0, 0, None, False
     messages = list(messages)
     while True:
         text, reasoning, calls, own_calls = [], [], [], 0
@@ -6156,17 +6731,22 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
             yield kind, x
         total += done["completion_tokens"]
         run_them = calls and not own_calls and done["finish"] == "stop" and not cancel.is_set()
-        if run_them and rounds >= max_rounds:
+        capped = run_them and rounds >= max_rounds
+        if capped and not final:
             yield "mcp", {"event": "limit", "max_rounds": max_rounds}
-            run_them = False
-        if not run_them:
+        if not run_them or capped:
             for c in calls:                              # announced, never run: close them in the client's view
                 yield "mcp", {"event": "result", "id": c.id, "ok": False, "skipped": True, "text": "not run",
                               "chars": 0, "truncated": False, "ms": 0}
-            break
+            if not capped or final:
+                break
+            # At the limit the model still wants tools: its calls get a note in place of a result and it writes one
+            # more answer from what it has (the same tools stay in the prompt, so the cached prefix is reused).
+            # Calls in that last answer are not run.
+            final = True
         rounds += 1
-        results = []
-        for c in calls:
+        results = [MCP_LIMIT_NOTE.format(n=max_rounds)] * len(calls) if final else []
+        for c in [] if final else calls:
             s, tool = hub.routes().get(c.name, (None, c.name))
             yield "mcp", {"event": "call", "id": c.id, "name": c.name, "server": s.name if s else None,
                           "tool": tool, "arguments": c.arguments, "round": rounds}
@@ -7035,7 +7615,8 @@ def make_handler(svc: Service):
             oreq["_usage"] = self._usage_who()                  # (Token usage: the client's name, never its key)
             svc.check_request(oreq)
             messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
-                                                     qwen4=getattr(svc.template, "qwen4", False))
+                                                     qwen4=getattr(svc.template, "qwen4", False),
+                                                     nemochonk=getattr(svc.template, "nemochonk", False))
             max_new = int(oreq.get("max_tokens") or 0)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
             if kw.get("_prefill"):
@@ -7386,7 +7967,7 @@ def make_handler(svc: Service):
                     if getattr(svc.template, "forced_thinking", False):
                         rec["reasoning_effort"] = QWEN_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
                     if getattr(svc.template, "hy4", False) or getattr(svc.template, "ling", False) or \
-                            getattr(svc.template, "qwen4", False):   # (none / high; Qwen4: none / low / high / max)
+                            getattr(svc.template, "qwen4", False) or getattr(svc.template, "nemochonk", False):
                         rec["reasoning_effort"] = svc.template.effort_shown(svc.default_effort) or \
                             rec["reasoning_effort"]
                 # Hy4-flash alone: its two levels (the page offers these and no others)
@@ -7811,11 +8392,12 @@ def make_handler(svc: Service):
 
         def _update(self):
             # It replaces the server's files and restarts it for every client: only the app's own page
-            self._body()
+            body = self._body()
             if not self._own_page("an update can be started"):
                 return
             try:
-                state = svc.updater.start(svc)
+                req = json.loads(body or b"{}")
+                state = svc.updater.start(svc, expected=req)
             except ValueError as e:
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
@@ -7945,7 +8527,8 @@ def make_handler(svc: Service):
             sampling = dict(sampling)
             # Shared thinking defaults must be resolved by the same normalizer as request values.
             messages, tools, kw = openai_to_messages(sampling, glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
-                                                     qwen4=getattr(svc.template, "qwen4", False))
+                                                     qwen4=getattr(svc.template, "qwen4", False),
+                                                     nemochonk=getattr(svc.template, "nemochonk", False))
             max_new = int(sampling.get("max_completion_tokens") or sampling.get("max_tokens") or 0)
             events = None
             svc.embeddings.path = None
@@ -7982,7 +8565,8 @@ def make_handler(svc: Service):
             req["_usage"] = "web" if req["_api"] == "web" else self._usage_who()      # (Token usage: web vs a client)
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
-                                                     qwen4=getattr(svc.template, "qwen4", False))
+                                                     qwen4=getattr(svc.template, "qwen4", False),
+                                                     nemochonk=getattr(svc.template, "nemochonk", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
@@ -8094,7 +8678,8 @@ def make_handler(svc: Service):
             req["_usage"] = self._usage_who()
             svc.check_request(req)                             # a bad sampling field: a 400, now
             messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
-                                                        qwen4=getattr(svc.template, "qwen4", False))
+                                                        qwen4=getattr(svc.template, "qwen4", False),
+                                                        nemochonk=getattr(svc.template, "nemochonk", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer
@@ -8171,7 +8756,8 @@ class Server(ThreadingHTTPServer):
 SERVER_ENV = ("MAYA_ENGINE_STALL_S", "MAYA_REQUEST_QUIET_S", "MAYA_DRAIN_S", "MAYA_HTTP_BACKLOG",
               "MAYA_MAX_BODY_MIB", "MAYA_FAIR_SLICE_S", "MAYA_DS4_KEEP_THINKING",
               "MAYA_SERVER_LOG", "MAYA_GLM_THINK_RESERVE", "MAYA_GLM_ROLE_STOP", "MAYA_LOOP_GUARD", "MAYA_QUEUE_PING_S",
-              "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE", "MAYA_GLM_ANSWER_RESERVE") + RESPONSE_ENV_KEYS + \
+              "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE", "MAYA_GLM_ANSWER_RESERVE",
+              "MAYA_REUSE_CHECK") + RESPONSE_ENV_KEYS + \
     tuple(maya_names.read_as(k) for k in ("MAYA_DS4_RESTORE_POINTS", "MAYA_DS4_RESTORE_TAIL"))
 
 
@@ -8438,16 +9024,35 @@ _SPAWNED: list = []
 _STARTING = [True]          # until main() has the server up: a stop signal ends the engine and the server at once
 
 
+_SPAWN_LOCK = threading.Lock()
+_ENDING = [False]           # end_spawned has begun: a program started after it (an engine's auto-restart that was
+                            # already spawning when a SIGTERM came) is ended at once instead of outliving the server
+
+
 def track_spawned(proc) -> None:
     """Register a program the server started (engine.stop / close still end it the usual way)."""
-    _SPAWNED[:] = [p for p in _SPAWNED if p.poll() is None]
-    _SPAWNED.append(proc)
+    with _SPAWN_LOCK:
+        late = _ENDING[0]
+        if not late:
+            _SPAWNED[:] = [p for p in _SPAWNED if p.poll() is None]
+            _SPAWNED.append(proc)
+    if late:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=10)
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
 
 
 def end_spawned(grace: float = 5.0) -> None:
     """End every program this server started that still runs, with what it started in turn: asked first (SIGTERM),
-    killed after `grace` seconds; on Windows the whole tree (taskkill /T) at once."""
-    procs = [p for p in _SPAWNED if p.poll() is None]
+    killed after `grace` seconds; on Windows the whole tree (taskkill /T) at once.  From here on a program the server
+    still starts (track_spawned) is ended as it is registered."""
+    with _SPAWN_LOCK:
+        _ENDING[0] = True
+        procs = [p for p in _SPAWNED if p.poll() is None]
     if not procs:
         return
     if os.name == "nt":
@@ -8840,6 +9445,12 @@ def main() -> int:
                                             picture_dir("maya-qwen4moe-pictures-"), Vision.load)
             print(f"[maya] images: Qwen4's vision tower runs in the engine, on the CPU, up to {vision.g.max_pixels} "
                   f"pixels ({vision.g.max_tokens} tokens) a picture; nothing of it is kept on a GPU", flush=True)
+        elif vision is None and not vcfg and engine.info.get("vision") == "nemochonk":
+            # NemoChonk (maya-nemochonk): on-demand Pixtral vision tower (zero persistent VRAM)
+            vision = nemochonk_vision.Vision(nemochonk_vision.Geometry.from_info(engine.info),
+                                             picture_dir("maya-nemochonk-pictures-"), Vision.load)
+            print(f"[maya] images: NemoChonk's vision tower runs in the engine on demand (0 MiB resident), up to "
+                  f"{vision.g.max_size}x{vision.g.max_size} ({vision.g.max_tokens} tokens) a picture", flush=True)
         elif vision is None and not vcfg and engine.info.get("vision") == "off":
             # (DeepSeek-V4.1: its tower did not load - the engine's NOTE line above says why; no pictures offered)
             print("[maya] images: OFF - pictures are refused until the vision tower loads (see the line above)",
@@ -8892,7 +9503,7 @@ def main() -> int:
         if getattr(svc.template, "forced_thinking", False):   # (CYBER-FROST: Qwen's words, low / medium / xhigh)
             level = QWEN_EFFORT.get(level, level)
         if getattr(svc.template, "hy4", False) or getattr(svc.template, "ling", False) or \
-                getattr(svc.template, "qwen4", False):   # (Hy4-flash, Ling: none / high; Qwen4: none .. max)
+                getattr(svc.template, "qwen4", False) or getattr(svc.template, "nemochonk", False):
             level = svc.template.effort_shown(svc.default_effort) or level
         print(f"[maya] thinking level when a request names none: {level}"
               f"{'' if level in (svc.default_effort, f'{svc.default_effort} of 100') else f' (the config says {svc.default_effort})'}",
@@ -8900,7 +9511,7 @@ def main() -> int:
     svc.think_budget = int(cfg["thinking_budget"] if cfg.get("thinking_budget") is not None else
                            maya_quants.default_thinking_budget(cfg) if a.engine == "maya" else
                            0 if getattr(svc.template, "inkling", False) else 32768)         if svc.has_think_budget else 0
-    svc.idle_unload_s = max(0.0, a.idle_unload if a.idle_unload is not None else float(cfg.get("idle_unload_s") or 0))
+    svc.idle_unload_s = idle_unload_setting(cfg, cli=a.idle_unload)
     # GLM-5.3 (glm-dsa): a request that asks for Max itself may think up to 65536 tokens while the budget is the
     # default (the owner, 2026-11-07); a budget the user set applies at every level (Service.think_budget_max)
     svc.think_budget_max = think_budget_at_max(svc.template, cfg, svc.think_budget)
@@ -8931,6 +9542,9 @@ def main() -> int:
         from serve import telemetry
         telemetry.HIP_BIN_DIRS = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     svc.model_label = maya_quants.config_label(cfg)     # (configs of every release: by their installer record)
+    retired = maya_quants.retired_notice(cfg)
+    if retired and not os.environ.get("MAYA_DS4_RETIRED_NOTED"):
+        print(f"[maya] {retired}", flush=True)
     svc.ik2_hidden_think = bool(getattr(svc.template, "inkling", False)) and not maya_quants.is_ik2_mini(cfg)
     if (cfg.get("mixed_gpus_active") or two_gpus) and svc.model_label:   # (the dashboard shows it: both GPUs on)
         svc.model_label += " · AMD + NVIDIA"
@@ -8951,8 +9565,14 @@ def main() -> int:
         tc_src = target_p if (models.family(cfg) == "ling" and target_p.is_file()) else svc.model_dir
         threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(tc_src)),
                          daemon=True).start()
+    elif models.family(cfg) in ("qwen4moe", "nemochonk"):  # (Qwen4 / NemoChonk: the GGUF/FITQ file read in place, --model)
+        mf = next((f for f in ("--model", "--gguf", "-m") if f in args[:-1]), None)
+        if mf:
+            svc.model_dir = Path(args[args.index(mf) + 1]).resolve().parent
+        start_trained_context(svc, cfg)
     elif "--pack" in args[:-1]:                         # DeepSeek's pack (its ds4.txt), MiniMax's (mm3.txt); its folder
         svc.trained_context = trained_context_ds4(args[args.index("--pack") + 1])
+        svc.pack_model_name = pack_model_name_ds4(args[args.index("--pack") + 1])
         svc.model_dir = Path(args[args.index("--pack") + 1]).resolve().parent
         # (DeepSeek's engine drafts unless --dspark off / none - "none" does not even load the blocks - when the pack
         #  has them; MiniMax's says so itself, INFO dspark=)
@@ -9034,7 +9654,7 @@ def main() -> int:
                 print("[maya] stopping: the request in progress finished", flush=True)
             else:
                 print(f"[maya] stopping: the answer was not done after {wrap_s:.0f} s - cut there", flush=True)
-                engine.stop()
+                engine.cut()
                 # the cut request ends at its next step (DONE, or an error if the engine died): only then QUIT, so its
                 # last lines are read by the request and not by close()
                 with svc.fifo:
