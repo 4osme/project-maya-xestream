@@ -1196,7 +1196,7 @@ Expert make_expert(const Refs& refs, const std::array<void*, 3>& ptr) {
 
 std::vector<std::pair<std::size_t, std::size_t>> compute_layer_ranges(
     const std::vector<sycl::device>& devices, const std::vector<std::size_t>& explicit_counts,
-    const std::vector<std::size_t>& budgets) {
+    const std::vector<std::size_t>& budgets, const Settings& s) {
     std::vector<std::pair<std::size_t, std::size_t>> ranges;
     if (!explicit_counts.empty()) {
         if (explicit_counts.size() != devices.size()) {
@@ -1211,18 +1211,71 @@ std::vector<std::pair<std::size_t, std::size_t>> compute_layer_ranges(
         if (start != layers) throw std::invalid_argument("--layers-per-gpu must sum to 40");
         return ranges;
     }
-    double total_vram = 0.0;
-    for (auto b : budgets) total_vram += static_cast<double>(b);
+    if (devices.size() == 1) {
+        ranges.emplace_back(0, layers);
+        return ranges;
+    }
+    // Context- and fixed-overhead-aware multi-GPU split (e.g. Arc Pro B70 32GB + B580 12GB at up to 1M ctx):
+    // Account for GPU 0 (embedding + optional vision), last GPU (lm_head + optional MTP weights & KV),
+    // and per-QSA-layer KV cache cost so all GPUs keep balanced headroom at long contexts.
+    const std::size_t kv_stride = (s.kv_bits == 4) ? (qsa_kv_width / 2) : qsa_kv_width;
+    const double kv_per_qsa = static_cast<double>(s.sequences) * (
+        2.0 * static_cast<double>(s.context) * static_cast<double>(kv_stride + qsa_kv_heads * sizeof(sycl::half)) +
+        static_cast<double>(s.context / qsa_block_tokens + 1) * static_cast<double>(qsa_idx_dim + sizeof(float)));
+    constexpr double layer_w_est = 440.0 * static_cast<double>(mib);
+
+    std::vector<double> eff(devices.size(), 0.0);
+    double total_eff = 0.0;
+    for (std::size_t d = 0; d < devices.size(); ++d) {
+        double overhead = 170.0 * static_cast<double>(mib); // scratch + GDN states
+        if (d == 0) {
+            if (!s.emb_host) overhead += 500.0 * static_cast<double>(mib);
+            if (s.enable_vision) overhead += 900.0 * static_cast<double>(mib);
+        }
+        if (d + 1 == devices.size()) {
+            overhead += 500.0 * static_cast<double>(mib); // lm_head + hc.final
+            if (s.enable_mtp) {
+                const double mtp_w = (s.mtp_quant == "w4") ? 650.0 : (s.mtp_quant == "w8" ? 1100.0 : 1800.0);
+                overhead += mtp_w * static_cast<double>(mib) + kv_per_qsa;
+            }
+        }
+        const double b = static_cast<double>(budgets[d]);
+        eff[d] = (b > overhead + layer_w_est) ? (b - overhead) : (b * 0.25);
+        total_eff += eff[d];
+    }
+
+    double total_layer_cost = 0.0;
+    std::array<double, layers> lcost{};
+    for (std::size_t l = 0; l < layers; ++l) {
+        lcost[l] = layer_w_est + (qsa_layer(l) ? kv_per_qsa : 0.0);
+        total_layer_cost += lcost[l];
+    }
+
     std::size_t assigned = 0;
+    double cum_target = 0.0;
+    double cum_cost = 0.0;
     for (std::size_t d = 0; d < devices.size(); ++d) {
         const std::size_t remain_gpus = devices.size() - d - 1;
-        std::size_t count = (d + 1 == devices.size())
-            ? (layers - assigned)
-            : std::max<std::size_t>(1, static_cast<std::size_t>(
-                  std::llround(static_cast<double>(layers) * static_cast<double>(budgets[d]) / total_vram)));
-        if (count > layers - assigned - remain_gpus) count = layers - assigned - remain_gpus;
-        ranges.emplace_back(assigned, assigned + count);
-        assigned += count;
+        if (d + 1 == devices.size()) {
+            ranges.emplace_back(assigned, layers);
+            break;
+        }
+        cum_target += total_layer_cost * (eff[d] / total_eff);
+        std::size_t best_end = assigned + 1;
+        double best_diff = std::numeric_limits<double>::max();
+        double run = cum_cost;
+        const std::size_t max_end = layers - remain_gpus;
+        for (std::size_t e = assigned + 1; e <= max_end; ++e) {
+            run += lcost[e - 1];
+            const double diff = std::abs(run - cum_target);
+            if (diff < best_diff) {
+                best_diff = diff;
+                best_end = e;
+            }
+        }
+        for (std::size_t l = assigned; l < best_end; ++l) cum_cost += lcost[l];
+        ranges.emplace_back(assigned, best_end);
+        assigned = best_end;
     }
     return ranges;
 }
@@ -1291,7 +1344,7 @@ struct Engine::Impl {
             if (budget > global) throw std::invalid_argument("VRAM budget exceeds device capacity");
             budgets.push_back(budget);
         }
-        ranges = compute_layer_ranges(devices, s.layers_per_gpu, budgets);
+        ranges = compute_layer_ranges(devices, s.layers_per_gpu, budgets, s);
 
         std::optional<sycl::context> shared_ctx;
         bool use_peer = s.peer_access && devices.size() > 1;

@@ -1524,6 +1524,134 @@ static sycl::event gdn_rows(sycl::queue& queue, GdnArgs args, std::size_t rows, 
                 });
         });
         }
+    } else if (rows <= 6 && !args.q_scratch && !prof && (std::getenv("MAYA_NO_FUSED_GDN") == nullptr)) {
+        // Strata-inspired fused GDN decode kernel: combines recurrence + state update +
+        // per-head RMSNorm + sigmoid(z) gate + BF16 store in 1 kernel (eliminates Stage 3
+        // launch + VRAM round-trip across all 30 GDN layers, and cuts q/k L2-norm loads 8x).
+        // 32 WGs (1 per v_head) x 512 threads (RG=4 row-groups x 128 cols, rpg=32).
+        constexpr std::size_t fused_wg = 4 * gdn_head_dim; // 512 threads = 32 sub-groups of 16
+        auto fused_done = queue.submit([&](sycl::handler& handler) {
+            handler.depends_on(conv_done);
+            sycl::local_accessor<float, 1> sq(gdn_head_dim, handler);
+            sycl::local_accessor<float, 1> sk(gdn_head_dim, handler);
+            sycl::local_accessor<float, 1> red(4 * gdn_head_dim, handler);
+            sycl::local_accessor<float, 1> wsum(gdn_head_dim / sg_width, handler); // 8 sub-groups
+            handler.parallel_for(
+                sycl::nd_range<1>(gdn_v_heads * fused_wg, fused_wg),
+                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(sg_width)]] {
+                    const auto sg = item.get_sub_group();
+                    const auto lane = sg.get_local_linear_id();
+                    const auto tid = item.get_local_linear_id(); // 0..511
+                    const auto v_head = item.get_group_linear_id(); // 0..31
+                    const auto k_head = v_head / (gdn_v_heads / gdn_k_heads); // 0..15
+                    const auto rg = tid / gdn_head_dim;  // 0..3
+                    const auto col = tid % gdn_head_dim; // 0..127
+
+                    const float rate = sycl::exp(args.a_log[v_head]);
+                    const float dt_b = args.dt_bias[v_head];
+                    float* base = args.state + v_head * gdn_head_dim * gdn_head_dim + (rg * rpg) * gdn_head_dim + col;
+
+                    float s[rpg];
+                    #pragma unroll
+                    for (std::size_t j = 0; j < rpg; ++j) {
+                        s[j] = base[j * gdn_head_dim];
+                    }
+
+                    for (std::size_t r = 0; r < rows; ++r) {
+                        const auto row_base = r * gdn_qkv_width;
+                        // rg==0 loads q[0..127], rg==1 loads k[0..127]; reduce L2 norm across 8 sub-groups
+                        if (rg == 0) {
+                            const float qv = args.qkv[row_base + k_head * gdn_head_dim + col];
+                            sq[col] = qv;
+                            const float p = sycl::reduce_over_group(sg, qv * qv, sycl::plus<float>());
+                            if (lane == 0) wsum[col / sg_width] = p;
+                        } else if (rg == 1) {
+                            const float kv_in = args.qkv[row_base + gdn_k_width + k_head * gdn_head_dim + col];
+                            sk[col] = kv_in;
+                            const float p = sycl::reduce_over_group(sg, kv_in * kv_in, sycl::plus<float>());
+                            if (lane == 0) red[col / sg_width] = p;
+                        }
+                        item.barrier(sycl::access::fence_space::local_space);
+                        if (rg == 0) {
+                            float q2 = 0.0f;
+                            #pragma unroll
+                            for (std::size_t b = 0; b < gdn_head_dim / sg_width; ++b) q2 += wsum[b];
+                            sq[col] *= sycl::rsqrt((q2 + 1e-6f) * static_cast<float>(gdn_head_dim));
+                        } else if (rg == 1) {
+                            float k2 = 0.0f;
+                            #pragma unroll
+                            for (std::size_t b = 0; b < gdn_head_dim / sg_width; ++b) k2 += red[b];
+                            sk[col] *= sycl::rsqrt(k2 + 1e-6f);
+                        }
+                        const float v_val = args.qkv[row_base + 2 * gdn_k_width + v_head * gdn_head_dim + col];
+                        const float decay = sycl::exp(-rate * softplus(args.a[r * gdn_v_heads + v_head] + dt_b));
+                        const float beta = sigmoid(args.b[r * gdn_v_heads + v_head]);
+                        item.barrier(sycl::access::fence_space::local_space);
+
+                        float kv = 0.0f;
+                        #pragma unroll
+                        for (std::size_t j = 0; j < rpg; ++j) {
+                            const float sd = s[j] * decay;
+                            s[j] = sd;
+                            kv = sycl::fma(sd, sk[rg * rpg + j], kv);
+                        }
+                        red[rg * gdn_head_dim + col] = kv;
+                        item.barrier(sycl::access::fence_space::local_space);
+                        const float kv_sum = (red[col] + red[gdn_head_dim + col]) +
+                                             (red[2 * gdn_head_dim + col] + red[3 * gdn_head_dim + col]);
+                        const float delta = (v_val - kv_sum) * beta;
+
+                        float o = 0.0f;
+                        #pragma unroll
+                        for (std::size_t j = 0; j < rpg; ++j) {
+                            const float sv = sycl::fma(sk[rg * rpg + j], delta, s[j]);
+                            s[j] = sv;
+                            o = sycl::fma(sv, sq[rg * rpg + j], o);
+                        }
+                        item.barrier(sycl::access::fence_space::local_space);
+                        red[rg * gdn_head_dim + col] = o;
+                        item.barrier(sycl::access::fence_space::local_space);
+
+                        float oc = 0.0f;
+                        if (rg == 0) {
+                            oc = (red[col] + red[gdn_head_dim + col]) +
+                                 (red[2 * gdn_head_dim + col] + red[3 * gdn_head_dim + col]);
+                            const float s2 = sycl::reduce_over_group(sg, oc * oc, sycl::plus<float>());
+                            if (lane == 0) wsum[col / sg_width] = s2;
+                        }
+                        item.barrier(sycl::access::fence_space::local_space);
+                        if (rg == 0) {
+                            float sum2 = 0.0f;
+                            #pragma unroll
+                            for (std::size_t b = 0; b < gdn_head_dim / sg_width; ++b) sum2 += wsum[b];
+                            const float rrms = sycl::rsqrt(sum2 / static_cast<float>(gdn_head_dim) + rms_eps);
+                            const std::size_t out_idx = r * gdn_v_width + v_head * gdn_head_dim + col;
+                            float out_val = oc * rrms * args.norm[col] * sigmoid(args.z[out_idx]);
+                            if (!sycl::isfinite(out_val)) out_val = 0.0f;
+                            args.output[out_idx] = out_val;
+                            if (args.bf_output) {
+                                args.bf_output[out_idx] = xmx::Activation(out_val);
+                            }
+                        }
+                        if (split_ckpt && r + 1 < rows) {
+                            constexpr std::size_t s_stride = gdn_v_heads * gdn_head_dim * gdn_head_dim;
+                            float* s_ckpt = out_state + r * s_stride +
+                                            v_head * gdn_head_dim * gdn_head_dim + (rg * rpg) * gdn_head_dim + col;
+                            #pragma unroll
+                            for (std::size_t j = 0; j < rpg; ++j) {
+                                s_ckpt[j * gdn_head_dim] = s[j];
+                            }
+                        }
+                        if (r + 1 < rows) item.barrier(sycl::access::fence_space::local_space);
+                    }
+
+                    #pragma unroll
+                    for (std::size_t j = 0; j < rpg; ++j) {
+                        base[j * gdn_head_dim] = s[j];
+                    }
+                });
+        });
+        return fused_done;
     } else {
         rec_done = queue.submit([&](sycl::handler& handler) {
         handler.depends_on(conv_done);
