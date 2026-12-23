@@ -49,6 +49,27 @@ public:
     // used to chain autoregressive multi-step MTP draft predictions.
     const float* streams_dev() const noexcept;
 
+    struct CacheSnapshot {
+        std::size_t pos = 0;
+        std::uint8_t kv_bits = 8;
+        std::vector<std::int8_t> k_i8;
+        std::vector<sycl::half> k_scale;
+        std::vector<std::int8_t> v_i8;
+        std::vector<sycl::half> v_scale;
+        std::vector<std::int8_t> idx_k_i8;
+        std::vector<float> idx_k_scale;
+        std::vector<float> idx_k_accum;
+        std::size_t bytes() const noexcept {
+            return k_i8.size() + k_scale.size() * sizeof(sycl::half) +
+                   v_i8.size() + v_scale.size() * sizeof(sycl::half) +
+                   idx_k_i8.size() + idx_k_scale.size() * sizeof(float) +
+                   idx_k_accum.size() * sizeof(float);
+        }
+    };
+
+    void save_sequence_cache(std::size_t sequence, std::size_t pos, CacheSnapshot& out) const;
+    void restore_sequence_cache(std::size_t sequence, const CacheSnapshot& in);
+
     void reset_sequence(std::size_t sequence);
 
 private:

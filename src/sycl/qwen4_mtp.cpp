@@ -542,6 +542,44 @@ sycl::event MtpModule::step(std::size_t sequence, std::size_t position,
 
 const float* MtpModule::streams_dev() const noexcept { return impl_ ? impl_->streams : nullptr; }
 
+void MtpModule::save_sequence_cache(std::size_t sequence, std::size_t pos, CacheSnapshot& out) const {
+    out = CacheSnapshot{};
+    if (!impl_ || !impl_->enabled || sequence >= impl_->caches.size() || pos == 0) return;
+    const auto& c = impl_->caches[sequence];
+    const std::size_t kv_stride = (c.kv_bits == 4) ? (qsa_kv_width / 2) : qsa_kv_width;
+    const std::size_t blocks = pos / qsa_block_tokens + 1;
+    out.pos = pos;
+    out.kv_bits = c.kv_bits;
+    out.k_i8.resize(pos * kv_stride);
+    out.k_scale.resize(pos * qsa_kv_heads);
+    out.v_i8.resize(pos * kv_stride);
+    out.v_scale.resize(pos * qsa_kv_heads);
+    out.idx_k_i8.resize(blocks * qsa_idx_dim);
+    out.idx_k_scale.resize(blocks);
+    out.idx_k_accum.resize(qsa_block_tokens * qsa_idx_dim);
+    auto& q = impl_->copy;
+    q.memcpy(out.k_i8.data(), c.k_i8, out.k_i8.size());
+    q.memcpy(out.k_scale.data(), c.k_scale, out.k_scale.size() * sizeof(sycl::half));
+    q.memcpy(out.v_i8.data(), c.v_i8, out.v_i8.size());
+    q.memcpy(out.v_scale.data(), c.v_scale, out.v_scale.size() * sizeof(sycl::half));
+    q.memcpy(out.idx_k_i8.data(), c.idx_k_i8, out.idx_k_i8.size());
+    q.memcpy(out.idx_k_scale.data(), c.idx_k_scale, out.idx_k_scale.size() * sizeof(float));
+    q.memcpy(out.idx_k_accum.data(), c.idx_k_accum, out.idx_k_accum.size() * sizeof(float)).wait_and_throw();
+}
+
+void MtpModule::restore_sequence_cache(std::size_t sequence, const CacheSnapshot& in) {
+    if (!impl_ || !impl_->enabled || sequence >= impl_->caches.size() || in.pos == 0) return;
+    const auto& c = impl_->caches[sequence];
+    auto& q = impl_->copy;
+    q.memcpy(c.k_i8, in.k_i8.data(), in.k_i8.size());
+    q.memcpy(c.k_scale, in.k_scale.data(), in.k_scale.size() * sizeof(sycl::half));
+    q.memcpy(c.v_i8, in.v_i8.data(), in.v_i8.size());
+    q.memcpy(c.v_scale, in.v_scale.data(), in.v_scale.size() * sizeof(sycl::half));
+    q.memcpy(c.idx_k_i8, in.idx_k_i8.data(), in.idx_k_i8.size());
+    q.memcpy(c.idx_k_scale, in.idx_k_scale.data(), in.idx_k_scale.size() * sizeof(float));
+    q.memcpy(c.idx_k_accum, in.idx_k_accum.data(), in.idx_k_accum.size() * sizeof(float)).wait_and_throw();
+}
+
 void MtpModule::reset_sequence(std::size_t) {}
 
 } // namespace maya::qwen4

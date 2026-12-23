@@ -213,7 +213,9 @@ sycl::event multiply_xve_gemv_argmax(sycl::queue& queue, Bits bits, std::size_t 
                                      const Activation* a, const std::uint32_t* b,
                                      std::uint32_t* out_ids,
                                      float* scratch_vals, std::uint32_t* scratch_ids,
-                                     const std::vector<sycl::event>& deps = {});
+                                     const std::vector<sycl::event>& deps = {},
+                                     float* out_top1_prob = nullptr,
+                                     float* scratch_sums = nullptr);
 
 // ESIMD native dp4a (256B LSC loads) GEMV for Group-128 INT8 weights using pre-quantized
 // IntegerScratch (e.g. hc_down 8192->256 during Decode rows=1..4).

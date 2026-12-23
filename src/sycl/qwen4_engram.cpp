@@ -600,6 +600,15 @@ void EngramGraft::reset(std::size_t sequence) {
     if (sequence < kMaxSequences) impl_->history[sequence].clear();
 }
 
+std::vector<std::uint32_t> EngramGraft::save_state(std::size_t sequence) const {
+    if (sequence >= kMaxSequences) return {};
+    return impl_->history[sequence];
+}
+
+void EngramGraft::restore_state(std::size_t sequence, const std::vector<std::uint32_t>& state) {
+    if (sequence < kMaxSequences) impl_->history[sequence] = state;
+}
+
 void EngramGraft::restore_checkpoint(std::size_t sequence, std::size_t slot) {
     if (sequence < kMaxSequences && slot < impl_->ckpt_history_len.size()) {
         const std::size_t len = impl_->ckpt_history_len[slot];

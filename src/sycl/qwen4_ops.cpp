@@ -578,7 +578,8 @@ sycl::event hc_pre_mix(sycl::queue& queue, std::size_t rows, const float* hc_nor
 }
 
 sycl::event argmax_rows(sycl::queue& queue, std::size_t rows, std::size_t cols,
-                        const float* logits, std::uint32_t* out_ids, const Events& deps) {
+                        const float* logits, std::uint32_t* out_ids, const Events& deps,
+                        float* out_top1_prob) {
     if (!rows || !cols || !logits || !out_ids) {
         throw std::invalid_argument("invalid Qwen4 argmax_rows arguments");
     }
@@ -624,6 +625,23 @@ sycl::event argmax_rows(sycl::queue& queue, std::size_t rows, std::size_t cols,
                         }
                     }
                     out_ids[row] = top_i;
+                    sg_val[0] = top_v;
+                }
+                if (out_top1_prob) {
+                    sycl::group_barrier(group);
+                    const float row_max = sg_val[0];
+                    float local_sum = 0.0f;
+                    for (std::size_t j = lane; j < cols; j += threads) {
+                        local_sum += sycl::exp(row_ptr[j] - row_max);
+                    }
+                    const float sg_sum = sycl::reduce_over_group(sg, local_sum, sycl::plus<float>());
+                    if (sg.leader()) sg_val[sg_id] = sg_sum;
+                    sycl::group_barrier(group);
+                    if (lane == 0) {
+                        float total = 0.0f;
+                        for (std::size_t s = 0; s < num_sg; ++s) total += sg_val[s];
+                        out_top1_prob[row] = (total > 0.0f) ? (1.0f / total) : 0.0f;
+                    }
                 }
             });
     });

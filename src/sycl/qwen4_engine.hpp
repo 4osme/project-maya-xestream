@@ -43,7 +43,8 @@ struct Settings {
     bool xve_decode = false;                 // use XVE W4A16/W8A16 GEMV for decode (rows <= 4)
     bool enable_mtp = true;
     std::string mtp_quant = "bf16";          // MTP sidecar precision: bf16, w8, w4, or auto
-    std::size_t mtp_steps = 2;               // autoregressive MTP draft tokens per verify step (1-3)
+    std::size_t mtp_steps = 2;               // autoregressive MTP draft tokens per verify step (1-5)
+    float mtp_min_p = 0.0f;                  // confidence gate: stop drafting when top-1 prob < mtp_min_p (0 = off)
     bool trace_mtp = false;                  // trace speculative MTP tokens/logits
     bool profile = false;                    // collect per-phase GPU timing breakdown
     bool qsa_xmx_prefill = true;              // false: FP32 prefill reference for A/B validation
@@ -126,9 +127,14 @@ public:
     std::vector<float> encode_vision(std::span<const float> patches,
                                      std::size_t grid_t, std::size_t grid_h, std::size_t grid_w);
 
+    struct SequenceSnapshot;
+
     bool mtp_enabled() const;
     bool vision_enabled() const;
     void reset_sequence(std::size_t sequence);
+    std::shared_ptr<SequenceSnapshot> save_snapshot(std::size_t sequence) const;
+    void restore_snapshot(std::size_t sequence, const std::shared_ptr<SequenceSnapshot>& snapshot);
+    static std::size_t snapshot_bytes(const std::shared_ptr<SequenceSnapshot>& snapshot);
     std::size_t position(std::size_t sequence) const;
     Counters counters() const;
     void print_profile() const;

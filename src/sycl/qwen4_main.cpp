@@ -811,13 +811,18 @@ std::pair<bool, std::uint32_t> verify_or_sample_candidates_serve(
 }
 
 int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
-                       const std::vector<std::uint32_t>& eos_ids) {
+                       const std::vector<std::uint32_t>& eos_ids,
+                       std::size_t prefix_cache_slots, std::size_t prefix_cache_max_mib) {
 #ifndef _WIN32
     std::signal(SIGPIPE, SIG_IGN);
 #endif
     std::cerr << "maya-qwen4moe: maya-qwen4-sycl (XeStream Intel Arc SYCL)\n";
-    std::cerr << "drafting: " << (engine.mtp_enabled() ? "mtp - MTP sidecar enabled" : "off - disabled") << "\n";
-    std::cerr << "maya-qwen4moe: session is up (serve, context " << settings.context << ")\n" << std::flush;
+    std::cerr << "drafting: " << (engine.mtp_enabled() ? "mtp - MTP sidecar enabled" : "off - disabled")
+              << " (steps=" << settings.mtp_steps << ", min_p=" << settings.mtp_min_p << ")\n";
+    std::cerr << "maya-qwen4moe: session is up (serve, context " << settings.context
+              << ", sequences=" << settings.sequences
+              << ", prefix_cache=" << prefix_cache_slots << " slots / " << prefix_cache_max_mib << " MiB)\n"
+              << std::flush;
 
     // Emit INFO line(s) + READY per PROTOCOL.md 2.1
     std::ostringstream eos_csv;
@@ -895,8 +900,65 @@ int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
         cv.notify_all();
     });
 
-    std::vector<std::uint32_t> live_tokens;
+    struct LiveSlot {
+        std::vector<std::uint32_t> tokens;
+        std::uint64_t last_used = 0;
+        bool has_vision = false;
+    };
+    struct CachedPrefix {
+        std::vector<std::uint32_t> tokens;
+        std::shared_ptr<qwen4::Engine::SequenceSnapshot> snapshot;
+        std::size_t bytes = 0;
+        std::uint64_t last_used = 0;
+    };
+    std::vector<LiveSlot> slots(settings.sequences);
+    std::vector<CachedPrefix> ram_cache;
+    std::size_t ram_cache_bytes = 0;
+    const std::size_t ram_cache_cap = prefix_cache_max_mib * (1024ull * 1024ull);
+    std::uint64_t lru_tick = 1;
     const std::unordered_set<std::uint32_t> eos_set(eos_ids.begin(), eos_ids.end());
+
+    auto save_slot_to_ram = [&](std::size_t slot_id) {
+        if (prefix_cache_slots == 0 || ram_cache_cap == 0) return;
+        const auto& sl = slots[slot_id];
+        if (sl.has_vision || sl.tokens.size() < 16) return;
+        for (auto& entry : ram_cache) {
+            if (entry.tokens == sl.tokens) {
+                entry.last_used = ++lru_tick;
+                return;
+            }
+        }
+        auto snap = engine.save_snapshot(slot_id);
+        const std::size_t sz = qwen4::Engine::snapshot_bytes(snap);
+        if (sz == 0 || sz > ram_cache_cap) return;
+        while (!ram_cache.empty() &&
+               (ram_cache.size() >= prefix_cache_slots || ram_cache_bytes + sz > ram_cache_cap)) {
+            auto victim = std::min_element(ram_cache.begin(), ram_cache.end(),
+                                           [](const CachedPrefix& a, const CachedPrefix& b) {
+                                               return a.last_used < b.last_used;
+                                           });
+            ram_cache_bytes -= victim->bytes;
+            ram_cache.erase(victim);
+        }
+        ram_cache.push_back({sl.tokens, std::move(snap), sz, ++lru_tick});
+        ram_cache_bytes += sz;
+    };
+
+    auto pick_victim_slot = [&](std::size_t avoid_slot) -> std::size_t {
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            if (i != avoid_slot && slots[i].tokens.empty()) return i;
+        }
+        std::size_t best = 0;
+        std::uint64_t oldest = std::numeric_limits<std::uint64_t>::max();
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            if (i == avoid_slot) continue;
+            if (slots[i].last_used < oldest) {
+                oldest = slots[i].last_used;
+                best = i;
+            }
+        }
+        return best;
+    };
 
     auto finish_gen_bookkeeping = [&]() {
         std::lock_guard lk(mu);
@@ -916,6 +978,19 @@ int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
             if (queue.empty() && quit_flag.load(std::memory_order_relaxed)) break;
             cmd = std::move(queue.front());
             queue.pop_front();
+        }
+
+        if (cmd == "RESET") {
+            for (std::size_t i = 0; i < slots.size(); ++i) {
+                engine.reset_sequence(i);
+                slots[i].tokens.clear();
+                slots[i].has_vision = false;
+                slots[i].last_used = 0;
+            }
+            ram_cache.clear();
+            ram_cache_bytes = 0;
+            std::cout << "OK\n" << std::flush;
+            continue;
         }
 
         if (!cmd.starts_with("GEN ") && !cmd.starts_with("GENI ")) {
@@ -951,15 +1026,68 @@ int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
             }
         }
 
-        // Exact prefix reuse when live_tokens is a strict prefix of req.ids (disabled for multimodal turns)
+        // Multi-session VRAM slot routing + Host-RAM prefix snapshot cache
+        // (disabled for multimodal turns or explicit cold requests).
+        std::size_t active_slot = 0;
         std::size_t reused = 0;
-        if (!has_vision && !req.cold && !live_tokens.empty() && live_tokens.size() < req.ids.size() &&
-            std::equal(live_tokens.begin(), live_tokens.end(), req.ids.begin())) {
-            reused = live_tokens.size();
+        double restore_ms = 0.0;
+        if (!has_vision && !req.cold) {
+            std::size_t best_vram_slot = slots.size();
+            std::size_t best_vram_len = 0;
+            for (std::size_t i = 0; i < slots.size(); ++i) {
+                const auto& sl = slots[i];
+                if (!sl.has_vision && !sl.tokens.empty() && sl.tokens.size() < req.ids.size() &&
+                    sl.tokens.size() > best_vram_len &&
+                    std::equal(sl.tokens.begin(), sl.tokens.end(), req.ids.begin())) {
+                    best_vram_slot = i;
+                    best_vram_len = sl.tokens.size();
+                }
+            }
+            std::size_t best_ram_idx = ram_cache.size();
+            std::size_t best_ram_len = best_vram_len;
+            for (std::size_t i = 0; i < ram_cache.size(); ++i) {
+                const auto& cp = ram_cache[i];
+                if (!cp.tokens.empty() && cp.tokens.size() < req.ids.size() &&
+                    cp.tokens.size() > best_ram_len &&
+                    std::equal(cp.tokens.begin(), cp.tokens.end(), req.ids.begin())) {
+                    best_ram_idx = i;
+                    best_ram_len = cp.tokens.size();
+                }
+            }
+            if (best_ram_idx < ram_cache.size()) {
+                auto chosen_snap = ram_cache[best_ram_idx].snapshot;
+                auto chosen_toks = ram_cache[best_ram_idx].tokens;
+                ram_cache[best_ram_idx].last_used = ++lru_tick;
+                active_slot = pick_victim_slot(slots.size());
+                if (!slots[active_slot].tokens.empty()) save_slot_to_ram(active_slot);
+                const auto tr0 = Clock::now();
+                engine.restore_snapshot(active_slot, chosen_snap);
+                restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
+                slots[active_slot].tokens = std::move(chosen_toks);
+                slots[active_slot].has_vision = false;
+                slots[active_slot].last_used = ++lru_tick;
+                reused = slots[active_slot].tokens.size();
+            } else if (best_vram_slot < slots.size()) {
+                active_slot = best_vram_slot;
+                slots[active_slot].last_used = ++lru_tick;
+                reused = best_vram_len;
+            } else {
+                active_slot = pick_victim_slot(slots.size());
+                if (!slots[active_slot].tokens.empty()) save_slot_to_ram(active_slot);
+                engine.reset_sequence(active_slot);
+                slots[active_slot].tokens.clear();
+                slots[active_slot].has_vision = false;
+                slots[active_slot].last_used = ++lru_tick;
+            }
         } else {
-            engine.reset_sequence(0);
-            live_tokens.clear();
+            active_slot = pick_victim_slot(slots.size());
+            if (!slots[active_slot].tokens.empty()) save_slot_to_ram(active_slot);
+            engine.reset_sequence(active_slot);
+            slots[active_slot].tokens.clear();
+            slots[active_slot].has_vision = has_vision;
+            slots[active_slot].last_used = ++lru_tick;
         }
+        auto& live_tokens = slots[active_slot].tokens;
 
         const auto c_start = engine.counters();
         const auto t_pp0 = Clock::now();
@@ -991,13 +1119,13 @@ int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
                     auto chunk_vis = std::span<const float>(
                         vision_embeds.data() + vis_tok_offset * maya::qwen4::hidden,
                         n_img * maya::qwen4::hidden);
-                    logits = engine.prefill_multimodal(0, chunk, chunk_vis, is_last);
+                    logits = engine.prefill_multimodal(active_slot, chunk, chunk_vis, is_last);
                     vis_tok_offset += n_img;
                 } else {
-                    logits = engine.prefill(0, chunk, is_last);
+                    logits = engine.prefill(active_slot, chunk, is_last);
                 }
             } else {
-                logits = engine.prefill(0, chunk, is_last);
+                logits = engine.prefill(active_slot, chunk, is_last);
             }
             live_tokens.insert(live_tokens.end(), req.ids.begin() + pos, req.ids.begin() + pos + take);
             const std::size_t read_now = pos + take;
@@ -1086,7 +1214,7 @@ int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
                     finish_reason = "stop";
                     break;
                 }
-                if (generated + 1 == req.max_new ||
+                if (generated + settings.mtp_steps + 1 >= req.max_new ||
                     (think_open && (wrap_flag.load(std::memory_order_relaxed) || think_count + 6 >= req.think_budget))) {
                     std::cout << "T " << expected << '\n' << std::flush;
                     ++generated;
@@ -1102,9 +1230,9 @@ int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
                     if (generated >= req.max_new) { finish_reason = "length"; break; }
                     const std::uint32_t fed = expected;
                     if (mtp_greedy) {
-                        expected = engine.decode_greedy(0, fed);
+                        expected = engine.decode_greedy(active_slot, fed);
                     } else {
-                        qwen4::DecodeItem item{0, fed};
+                        qwen4::DecodeItem item{active_slot, fed};
                         auto next_lg = engine.decode(std::span<const qwen4::DecodeItem>(&item, 1));
                         expected = verify_or_sample_mtp_serve(next_lg, req, 0xFFFFFFFFu, rng).second;
                     }
@@ -1112,9 +1240,9 @@ int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
                     continue;
                 }
                 auto step = mtp_greedy
-                    ? engine.decode_speculative_greedy(0, expected)
+                    ? engine.decode_speculative_greedy(active_slot, expected)
                     : engine.decode_speculative_sampled_fast(
-                          0, expected, filter_margin, filter_min_k, fast_verify_cb, verify_cb);
+                          active_slot, expected, filter_margin, filter_min_k, fast_verify_cb, verify_cb);
                 ++mtp_rounds;
                 bool done_loop = false;
                 for (std::size_t ci = 0; ci < step.committed.size(); ++ci) {
@@ -1162,7 +1290,7 @@ int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
                 const std::uint32_t tok = sample_logits_serve(
                     logits, req, history, rng, lp_line, forced_tok, force, non_finite, all_banned);
                 if (non_finite) {
-                    engine.reset_sequence(0);
+                    engine.reset_sequence(active_slot);
                     live_tokens.clear();
                     std::cout << "ERR non-finite logits\n" << std::flush;
                     finish_reason = "cancel";
@@ -1192,7 +1320,7 @@ int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
                 if (is_end(tok)) { finish_reason = "stop"; break; }
                 if (generated >= req.max_new) { finish_reason = "length"; break; }
                 if (stop_flag.load(std::memory_order_relaxed)) { finish_reason = "cancel"; break; }
-                logits = engine.decode(std::array{qwen4::DecodeItem{0, tok}});
+                logits = engine.decode(std::array{qwen4::DecodeItem{active_slot, tok}});
                 live_tokens.push_back(tok);
             }
         }
@@ -1206,8 +1334,10 @@ int run_serve_protocol(qwen4::Engine& engine, const qwen4::Settings& settings,
 
         const double pp_tok_s = (prompt_ms > 0.0) ? ((total_prompt - reused) * 1000.0 / prompt_ms) : 0.0;
         const double dec_tok_s = (decode_ms > 0.0) ? (generated * 1000.0 / decode_ms) : 0.0;
-        std::cerr << "qwen4moe serve: prompt " << total_prompt << " tokens (" << reused << " reused) in "
-                  << std::fixed << std::setprecision(1) << prompt_ms << " ms, " << pp_tok_s
+        std::cerr << "qwen4moe serve: slot=" << active_slot << " prompt " << total_prompt << " tokens (" << reused
+                  << " reused";
+        if (restore_ms > 0.0) std::cerr << ", ram_restore=" << std::fixed << std::setprecision(1) << restore_ms << " ms";
+        std::cerr << ") in " << std::fixed << std::setprecision(1) << prompt_ms << " ms, " << pp_tok_s
                   << " tok/s; decode " << generated << " tokens in " << decode_ms << " ms, "
                   << dec_tok_s << " tok/s; " << finish_reason << '\n' << std::flush;
 
@@ -1244,7 +1374,11 @@ void help() {
         "  --ple-ram               mmap ple_ngram.bin into host DRAM (zero pread syscalls)\n"
         "  --mtp / --no-mtp        enable/disable MTP speculative decoding (default: --mtp)\n"
         "  --mtp-quant MODE        MTP sidecar precision: bf16 (default), w8, w4, or auto\n"
-        "  --mtp-steps N           MTP speculative draft steps per verify, 1-3 (default: 2)\n"
+        "  --mtp-steps N           MTP speculative draft steps per verify, 1-5 (default: 2)\n"
+        "  --mtp-min-p FLOAT       MTP confidence gate: stop drafting when top-1 prob < FLOAT (default: 0.0)\n"
+        "  --sequences N           live VRAM sequence slots for multi-session --serve, 1-4 (default: 1)\n"
+        "  --prefix-cache-slots N  host-RAM context prefix snapshot slots in --serve (default: 4, 0=off)\n"
+        "  --prefix-cache-max-mib N max host RAM for prefix snapshots in MiB (default: 4096)\n"
         "  --boundary-fp32         disable BF16 compression on multi-GPU prefill boundary transfers\n"
         "  --no-vision             disable loading vision_bf16 sidecar\n"
         "  --kv-quant MODE         QSA KV cache precision: i8 (default) or i4 (50% KV VRAM)\n"
@@ -1300,6 +1434,8 @@ int main(int argc, char** argv) try {
     bool list = false;
     bool eval_stdin = false;
     bool serve_mode = false;
+    std::size_t prefix_cache_slots = 4;
+    std::size_t prefix_cache_max_mib = 4096;
     std::size_t max_think_tokens = 0;
     bool think_loop_guard = false;
     std::vector<std::uint32_t> eos_ids(kDefaultQwen4Eos.begin(), kDefaultQwen4Eos.end());
@@ -1377,6 +1513,23 @@ int main(int argc, char** argv) try {
             if (v < 1 || v > 5) throw std::invalid_argument("--mtp-steps must be 1..5");
             settings.mtp_steps = v;
         }
+        else if (arg == "--mtp-min-p" || arg == "--spec-min-p") {
+            const float v = std::stof(std::string(val));
+            if (v < 0.0f || v > 1.0f) throw std::invalid_argument("--mtp-min-p must be in [0, 1]");
+            settings.mtp_min_p = v;
+        }
+        else if (arg == "--sequences" || arg == "--parallel") {
+            const auto v = number(val);
+            settings.sequences = std::clamp<std::size_t>(v, 1, qwen4::max_sequences);
+        }
+        else if (arg == "--prefix-cache-slots" || arg == "--prompt-cache") {
+            if (val == "off" || val == "none" || val == "0") prefix_cache_slots = 0;
+            else if (val == "on" || val == "auto") prefix_cache_slots = 4;
+            else prefix_cache_slots = number(val);
+        }
+        else if (arg == "--prefix-cache-max-mib") {
+            prefix_cache_max_mib = number(val);
+        }
         else if (arg == "--tokens") prompt = parse_tokens(val);
         else if (arg == "--gpus") gpu_ids = numbers(val);
         else if (arg == "--layers-per-gpu") settings.layers_per_gpu = numbers(val);
@@ -1401,8 +1554,7 @@ int main(int argc, char** argv) try {
         else if (arg == "--vram-reserve-mib" || arg == "--expert-cache" || arg == "--kv-streaming" ||
                  arg == "--kv-resident" || arg == "--dflash" || arg == "--layer-split" ||
                  arg == "--reserve-gb" || arg == "--cpu-threads" || arg == "--cal-file" ||
-                 arg == "--spec-min-p" || arg == "--draft-ids" || arg == "--parallel" ||
-                 arg == "--prompt-cache") {
+                 arg == "--draft-ids") {
             std::cerr << "maya-qwen4moe: " << arg << ' ' << val << ": compatibility flag, ignored\n";
         }
         else throw std::invalid_argument("unknown option: " + std::string(arg));
@@ -1434,7 +1586,7 @@ int main(int argc, char** argv) try {
     qwen4::Engine engine(pack, std::move(devices), settings);
 
     if (serve_mode) {
-        return run_serve_protocol(engine, settings, eos_ids);
+        return run_serve_protocol(engine, settings, eos_ids, prefix_cache_slots, prefix_cache_max_mib);
     }
 
     if (eval_stdin) {

@@ -108,7 +108,8 @@ sycl::event hc_pre_mix(sycl::queue& queue, std::size_t rows, const float* hc_nor
 
 // GPU-side greedy argmax over [rows, cols] FP32 logits (tie-breaks toward lowest index).
 sycl::event argmax_rows(sycl::queue& queue, std::size_t rows, std::size_t cols,
-                        const float* logits, std::uint32_t* out_ids, const Events& deps = {});
+                        const float* logits, std::uint32_t* out_ids, const Events& deps = {},
+                        float* out_top1_prob = nullptr);
 
 // Adds branch_out [rows, 2048] back into 4-stream residual [rows, 8192] using 4 per-token scalars branch_scale [rows, 4].
 sycl::event hc_post_mix(sycl::queue& queue, std::size_t rows, float* streams,

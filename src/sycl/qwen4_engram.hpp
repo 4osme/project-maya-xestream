@@ -40,6 +40,10 @@ public:
     // Reset causal UTF-8 token history for a sequence.
     void reset(std::size_t sequence);
 
+    // Snapshot save/restore of causal token history for context caching.
+    std::vector<std::uint32_t> save_state(std::size_t sequence) const;
+    void restore_state(std::size_t sequence, const std::vector<std::uint32_t>& state);
+
     // MTP checkpoint / rollback support for Layer-1 token history.
     void restore_checkpoint(std::size_t sequence, std::size_t slot);
 

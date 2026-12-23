@@ -3231,7 +3231,9 @@ sycl::event submit_xve_gemv_argmax(sycl::queue& queue, std::size_t outputs, std:
                                    const Activation* a, const std::uint32_t* b,
                                    std::uint32_t* out_ids,
                                    float* scratch_vals, std::uint32_t* scratch_ids,
-                                   const std::vector<sycl::event>& deps) {
+                                   const std::vector<sycl::event>& deps,
+                                   float* out_top1_prob = nullptr,
+                                   float* scratch_sums = nullptr) {
     const std::size_t tiles = blocks(outputs, tile_n);
     const std::size_t groups = blocks(inputs, group_k);
     constexpr std::size_t per_word = 32u / B;
@@ -3244,6 +3246,7 @@ sycl::event submit_xve_gemv_argmax(sycl::queue& queue, std::size_t outputs, std:
         handler.depends_on(deps);
         sycl::local_accessor<float, 1> slm_v(M * tiles_per_wg, handler);
         sycl::local_accessor<std::uint32_t, 1> slm_i(M * tiles_per_wg, handler);
+        sycl::local_accessor<float, 1> slm_s(M * tiles_per_wg, handler);
         handler.parallel_for(
             sycl::nd_range<1>({tile_wgs * tiles_per_wg * tile_n}, {tiles_per_wg * tile_n}),
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
@@ -3331,9 +3334,15 @@ sycl::event submit_xve_gemv_argmax(sycl::queue& queue, std::size_t outputs, std:
                     const float sg_max = sycl::reduce_over_group(sg, v, sycl::maximum<float>());
                     const std::uint32_t cand = (v == sg_max) ? out_u32 : static_cast<std::uint32_t>(outputs);
                     const std::uint32_t sg_pick = sycl::reduce_over_group(sg, cand, sycl::minimum<std::uint32_t>());
+                    float sg_sum = 0.0f;
+                    if (scratch_sums) {
+                        const float ev = (valid && sg_max > -1e30f) ? sycl::exp(v - sg_max) : 0.0f;
+                        sg_sum = sycl::reduce_over_group(sg, ev, sycl::plus<float>());
+                    }
                     if (nl == 0) {
                         slm_v[m * tiles_per_wg + sg_id] = sg_max;
                         slm_i[m * tiles_per_wg + sg_id] = sg_pick;
+                        if (scratch_sums) slm_s[m * tiles_per_wg + sg_id] = sg_sum;
                     }
                 }
                 sycl::group_barrier(item.get_group());
@@ -3352,6 +3361,19 @@ sycl::event submit_xve_gemv_argmax(sycl::queue& queue, std::size_t outputs, std:
                     }
                     scratch_vals[m * tile_wgs + wg_id] = best_v;
                     scratch_ids[m * tile_wgs + wg_id] = best_i;
+                    if (scratch_sums) {
+                        float wg_sum = 0.0f;
+                        if (best_v > -1e30f) {
+                            #pragma unroll
+                            for (std::size_t s = 0; s < tiles_per_wg; ++s) {
+                                const float sv = slm_v[m * tiles_per_wg + s];
+                                if (sv > -1e30f) {
+                                    wg_sum += slm_s[m * tiles_per_wg + s] * sycl::exp(sv - best_v);
+                                }
+                            }
+                        }
+                        scratch_sums[m * tile_wgs + wg_id] = wg_sum;
+                    }
                 }
             });
     });
@@ -3400,6 +3422,27 @@ sycl::event submit_xve_gemv_argmax(sycl::queue& queue, std::size_t outputs, std:
                         }
                     }
                     out_ids[row] = top_i;
+                    sg_val[0] = top_v;
+                }
+                if (out_top1_prob && scratch_sums) {
+                    sycl::group_barrier(item.get_group());
+                    const float row_max = sg_val[0];
+                    const float* sums_ptr = scratch_sums + row * tile_wgs;
+                    float local_sum = 0.0f;
+                    for (std::size_t j = lane; j < tile_wgs; j += threads) {
+                        const float vj = vals_ptr[j];
+                        if (vj > -1e30f) {
+                            local_sum += sums_ptr[j] * sycl::exp(vj - row_max);
+                        }
+                    }
+                    const float sg_sum = sycl::reduce_over_group(sg, local_sum, sycl::plus<float>());
+                    if (sg.leader()) sg_val[sg_id] = sg_sum;
+                    sycl::group_barrier(item.get_group());
+                    if (lane == 0) {
+                        float total = 0.0f;
+                        for (std::size_t s = 0; s < num_sg; ++s) total += sg_val[s];
+                        out_top1_prob[row] = (total > 0.0f) ? (1.0f / total) : 0.0f;
+                    }
                 }
             });
     });
@@ -3410,7 +3453,9 @@ sycl::event multiply_xve_gemv_argmax(sycl::queue& queue, Bits bits, std::size_t 
                                      const Activation* a, const std::uint32_t* b,
                                      std::uint32_t* out_ids,
                                      float* scratch_vals, std::uint32_t* scratch_ids,
-                                     const std::vector<sycl::event>& deps);
+                                     const std::vector<sycl::event>& deps,
+                                     float* out_top1_prob,
+                                     float* scratch_sums);
 
 namespace {
 template <unsigned B, std::size_t M>
@@ -3418,7 +3463,9 @@ sycl::event submit_esimd_dp4a_gemv_argmax(
     sycl::queue& queue, std::size_t outputs, std::size_t inputs,
     const Activation* a, const std::uint32_t* b,
     std::uint32_t* out_ids, float* scratch_vals, std::uint32_t* scratch_ids,
-    const std::vector<sycl::event>& deps);
+    const std::vector<sycl::event>& deps,
+    float* out_top1_prob = nullptr,
+    float* scratch_sums = nullptr);
 } // namespace
 
 sycl::event multiply_xve_gemv_argmax(sycl::queue& queue, Bits bits, std::size_t rows,
@@ -3426,29 +3473,31 @@ sycl::event multiply_xve_gemv_argmax(sycl::queue& queue, Bits bits, std::size_t 
                                      const Activation* a, const std::uint32_t* b,
                                      std::uint32_t* out_ids,
                                      float* scratch_vals, std::uint32_t* scratch_ids,
-                                     const std::vector<sycl::event>& deps) {
+                                     const std::vector<sycl::event>& deps,
+                                     float* out_top1_prob,
+                                     float* scratch_sums) {
     if (!rows || rows > 6 || !outputs || !inputs || !a || !b || !out_ids || !scratch_vals || !scratch_ids) {
         throw std::invalid_argument("invalid XVE GEMV argmax arguments");
     }
     if (inputs == 2048u && (bits == Bits::i4 || bits == Bits::i8)) {
         auto dispatch_esimd = [&]<unsigned B>() {
-            if (rows == 1) return submit_esimd_dp4a_gemv_argmax<B, 1>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
-            if (rows == 2) return submit_esimd_dp4a_gemv_argmax<B, 2>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
-            if (rows == 3) return submit_esimd_dp4a_gemv_argmax<B, 3>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
-            if (rows == 4) return submit_esimd_dp4a_gemv_argmax<B, 4>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
-            if (rows == 5) return submit_esimd_dp4a_gemv_argmax<B, 5>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
-            return submit_esimd_dp4a_gemv_argmax<B, 6>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
+            if (rows == 1) return submit_esimd_dp4a_gemv_argmax<B, 1>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps, out_top1_prob, scratch_sums);
+            if (rows == 2) return submit_esimd_dp4a_gemv_argmax<B, 2>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps, out_top1_prob, scratch_sums);
+            if (rows == 3) return submit_esimd_dp4a_gemv_argmax<B, 3>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps, out_top1_prob, scratch_sums);
+            if (rows == 4) return submit_esimd_dp4a_gemv_argmax<B, 4>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps, out_top1_prob, scratch_sums);
+            if (rows == 5) return submit_esimd_dp4a_gemv_argmax<B, 5>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps, out_top1_prob, scratch_sums);
+            return submit_esimd_dp4a_gemv_argmax<B, 6>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps, out_top1_prob, scratch_sums);
         };
         if (bits == Bits::i4) return dispatch_esimd.template operator()<4>();
         return dispatch_esimd.template operator()<8>();
     }
     auto dispatch = [&]<unsigned B>() {
-        if (rows == 1) return submit_xve_gemv_argmax<B, 1>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
-        if (rows == 2) return submit_xve_gemv_argmax<B, 2>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
-        if (rows == 3) return submit_xve_gemv_argmax<B, 3>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
-        if (rows == 4) return submit_xve_gemv_argmax<B, 4>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
-        if (rows == 5) return submit_xve_gemv_argmax<B, 5>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
-        return submit_xve_gemv_argmax<B, 6>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps);
+        if (rows == 1) return submit_xve_gemv_argmax<B, 1>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps, out_top1_prob, scratch_sums);
+        if (rows == 2) return submit_xve_gemv_argmax<B, 2>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps, out_top1_prob, scratch_sums);
+        if (rows == 3) return submit_xve_gemv_argmax<B, 3>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps, out_top1_prob, scratch_sums);
+        if (rows == 4) return submit_xve_gemv_argmax<B, 4>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps, out_top1_prob, scratch_sums);
+        if (rows == 5) return submit_xve_gemv_argmax<B, 5>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps, out_top1_prob, scratch_sums);
+        return submit_xve_gemv_argmax<B, 6>(queue, outputs, inputs, a, b, out_ids, scratch_vals, scratch_ids, deps, out_top1_prob, scratch_sums);
     };
     if (bits == Bits::i4) return dispatch.template operator()<4>();
     if (bits == Bits::i8) return dispatch.template operator()<8>();
@@ -7746,7 +7795,9 @@ sycl::event submit_esimd_dp4a_gemv_argmax(
     sycl::queue& queue, std::size_t outputs, std::size_t inputs,
     const Activation* a, const std::uint32_t* b,
     std::uint32_t* out_ids, float* scratch_vals, std::uint32_t* scratch_ids,
-    const std::vector<sycl::event>& deps) {
+    const std::vector<sycl::event>& deps,
+    float* out_top1_prob,
+    float* scratch_sums) {
     static_assert(B == 4 || B == 8);
     static_assert(M >= 1 && M <= 6);
     constexpr std::size_t per_word = 32u / B;
@@ -7770,11 +7821,13 @@ sycl::event submit_esimd_dp4a_gemv_argmax(
                 // [OFF_AS .. OFF_AS + M*64): float scales [M][16]
                 // [OFF_RV .. OFF_RV + 8*rv_pad*4): float per-thread max [8][rv_pad]
                 // [OFF_RI .. OFF_RI + 8*rv_pad*4): uint32 per-thread argmax [8][rv_pad]
+                // [OFF_RS .. OFF_RS + 8*rv_pad*4): float per-thread exp-sum [8][rv_pad]
                 constexpr std::uint32_t OFF_AQ = 0u;
                 constexpr std::uint32_t OFF_AS = static_cast<std::uint32_t>(M * 2048u);
                 constexpr std::uint32_t OFF_RV = OFF_AS + static_cast<std::uint32_t>(M * groups * 4u);
                 constexpr std::uint32_t OFF_RI = OFF_RV + static_cast<std::uint32_t>(tiles_per_wg * rv_pad * 4u);
-                constexpr std::uint32_t TOTAL_SLM = OFF_RI + static_cast<std::uint32_t>(tiles_per_wg * rv_pad * 4u);
+                constexpr std::uint32_t OFF_RS = OFF_RI + static_cast<std::uint32_t>(tiles_per_wg * rv_pad * 4u);
+                constexpr std::uint32_t TOTAL_SLM = OFF_RS + static_cast<std::uint32_t>(tiles_per_wg * rv_pad * 4u);
                 es::slm_init<TOTAL_SLM>();
 
                 const std::size_t wg_id = item.get_group(0);
@@ -7906,6 +7959,7 @@ sycl::event submit_esimd_dp4a_gemv_argmax(
                 const std::size_t base_row = nt * tile_n;
                 es::simd<float, rv_pad> tv(-1e38f);
                 es::simd<std::uint32_t, rv_pad> ti(static_cast<std::uint32_t>(outputs));
+                es::simd<float, rv_pad> ts(0.0f);
                 #pragma unroll
                 for (std::size_t m = 0; m < M; ++m) {
                     float best_v = -1e38f;
@@ -7925,9 +7979,21 @@ sycl::event submit_esimd_dp4a_gemv_argmax(
                     }
                     tv[m] = best_v;
                     ti[m] = best_i;
+                    if (scratch_sums && nt < tiles && best_v > -1e30f) {
+                        es::simd<float, tile_n> ex = es::exp(acc[m] - best_v);
+                        float lsum = 0.0f;
+                        #pragma unroll
+                        for (std::size_t i = 0; i < tile_n; ++i) {
+                            if (base_row + i < outputs) lsum += static_cast<float>(ex[i]);
+                        }
+                        ts[m] = lsum;
+                    }
                 }
                 es::slm_block_store<float, rv_pad>(OFF_RV + static_cast<std::uint32_t>(tid * rv_pad * 4u), tv);
                 es::slm_block_store<std::uint32_t, rv_pad>(OFF_RI + static_cast<std::uint32_t>(tid * rv_pad * 4u), ti);
+                if (scratch_sums) {
+                    es::slm_block_store<float, rv_pad>(OFF_RS + static_cast<std::uint32_t>(tid * rv_pad * 4u), ts);
+                }
                 es::barrier();
 
                 if (tid == 0) {
@@ -7953,6 +8019,25 @@ sycl::event submit_esimd_dp4a_gemv_argmax(
                     for (std::size_t m = 0; m < M; ++m) {
                         scratch_vals[m * tile_wgs + wg_id] = static_cast<float>(bv[m]);
                         scratch_ids[m * tile_wgs + wg_id] = static_cast<std::uint32_t>(bi[m]);
+                    }
+                    if (scratch_sums) {
+                        es::simd<float, rv_pad> bs(0.0f);
+                        #pragma unroll
+                        for (std::size_t s = 0; s < tiles_per_wg; ++s) {
+                            auto sv = es::slm_block_load<float, rv_pad>(OFF_RV + static_cast<std::uint32_t>(s * rv_pad * 4u));
+                            auto ss = es::slm_block_load<float, rv_pad>(OFF_RS + static_cast<std::uint32_t>(s * rv_pad * 4u));
+                            es::simd<float, rv_pad> scale = es::exp(sv - bv);
+                            #pragma unroll
+                            for (std::size_t m = 0; m < M; ++m) {
+                                if (static_cast<float>(sv[m]) > -1e30f && static_cast<float>(bv[m]) > -1e30f) {
+                                    bs[m] = static_cast<float>(bs[m]) + static_cast<float>(ss[m]) * static_cast<float>(scale[m]);
+                                }
+                            }
+                        }
+                        #pragma unroll
+                        for (std::size_t m = 0; m < M; ++m) {
+                            scratch_sums[m * tile_wgs + wg_id] = static_cast<float>(bs[m]);
+                        }
                     }
                 }
             });
@@ -8002,6 +8087,27 @@ sycl::event submit_esimd_dp4a_gemv_argmax(
                         }
                     }
                     out_ids[row] = (top_i < outputs) ? top_i : 0u;
+                    sg_val[0] = top_v;
+                }
+                if (out_top1_prob && scratch_sums) {
+                    sycl::group_barrier(item.get_group());
+                    const float row_max = sg_val[0];
+                    const float* sums_ptr = scratch_sums + row * tile_wgs;
+                    float local_sum = 0.0f;
+                    for (std::size_t j = lane; j < tile_wgs; j += threads) {
+                        const float vj = vals_ptr[j];
+                        if (vj > -1e30f) {
+                            local_sum += sums_ptr[j] * sycl::exp(vj - row_max);
+                        }
+                    }
+                    const float sg_sum = sycl::reduce_over_group(sg, local_sum, sycl::plus<float>());
+                    if (sg.leader()) sg_val[sg_id] = sg_sum;
+                    sycl::group_barrier(item.get_group());
+                    if (lane == 0) {
+                        float total = 0.0f;
+                        for (std::size_t s = 0; s < num_sg; ++s) total += sg_val[s];
+                        out_top1_prob[row] = (total > 0.0f) ? (1.0f / total) : 0.0f;
+                    }
                 }
             });
     });

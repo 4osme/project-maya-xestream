@@ -1027,6 +1027,8 @@ struct Lane {
         logits = vram.alloc<float>(std::max<std::size_t>(logit_rows * vocab, rows * expert_count));
         argmax_ids = vram.alloc<std::uint32_t>(logit_rows);
         argmax_host = pinned.alloc<std::uint32_t>(logit_rows);
+        argmax_prob = vram.alloc<float>(logit_rows);
+        argmax_prob_host = pinned.alloc<float>(logit_rows);
         cand_host = pinned.alloc<Engine::FilteredCandidate>(logit_rows * filter_cap);
         cand_cnt_host = pinned.alloc<std::uint32_t>(logit_rows);
         token_ids_dev = vram.alloc<std::uint32_t>(rows);
@@ -1156,6 +1158,7 @@ struct Lane {
     float *block_scores{}, *qsa_split_out{}, *qsa_split_ms{};
     static constexpr std::size_t filter_cap = 2048;
     std::uint32_t *selected_blocks{}, *argmax_ids{}, *argmax_host{}, *token_ids_dev{}, *token_ids_host{};
+    float *argmax_prob{}, *argmax_prob_host{};
     Engine::FilteredCandidate* cand_host{};
     std::uint32_t* cand_cnt_host{};
     QsaTopkScratch qsa_topk_scratch{};
@@ -1217,69 +1220,112 @@ std::vector<std::pair<std::size_t, std::size_t>> compute_layer_ranges(
     }
     // Context- and fixed-overhead-aware multi-GPU split (e.g. Arc Pro B70 32GB + B580 12GB at up to 1M ctx):
     // Account for GPU 0 (embedding + optional vision), last GPU (lm_head + optional MTP weights & KV),
-    // and per-QSA-layer KV cache cost so all GPUs keep balanced headroom at long contexts.
+    // and per-QSA-layer KV cache cost. Use exact DP over all contiguous splits to maximize the minimum
+    // remaining VRAM headroom ratio across GPUs so no GPU becomes a tight bottleneck at 1M context.
     const std::size_t kv_stride = (s.kv_bits == 4) ? (qsa_kv_width / 2) : qsa_kv_width;
     const double kv_per_qsa = static_cast<double>(s.sequences) * (
         2.0 * static_cast<double>(s.context) * static_cast<double>(kv_stride + qsa_kv_heads * sizeof(sycl::half)) +
         static_cast<double>(s.context / qsa_block_tokens + 1) * static_cast<double>(qsa_idx_dim + sizeof(float)));
     constexpr double layer_w_est = 440.0 * static_cast<double>(mib);
 
-    std::vector<double> eff(devices.size(), 0.0);
-    double total_eff = 0.0;
-    for (std::size_t d = 0; d < devices.size(); ++d) {
+    const std::size_t n_gpus = devices.size();
+    std::vector<double> overheads(n_gpus, 0.0);
+    for (std::size_t d = 0; d < n_gpus; ++d) {
         double overhead = 170.0 * static_cast<double>(mib); // scratch + GDN states
         if (d == 0) {
             if (!s.emb_host) overhead += 500.0 * static_cast<double>(mib);
             if (s.enable_vision) overhead += 900.0 * static_cast<double>(mib);
         }
-        if (d + 1 == devices.size()) {
+        if (d + 1 == n_gpus) {
             overhead += 500.0 * static_cast<double>(mib); // lm_head + hc.final
             if (s.enable_mtp) {
                 const double mtp_w = (s.mtp_quant == "w4") ? 650.0 : (s.mtp_quant == "w8" ? 1100.0 : 1800.0);
                 overhead += mtp_w * static_cast<double>(mib) + kv_per_qsa;
             }
         }
-        const double b = static_cast<double>(budgets[d]);
-        eff[d] = (b > overhead + layer_w_est) ? (b - overhead) : (b * 0.25);
-        total_eff += eff[d];
+        overheads[d] = overhead;
     }
 
-    double total_layer_cost = 0.0;
-    std::array<double, layers> lcost{};
+    std::array<double, layers + 1> pref{};
     for (std::size_t l = 0; l < layers; ++l) {
-        lcost[l] = layer_w_est + (qsa_layer(l) ? kv_per_qsa : 0.0);
-        total_layer_cost += lcost[l];
+        pref[l + 1] = pref[l] + layer_w_est + (qsa_layer(l) ? kv_per_qsa : 0.0);
     }
 
-    std::size_t assigned = 0;
-    double cum_target = 0.0;
-    double cum_cost = 0.0;
-    for (std::size_t d = 0; d < devices.size(); ++d) {
-        const std::size_t remain_gpus = devices.size() - d - 1;
-        if (d + 1 == devices.size()) {
-            ranges.emplace_back(assigned, layers);
-            break;
-        }
-        cum_target += total_layer_cost * (eff[d] / total_eff);
-        std::size_t best_end = assigned + 1;
-        double best_diff = std::numeric_limits<double>::max();
-        double run = cum_cost;
-        const std::size_t max_end = layers - remain_gpus;
-        for (std::size_t e = assigned + 1; e <= max_end; ++e) {
-            run += lcost[e - 1];
-            const double diff = std::abs(run - cum_target);
-            if (diff < best_diff) {
-                best_diff = diff;
-                best_end = e;
+    // DP: dp[d][e] = maximum achievable minimum remaining VRAM ratio for GPUs 0..d covering layers [0, e).
+    constexpr double neg_inf = -1e18;
+    std::vector<std::vector<double>> dp(n_gpus, std::vector<double>(layers + 1, neg_inf));
+    std::vector<std::vector<std::size_t>> prev_cut(n_gpus, std::vector<std::size_t>(layers + 1, 0));
+
+    auto headroom_ratio = [&](std::size_t d, std::size_t start, std::size_t end) -> double {
+        const double b = std::max(1.0, static_cast<double>(budgets[d]));
+        const double used = overheads[d] + (pref[end] - pref[start]);
+        return (b - used) / b;
+    };
+
+    for (std::size_t e = 1; e <= layers - (n_gpus - 1); ++e) {
+        dp[0][e] = headroom_ratio(0, 0, e);
+        prev_cut[0][e] = 0;
+    }
+    for (std::size_t d = 1; d < n_gpus; ++d) {
+        const std::size_t min_e = d + 1;
+        const std::size_t max_e = (d + 1 == n_gpus) ? layers : (layers - (n_gpus - 1 - d));
+        const std::size_t e_begin = (d + 1 == n_gpus) ? layers : min_e;
+        for (std::size_t e = e_begin; e <= max_e; ++e) {
+            double best = neg_inf;
+            std::size_t best_k = d;
+            for (std::size_t k = d; k < e; ++k) {
+                if (dp[d - 1][k] <= neg_inf * 0.5) continue;
+                const double r = headroom_ratio(d, k, e);
+                const double score = std::min(dp[d - 1][k], r);
+                if (score > best + 1e-9) {
+                    best = score;
+                    best_k = k;
+                }
             }
+            dp[d][e] = best;
+            prev_cut[d][e] = best_k;
         }
-        for (std::size_t l = assigned; l < best_end; ++l) cum_cost += lcost[l];
-        ranges.emplace_back(assigned, best_end);
-        assigned = best_end;
+    }
+
+    ranges.resize(n_gpus);
+    std::size_t cur_end = layers;
+    for (std::size_t d = n_gpus; d-- > 0;) {
+        const std::size_t start = (d == 0) ? 0 : prev_cut[d][cur_end];
+        ranges[d] = {start, cur_end};
+        cur_end = start;
     }
     return ranges;
 }
 } // namespace
+
+struct Engine::SequenceSnapshot {
+    std::size_t position = 0;
+    std::size_t mtp_position = 0;
+    bool mtp_has_prev = false;
+    std::array<std::uint32_t, 2> ple_prev_tokens{0, 0};
+    struct QsaLayerSnap {
+        std::size_t layer_idx = 0;
+        std::vector<std::int8_t> k_i8;
+        std::vector<sycl::half> k_scale;
+        std::vector<std::int8_t> v_i8;
+        std::vector<sycl::half> v_scale;
+        std::vector<std::int8_t> idx_k_i8;
+        std::vector<float> idx_k_scale;
+        std::vector<float> idx_k_accum;
+    };
+    struct GdnLayerSnap {
+        std::size_t layer_idx = 0;
+        std::vector<float> history;
+        std::vector<float> state;
+    };
+    std::vector<QsaLayerSnap> qsa_layers;
+    std::vector<GdnLayerSnap> gdn_layers;
+    std::vector<float> ple_history;
+    MtpModule::CacheSnapshot mtp_cache;
+    std::vector<float> mtp_last_streams;
+    std::vector<std::uint32_t> engram_state;
+    std::size_t total_bytes = 0;
+};
 
 struct Engine::Impl {
     Impl(const std::filesystem::path& root, std::vector<sycl::device> devices, const Settings& s)
@@ -1627,7 +1673,7 @@ struct Engine::Impl {
                 mtp_emb_host = lanes.front()->pinned.alloc<float>(mtp_batch * hidden);
                 mtp_prefill_streams = last.vram.alloc<float>(s.prefill_batch * hc_width);
                 mtp_prime_streams = last.vram.alloc<float>(mtp_batch * hc_width);
-                mtp_last_streams = last.vram.alloc<float>(hc_width);
+                mtp_last_streams = last.vram.alloc<float>(s.sequences * hc_width);
                 mtp_out_hidden = last.vram.alloc<float>(hidden);
                 const auto ms = mtp->memory_stats();
                 ledger.back().mtp_weights = ms.weights;
@@ -4625,7 +4671,8 @@ struct Engine::Impl {
                     if (off == 0) {
                         Events prev_deps;
                         if (mtp_streams_ready) prev_deps.push_back(*mtp_streams_ready);
-                        prime_deps.push_back(last.copy.memcpy(mtp_prime_streams, mtp_last_streams,
+                        prime_deps.push_back(last.copy.memcpy(mtp_prime_streams,
+                                                              mtp_last_streams + sequence * hc_width,
                                                               hc_width * sizeof(float), prev_deps));
                         if (chunk > 1) {
                             prime_deps.push_back(last.copy.memcpy(mtp_prime_streams + hc_width, mtp_prefill_streams,
@@ -4640,7 +4687,7 @@ struct Engine::Impl {
                 mtp->prime_chunk(sequence, mpos_base + off, chunk, mtp_emb_dev, streams_in, prime_deps).wait_and_throw();
             }
         }
-        mtp_streams_ready = last.copy.memcpy(mtp_last_streams,
+        mtp_streams_ready = last.copy.memcpy(mtp_last_streams + sequence * hc_width,
                                              mtp_prefill_streams + (tokens.size() - 1) * hc_width,
                                              hc_width * sizeof(float));
         if (settings.profile) {
@@ -4650,7 +4697,7 @@ struct Engine::Impl {
     }
 
     std::uint32_t predict_mtp_draft(std::size_t sequence, std::uint32_t committed_token, bool want_token,
-                                    const float* streams_override = nullptr) {
+                                    const float* streams_override = nullptr, float* out_prob = nullptr) {
         auto& first = *lanes.front();
         auto& last = *lanes.back();
         Events emb_deps;
@@ -4672,7 +4719,7 @@ struct Engine::Impl {
         if (!streams_override && mtp_streams_ready) step_deps.push_back(*mtp_streams_ready);
         if (mtp_step_ready) step_deps.push_back(*mtp_step_ready);
         auto step_ev = mtp->step(sequence, mpos, mtp_emb_dev,
-                                 streams_override ? streams_override : mtp_last_streams,
+                                 streams_override ? streams_override : (mtp_last_streams + sequence * hc_width),
                                  want_token ? mtp_out_hidden : nullptr, step_deps);
         if (!want_token) {
             mtp_step_ready = step_ev;
@@ -4697,11 +4744,20 @@ struct Engine::Impl {
         if (head_xve) {
             float* scratch_vals = last.logits;
             auto* scratch_ids = reinterpret_cast<std::uint32_t*>(last.logits + 4 * 4096);
+            float* scratch_sums = out_prob ? (last.logits + 8 * 4096) : nullptr;
             const std::size_t draft_v = mtp_lm_head.packed ? std::min<std::size_t>(vocab, 152064u) : vocab;
             auto am = xmx::multiply_xve_gemv_argmax(last.compute, draft_head.bits, 1, draft_v, hidden,
                                                     last.norm, draft_head.packed, last.argmax_ids,
-                                                    scratch_vals, scratch_ids, {head_in_ready});
-            last.copy.memcpy(last.argmax_host, last.argmax_ids, sizeof(std::uint32_t), am).wait_and_throw();
+                                                    scratch_vals, scratch_ids, {head_in_ready},
+                                                    out_prob ? last.argmax_prob : nullptr, scratch_sums);
+            auto ev_id = last.copy.memcpy(last.argmax_host, last.argmax_ids, sizeof(std::uint32_t), am);
+            if (out_prob) {
+                last.copy.memcpy(last.argmax_prob_host, last.argmax_prob, sizeof(float), am).wait_and_throw();
+                ev_id.wait_and_throw();
+                *out_prob = last.argmax_prob_host[0];
+            } else {
+                ev_id.wait_and_throw();
+            }
             return last.argmax_host[0];
         }
         auto h = head_quant
@@ -4711,8 +4767,16 @@ struct Engine::Impl {
             : xmx::multiply(last.compute, lm_head.bits, 1, vocab, hidden,
                             last.norm, lm_head.packed, last.logits, {head_in_ready}, xmx::Dot::bf16, nullptr);
         if (head_quant) last.integer.busy = h;
-        auto am = argmax_rows(last.compute, 1, vocab, last.logits, last.argmax_ids, {h});
-        last.copy.memcpy(last.argmax_host, last.argmax_ids, sizeof(std::uint32_t), am).wait_and_throw();
+        auto am = argmax_rows(last.compute, 1, vocab, last.logits, last.argmax_ids, {h},
+                              out_prob ? last.argmax_prob : nullptr);
+        auto ev_id = last.copy.memcpy(last.argmax_host, last.argmax_ids, sizeof(std::uint32_t), am);
+        if (out_prob) {
+            last.copy.memcpy(last.argmax_prob_host, last.argmax_prob, sizeof(float), am).wait_and_throw();
+            ev_id.wait_and_throw();
+            *out_prob = last.argmax_prob_host[0];
+        } else {
+            ev_id.wait_and_throw();
+        }
         return last.argmax_host[0];
     }
 
@@ -4772,18 +4836,24 @@ struct Engine::Impl {
         const auto td0 = settings.profile ? Clock::now() : Clock::time_point{};
         std::array<std::uint32_t, 6> batch{};
         batch[0] = expected_token;
+        std::size_t drafted = 0;
         for (std::size_t s = 0; s < k_steps; ++s) {
+            float draft_prob = 1.0f;
+            const bool gate = (settings.mtp_min_p > 0.0f && s + 1 < k_steps);
             batch[s + 1] = predict_mtp_draft(sequence, batch[s], true,
-                                             s == 0 ? nullptr : mtp->streams_dev());
+                                             s == 0 ? nullptr : mtp->streams_dev(),
+                                             gate ? &draft_prob : nullptr);
+            ++drafted;
+            if (gate && draft_prob < settings.mtp_min_p) break;
         }
         if (settings.profile) prof_decode.mtp_draft_ms += elapsed_ms(td0);
-        stats.mtp_drafts += k_steps;
+        stats.mtp_drafts += drafted;
 
-        auto verify_logits = forward_impl(sequence, std::span<const std::uint32_t>(batch.data(), k_steps + 1),
-                                          {}, k_steps + 1, true);
+        auto verify_logits = forward_impl(sequence, std::span<const std::uint32_t>(batch.data(), drafted + 1),
+                                          {}, drafted + 1, true);
         auto& last = *lanes.back();
         std::size_t accepted = 0;
-        for (std::size_t s = 0; s < k_steps; ++s) {
+        for (std::size_t s = 0; s < drafted; ++s) {
             const auto row_s = std::span<const float>(verify_logits).subspan(s * vocab, vocab);
             const auto tok_s = greedy_token(row_s);
             if (tok_s == batch[s + 1]) {
@@ -4793,7 +4863,7 @@ struct Engine::Impl {
             }
         }
         stats.mtp_accepted += accepted;
-        if (accepted < k_steps) {
+        if (accepted < drafted) {
             restore_gdn_checkpoint(sequence, accepted);
             positions[sequence] = start_pos + accepted + 1;
         }
@@ -4803,7 +4873,7 @@ struct Engine::Impl {
             prime_mtp_accepted(sequence, mpos0 + 1, std::span<const std::uint32_t>(batch.data() + 1, accepted));
             mtp_positions[sequence] = mpos0 + 1 + accepted;
         }
-        mtp_streams_ready = last.copy.memcpy(mtp_last_streams,
+        mtp_streams_ready = last.copy.memcpy(mtp_last_streams + sequence * hc_width,
                                              mtp_prefill_streams + accepted * hc_width,
                                              hc_width * sizeof(float));
         if (settings.profile) {
@@ -4834,23 +4904,29 @@ struct Engine::Impl {
         const auto td0 = settings.profile ? Clock::now() : Clock::time_point{};
         std::array<std::uint32_t, 6> batch{};
         batch[0] = expected_token;
+        std::size_t drafted = 0;
         for (std::size_t s = 0; s < k_steps; ++s) {
+            float draft_prob = 1.0f;
+            const bool gate = (settings.mtp_min_p > 0.0f && s + 1 < k_steps);
             batch[s + 1] = predict_mtp_draft(sequence, batch[s], true,
-                                             s == 0 ? nullptr : mtp->streams_dev());
+                                             s == 0 ? nullptr : mtp->streams_dev(),
+                                             gate ? &draft_prob : nullptr);
+            ++drafted;
+            if (gate && draft_prob < settings.mtp_min_p) break;
         }
         if (settings.profile) prof_decode.mtp_draft_ms += elapsed_ms(td0);
-        stats.mtp_drafts += k_steps;
+        stats.mtp_drafts += drafted;
 
         std::vector<std::uint32_t> ids;
-        forward_impl(sequence, std::span<const std::uint32_t>(batch.data(), k_steps + 1),
-                     {}, k_steps + 1, true, &ids);
+        forward_impl(sequence, std::span<const std::uint32_t>(batch.data(), drafted + 1),
+                     {}, drafted + 1, true, &ids);
         auto& last = *lanes.back();
         std::size_t accepted = 0;
-        while (accepted < k_steps && ids[accepted] == batch[accepted + 1]) {
+        while (accepted < drafted && ids[accepted] == batch[accepted + 1]) {
             ++accepted;
         }
         stats.mtp_accepted += accepted;
-        if (accepted < k_steps) {
+        if (accepted < drafted) {
             restore_gdn_checkpoint(sequence, accepted);
             positions[sequence] = start_pos + accepted + 1;
         }
@@ -4860,7 +4936,7 @@ struct Engine::Impl {
             prime_mtp_accepted(sequence, mpos0 + 1, std::span<const std::uint32_t>(batch.data() + 1, accepted));
             mtp_positions[sequence] = mpos0 + 1 + accepted;
         }
-        mtp_streams_ready = last.copy.memcpy(mtp_last_streams,
+        mtp_streams_ready = last.copy.memcpy(mtp_last_streams + sequence * hc_width,
                                              mtp_prefill_streams + accepted * hc_width,
                                              hc_width * sizeof(float));
         if (settings.profile) {
@@ -4886,20 +4962,26 @@ struct Engine::Impl {
         const auto td0 = settings.profile ? Clock::now() : Clock::time_point{};
         std::array<std::uint32_t, 6> batch{};
         batch[0] = expected_token;
+        std::size_t drafted = 0;
         for (std::size_t s = 0; s < k_steps; ++s) {
+            float draft_prob = 1.0f;
+            const bool gate = (settings.mtp_min_p > 0.0f && s + 1 < k_steps);
             batch[s + 1] = predict_mtp_draft(sequence, batch[s], true,
-                                             s == 0 ? nullptr : mtp->streams_dev());
+                                             s == 0 ? nullptr : mtp->streams_dev(),
+                                             gate ? &draft_prob : nullptr);
+            ++drafted;
+            if (gate && draft_prob < settings.mtp_min_p) break;
         }
         if (settings.profile) prof_decode.mtp_draft_ms += elapsed_ms(td0);
-        stats.mtp_drafts += k_steps;
+        stats.mtp_drafts += drafted;
 
-        auto verify_logits = forward_impl(sequence, std::span<const std::uint32_t>(batch.data(), k_steps + 1),
-                                          {}, k_steps + 1, true);
+        auto verify_logits = forward_impl(sequence, std::span<const std::uint32_t>(batch.data(), drafted + 1),
+                                          {}, drafted + 1, true);
         auto& last = *lanes.back();
         std::size_t accepted = 0;
         std::uint32_t next_tok = 0;
         bool rejected = false;
-        for (std::size_t s = 0; s < k_steps; ++s) {
+        for (std::size_t s = 0; s < drafted; ++s) {
             const auto row_s = std::span<const float>(verify_logits).subspan(s * vocab, vocab);
             auto [ok, replacement] = verify_fn(s, batch[s + 1], row_s);
             if (ok) {
@@ -4911,12 +4993,12 @@ struct Engine::Impl {
             }
         }
         if (!rejected) {
-            const auto row_bonus = std::span<const float>(verify_logits).subspan(k_steps * vocab, vocab);
-            auto [_, bonus] = verify_fn(k_steps, 0xFFFFFFFFu, row_bonus);
+            const auto row_bonus = std::span<const float>(verify_logits).subspan(drafted * vocab, vocab);
+            auto [_, bonus] = verify_fn(drafted, 0xFFFFFFFFu, row_bonus);
             next_tok = bonus;
         }
         stats.mtp_accepted += accepted;
-        if (accepted < k_steps) {
+        if (accepted < drafted) {
             restore_gdn_checkpoint(sequence, accepted);
             positions[sequence] = start_pos + accepted + 1;
         }
@@ -4926,7 +5008,7 @@ struct Engine::Impl {
             prime_mtp_accepted(sequence, mpos0 + 1, std::span<const std::uint32_t>(batch.data() + 1, accepted));
             mtp_positions[sequence] = mpos0 + 1 + accepted;
         }
-        mtp_streams_ready = last.copy.memcpy(mtp_last_streams,
+        mtp_streams_ready = last.copy.memcpy(mtp_last_streams + sequence * hc_width,
                                              mtp_prefill_streams + accepted * hc_width,
                                              hc_width * sizeof(float));
         if (settings.profile) {
@@ -4955,15 +5037,21 @@ struct Engine::Impl {
         const auto td0 = settings.profile ? Clock::now() : Clock::time_point{};
         std::array<std::uint32_t, 6> batch{};
         batch[0] = expected_token;
+        std::size_t drafted = 0;
         for (std::size_t s = 0; s < k_steps; ++s) {
+            float draft_prob = 1.0f;
+            const bool gate = (settings.mtp_min_p > 0.0f && s + 1 < k_steps);
             batch[s + 1] = predict_mtp_draft(sequence, batch[s], true,
-                                             s == 0 ? nullptr : mtp->streams_dev());
+                                             s == 0 ? nullptr : mtp->streams_dev(),
+                                             gate ? &draft_prob : nullptr);
+            ++drafted;
+            if (gate && draft_prob < settings.mtp_min_p) break;
         }
         if (settings.profile) prof_decode.mtp_draft_ms += elapsed_ms(td0);
-        stats.mtp_drafts += k_steps;
+        stats.mtp_drafts += drafted;
 
-        forward_impl(sequence, std::span<const std::uint32_t>(batch.data(), k_steps + 1),
-                     {}, k_steps + 1, true, nullptr, filter_margin);
+        forward_impl(sequence, std::span<const std::uint32_t>(batch.data(), drafted + 1),
+                     {}, drafted + 1, true, nullptr, filter_margin);
         auto& last = *lanes.back();
         std::vector<float> fallback_row;
         auto verify_row = [&](std::size_t r, std::uint32_t draft_tok) -> std::pair<bool, std::uint32_t> {
@@ -4982,7 +5070,7 @@ struct Engine::Impl {
         std::size_t accepted = 0;
         std::uint32_t next_tok = 0;
         bool rejected = false;
-        for (std::size_t s = 0; s < k_steps; ++s) {
+        for (std::size_t s = 0; s < drafted; ++s) {
             auto [ok, replacement] = verify_row(s, batch[s + 1]);
             if (ok) {
                 ++accepted;
@@ -4993,11 +5081,11 @@ struct Engine::Impl {
             }
         }
         if (!rejected) {
-            auto [_, bonus] = verify_row(k_steps, 0xFFFFFFFFu);
+            auto [_, bonus] = verify_row(drafted, 0xFFFFFFFFu);
             next_tok = bonus;
         }
         stats.mtp_accepted += accepted;
-        if (accepted < k_steps) {
+        if (accepted < drafted) {
             restore_gdn_checkpoint(sequence, accepted);
             positions[sequence] = start_pos + accepted + 1;
         }
@@ -5007,7 +5095,7 @@ struct Engine::Impl {
             prime_mtp_accepted(sequence, mpos0 + 1, std::span<const std::uint32_t>(batch.data() + 1, accepted));
             mtp_positions[sequence] = mpos0 + 1 + accepted;
         }
-        mtp_streams_ready = last.copy.memcpy(mtp_last_streams,
+        mtp_streams_ready = last.copy.memcpy(mtp_last_streams + sequence * hc_width,
                                              mtp_prefill_streams + accepted * hc_width,
                                              hc_width * sizeof(float));
         if (settings.profile) {
@@ -5045,6 +5133,153 @@ struct Engine::Impl {
             mtp_step_ready.reset();
         }
         if (mtp) mtp->reset_sequence(sequence);
+    }
+
+    std::shared_ptr<Engine::SequenceSnapshot> save_snapshot(std::size_t sequence) const {
+        if (sequence >= settings.sequences) throw std::invalid_argument("invalid Qwen4 sequence");
+        if (mtp_step_ready) const_cast<sycl::event&>(*mtp_step_ready).wait_and_throw();
+        if (mtp_streams_ready) const_cast<sycl::event&>(*mtp_streams_ready).wait_and_throw();
+
+        auto snap = std::make_shared<Engine::SequenceSnapshot>();
+        const std::size_t pos = positions[sequence];
+        snap->position = pos;
+        snap->mtp_position = mtp_positions[sequence];
+        snap->mtp_has_prev = mtp_has_prev[sequence];
+        snap->ple_prev_tokens = ple_prev_tokens[sequence];
+        if (pos == 0) return snap;
+
+        const std::size_t kv_stride = (settings.kv_bits == 4) ? (qsa_kv_width / 2) : qsa_kv_width;
+        const std::size_t blocks = pos / qsa_block_tokens + 1;
+        const std::size_t h_sz = gdn_qkv_width * (gdn_conv_taps - 1);
+        const std::size_t s_sz = gdn_v_heads * gdn_head_dim * gdn_head_dim;
+        std::size_t bytes = 0;
+
+        Events copies;
+        for (std::size_t d = 0; d < lanes.size(); ++d) {
+            auto& q = lanes[d]->copy;
+            const auto [begin, end] = ranges[d];
+            for (std::size_t l = begin; l < end; ++l) {
+                const auto& seq = layer[l].sequence[sequence];
+                if (qsa_layer(l)) {
+                    Engine::SequenceSnapshot::QsaLayerSnap ql;
+                    ql.layer_idx = l;
+                    ql.k_i8.resize(pos * kv_stride);
+                    ql.k_scale.resize(pos * qsa_kv_heads);
+                    ql.v_i8.resize(pos * kv_stride);
+                    ql.v_scale.resize(pos * qsa_kv_heads);
+                    ql.idx_k_i8.resize(blocks * qsa_idx_dim);
+                    ql.idx_k_scale.resize(blocks);
+                    ql.idx_k_accum.resize(qsa_block_tokens * qsa_idx_dim);
+                    bytes += ql.k_i8.size() + ql.k_scale.size() * sizeof(sycl::half) +
+                             ql.v_i8.size() + ql.v_scale.size() * sizeof(sycl::half) +
+                             ql.idx_k_i8.size() + ql.idx_k_scale.size() * sizeof(float) +
+                             ql.idx_k_accum.size() * sizeof(float);
+                    snap->qsa_layers.push_back(std::move(ql));
+                    auto& dst = snap->qsa_layers.back();
+                    copies.push_back(q.memcpy(dst.k_i8.data(), seq.qsa.k_i8, dst.k_i8.size()));
+                    copies.push_back(q.memcpy(dst.k_scale.data(), seq.qsa.k_scale, dst.k_scale.size() * sizeof(sycl::half)));
+                    copies.push_back(q.memcpy(dst.v_i8.data(), seq.qsa.v_i8, dst.v_i8.size()));
+                    copies.push_back(q.memcpy(dst.v_scale.data(), seq.qsa.v_scale, dst.v_scale.size() * sizeof(sycl::half)));
+                    copies.push_back(q.memcpy(dst.idx_k_i8.data(), seq.qsa.idx_k_i8, dst.idx_k_i8.size()));
+                    copies.push_back(q.memcpy(dst.idx_k_scale.data(), seq.qsa.idx_k_scale, dst.idx_k_scale.size() * sizeof(float)));
+                    copies.push_back(q.memcpy(dst.idx_k_accum.data(), seq.qsa.idx_k_accum, dst.idx_k_accum.size() * sizeof(float)));
+                } else {
+                    Engine::SequenceSnapshot::GdnLayerSnap gl;
+                    gl.layer_idx = l;
+                    gl.history.resize(h_sz);
+                    gl.state.resize(s_sz);
+                    bytes += (h_sz + s_sz) * sizeof(float);
+                    snap->gdn_layers.push_back(std::move(gl));
+                    auto& dst = snap->gdn_layers.back();
+                    copies.push_back(q.memcpy(dst.history.data(), seq.history, h_sz * sizeof(float)));
+                    copies.push_back(q.memcpy(dst.state.data(), seq.state, s_sz * sizeof(float)));
+                }
+                if (l == ple_layer && seq.ple_history) {
+                    const std::size_t ph = ple_width * ple_conv_state_len;
+                    snap->ple_history.resize(ph);
+                    bytes += ph * sizeof(float);
+                    copies.push_back(q.memcpy(snap->ple_history.data(), seq.ple_history, ph * sizeof(float)));
+                }
+            }
+        }
+        if (mtp && mtp->active()) {
+            snap->mtp_last_streams.resize(hc_width);
+            bytes += hc_width * sizeof(float);
+            copies.push_back(lanes.back()->copy.memcpy(snap->mtp_last_streams.data(),
+                                                       mtp_last_streams + sequence * hc_width,
+                                                       hc_width * sizeof(float)));
+        }
+        sycl::event::wait_and_throw(copies);
+        if (mtp && mtp->active() && snap->mtp_position > 0) {
+            mtp->save_sequence_cache(sequence, snap->mtp_position, snap->mtp_cache);
+            bytes += snap->mtp_cache.bytes();
+        }
+        if (engram) {
+            snap->engram_state = engram->save_state(sequence);
+            bytes += snap->engram_state.size() * sizeof(std::uint32_t);
+        }
+        snap->total_bytes = bytes;
+        return snap;
+    }
+
+    void restore_snapshot(std::size_t sequence, const std::shared_ptr<Engine::SequenceSnapshot>& snap) {
+        if (sequence >= settings.sequences) throw std::invalid_argument("invalid Qwen4 sequence");
+        if (!snap || snap->position == 0) {
+            reset_sequence(sequence);
+            return;
+        }
+        if (mtp_step_ready) {
+            mtp_step_ready->wait_and_throw();
+            mtp_step_ready.reset();
+        }
+        if (mtp_streams_ready) {
+            mtp_streams_ready->wait_and_throw();
+            mtp_streams_ready.reset();
+        }
+        auto lane_for_layer = [&](std::size_t l) -> Lane& {
+            for (std::size_t d = 0; d < lanes.size(); ++d) {
+                if (l >= ranges[d].first && l < ranges[d].second) return *lanes[d];
+            }
+            return *lanes.front();
+        };
+
+        Events copies;
+        for (const auto& ql : snap->qsa_layers) {
+            auto& q = lane_for_layer(ql.layer_idx).copy;
+            const auto& seq = layer[ql.layer_idx].sequence[sequence];
+            copies.push_back(q.memcpy(seq.qsa.k_i8, ql.k_i8.data(), ql.k_i8.size()));
+            copies.push_back(q.memcpy(seq.qsa.k_scale, ql.k_scale.data(), ql.k_scale.size() * sizeof(sycl::half)));
+            copies.push_back(q.memcpy(seq.qsa.v_i8, ql.v_i8.data(), ql.v_i8.size()));
+            copies.push_back(q.memcpy(seq.qsa.v_scale, ql.v_scale.data(), ql.v_scale.size() * sizeof(sycl::half)));
+            copies.push_back(q.memcpy(seq.qsa.idx_k_i8, ql.idx_k_i8.data(), ql.idx_k_i8.size()));
+            copies.push_back(q.memcpy(seq.qsa.idx_k_scale, ql.idx_k_scale.data(), ql.idx_k_scale.size() * sizeof(float)));
+            copies.push_back(q.memcpy(seq.qsa.idx_k_accum, ql.idx_k_accum.data(), ql.idx_k_accum.size() * sizeof(float)));
+        }
+        for (const auto& gl : snap->gdn_layers) {
+            auto& q = lane_for_layer(gl.layer_idx).copy;
+            const auto& seq = layer[gl.layer_idx].sequence[sequence];
+            copies.push_back(q.memcpy(seq.history, gl.history.data(), gl.history.size() * sizeof(float)));
+            copies.push_back(q.memcpy(seq.state, gl.state.data(), gl.state.size() * sizeof(float)));
+        }
+        if (!snap->ple_history.empty() && layer[ple_layer].sequence[sequence].ple_history) {
+            auto& q = lane_for_layer(ple_layer).copy;
+            copies.push_back(q.memcpy(layer[ple_layer].sequence[sequence].ple_history,
+                                      snap->ple_history.data(), snap->ple_history.size() * sizeof(float)));
+        }
+        if (mtp && mtp->active() && !snap->mtp_last_streams.empty()) {
+            copies.push_back(lanes.back()->copy.memcpy(mtp_last_streams + sequence * hc_width,
+                                                       snap->mtp_last_streams.data(),
+                                                       hc_width * sizeof(float)));
+        }
+        sycl::event::wait_and_throw(copies);
+        if (mtp && mtp->active() && snap->mtp_cache.pos > 0) {
+            mtp->restore_sequence_cache(sequence, snap->mtp_cache);
+        }
+        positions[sequence] = snap->position;
+        mtp_positions[sequence] = snap->mtp_position;
+        mtp_has_prev[sequence] = snap->mtp_has_prev;
+        ple_prev_tokens[sequence] = snap->ple_prev_tokens;
+        if (engram) engram->restore_state(sequence, snap->engram_state);
     }
 
     Pack pack;
@@ -5317,6 +5552,15 @@ std::vector<float> Engine::encode_vision(std::span<const float> patches,
 bool Engine::mtp_enabled() const { return impl_->mtp && impl_->mtp->active(); }
 bool Engine::vision_enabled() const { return impl_->vision && impl_->vision->active(); }
 void Engine::reset_sequence(std::size_t sequence) { impl_->reset_sequence(sequence); }
+std::shared_ptr<Engine::SequenceSnapshot> Engine::save_snapshot(std::size_t sequence) const {
+    return impl_->save_snapshot(sequence);
+}
+void Engine::restore_snapshot(std::size_t sequence, const std::shared_ptr<SequenceSnapshot>& snapshot) {
+    impl_->restore_snapshot(sequence, snapshot);
+}
+std::size_t Engine::snapshot_bytes(const std::shared_ptr<SequenceSnapshot>& snapshot) {
+    return snapshot ? snapshot->total_bytes : 0;
+}
 std::size_t Engine::position(std::size_t sequence) const { return impl_->positions.at(sequence); }
 Counters Engine::counters() const { return impl_->stats; }
 void Engine::print_profile() const { impl_->print_profile(); }
