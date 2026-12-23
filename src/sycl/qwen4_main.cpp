@@ -1266,8 +1266,29 @@ void help() {
         "  --no-ragged-experts     disable grouping unequal prefill expert rows by DPAS M tile\n"
         "  --xve-decode            use XVE W4A16/W8A16 GEMV for decode projections (rows <= 4)\n"
         "  --host-staged           disable PCIe peer access between GPUs\n"
+        "  --engram-graft FILE     Layer-1 DeepSeek-V4.1 Engram graft file (QWEN4ENG)\n"
+        "  --engram-table FILE     NVMe-resident DeepSeek-V4.1 engram_l1.q4_0 table\n"
+        "  --engram-alpha FLOAT    M4-Sparse sentinel gate scale (default: 0.80)\n"
+        "  --engram-tau FLOAT      M4-Sparse sentinel gate threshold (default: 0.05)\n"
+        "  --engram-cache-mib N    RAM clock cache for NVMe Engram table in MiB (default: 256)\n"
+        "  --engram-shuffled       negative control: salt Engram n-gram hashes\n"
+        "  --ssd-direct            use O_DIRECT unbuffered NVMe reads + small RAM cache for PLE & Engram\n"
+        "  --no-graph              disable SYCL command_graph decode replay (A/B benchmark)\n"
+        "  --dump-l1 DIR           dump Layer-1 post-PLE mean-stream hidden states for Engram calibration\n"
+        "  --max-think-tokens N    cap thinking tokens before forcing </think> (248069); 0=unlimited\n"
+        "  --think-loop-guard      detect 16-token thinking loops and force </think> (248069)\n"
         "  env MAYA_PLE_THREADS=N  N-gram SSD read threads (default 4x cores, clamped to 8..32)\n";
 }
+
+#if defined(__linux__)
+// Enable Level Zero V2 immediate command lists by default before UR/SYCL initializes
+// (respects explicit user overrides such as UR_LOADER_USE_LEVEL_ZERO_V2=0).
+__attribute__((constructor(101)))
+static void maya_default_l0_v2_env() {
+    ::setenv("UR_LOADER_USE_LEVEL_ZERO_V2", "1", 0);
+    ::setenv("SYCL_UR_USE_LEVEL_ZERO_V2", "1", 0);
+}
+#endif
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -1279,6 +1300,8 @@ int main(int argc, char** argv) try {
     bool list = false;
     bool eval_stdin = false;
     bool serve_mode = false;
+    std::size_t max_think_tokens = 0;
+    bool think_loop_guard = false;
     std::vector<std::uint32_t> eos_ids(kDefaultQwen4Eos.begin(), kDefaultQwen4Eos.end());
 
     for (int i = 1; i < argc; ++i) {
@@ -1317,9 +1340,24 @@ int main(int argc, char** argv) try {
         if (arg == "--allow-ram-offload") { settings.allow_ram_offload = true; continue; }
         if (arg == "--no-ragged-experts") { settings.ragged_experts = false; continue; }
         if (arg == "--xve-decode") { settings.xve_decode = true; continue; }
+        if (arg == "--engram-shuffled") { settings.engram_shuffled = true; continue; }
+        if (arg == "--ssd-direct") { settings.ssd_direct = true; continue; }
+        if (arg == "--no-graph") { settings.graph_replay = false; continue; }
+        if (arg == "--think-loop-guard") { think_loop_guard = true; continue; }
         if (i + 1 == argc) throw std::invalid_argument("missing value for " + std::string(arg));
         const std::string_view val(argv[++i]);
         if (arg == "--pack" || arg == "--model" || arg == "--gguf" || arg == "-m") pack = val;
+        else if (arg == "--engram-graft") settings.engram_graft = val;
+        else if (arg == "--engram-table") settings.engram_table = val;
+        else if (arg == "--engram-alpha") {
+            if (!parse_float_strict(val, settings.engram_alpha)) throw std::invalid_argument("bad --engram-alpha");
+        }
+        else if (arg == "--engram-tau") {
+            if (!parse_float_strict(val, settings.engram_tau)) throw std::invalid_argument("bad --engram-tau");
+        }
+        else if (arg == "--engram-cache-mib") settings.engram_cache_mib = number(val);
+        else if (arg == "--dump-l1") settings.dump_l1_dir = val;
+        else if (arg == "--max-think-tokens") max_think_tokens = number(val);
         else if (arg == "--mtp-quant") settings.mtp_quant = std::string(val);
         else if (arg == "--kv-quant" || arg == "--kv") {
             if (val == "i8" || val == "q8" || val == "8" || val == "f16" || val == "fp16") settings.kv_bits = 8;
@@ -1441,8 +1479,43 @@ int main(int argc, char** argv) try {
                 const std::uint32_t stop_id = gen_args.size() >= 2 ? static_cast<std::uint32_t>(gen_args[1]) : 0xFFFFFFFFu;
                 auto lg = run_prefill(tok_prompt);
                 std::uint32_t tok = qwen4::greedy_token(lg);
+                constexpr std::uint32_t kThinkStart = 248068;
+                constexpr std::uint32_t kThinkEnd = 248069;
+                bool in_think = false;
+                for (auto pt : tok_prompt) {
+                    if (pt == kThinkStart) in_think = true;
+                    else if (pt == kThinkEnd) in_think = false;
+                }
+                std::size_t think_count = 0;
+                std::vector<std::uint32_t> think_hist;
                 for (std::size_t s = 0; s < max_tok; ++s) {
                     if (tok == stop_id) break;
+                    if (in_think) {
+                        if (tok == kThinkEnd) {
+                            in_think = false;
+                        } else {
+                            ++think_count;
+                            think_hist.push_back(tok);
+                            bool force_end = (max_think_tokens > 0 && think_count >= max_think_tokens);
+                            if (!force_end && think_loop_guard && think_hist.size() >= 32) {
+                                constexpr std::size_t kWin = 16;
+                                const std::size_t n = think_hist.size();
+                                const auto* tail = think_hist.data() + (n - kWin);
+                                for (std::size_t p = 0; p + kWin <= n - kWin; ++p) {
+                                    if (std::memcmp(think_hist.data() + p, tail, kWin * sizeof(std::uint32_t)) == 0) {
+                                        force_end = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (force_end) {
+                                tok = kThinkEnd;
+                                in_think = false;
+                            }
+                        }
+                    } else if (tok == kThinkStart) {
+                        in_think = true;
+                    }
                     std::cout << (s ? " " : "") << tok;
                     if (s + 1 < max_tok) tok = engine.decode_greedy(0, tok);
                 }
@@ -1512,6 +1585,7 @@ int main(int argc, char** argv) try {
                 std::cout << "ERR\n" << std::flush;
             }
         }
+        engine.print_engram_stats();
         return 0;
     }
     const auto t0 = Clock::now();
@@ -1593,6 +1667,7 @@ int main(int argc, char** argv) try {
         std::cerr << " mtp=" << stats.mtp_accepted << '/' << stats.mtp_drafts;
     }
     std::cerr << '\n';
+    engine.print_engram_stats();
     if (settings.profile) engine.print_profile();
     return 0;
 } catch (const std::exception& e) {

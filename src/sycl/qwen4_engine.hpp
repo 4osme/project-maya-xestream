@@ -30,6 +30,8 @@ struct Settings {
     std::filesystem::path hot_profile;       // optional "layer expert count" lines for VRAM pinning
     std::filesystem::path ple_path;          // optional override for ple_ngram.{bin,json} directory
     bool ple_ram = false;                    // mmap + MADV_WILLNEED ple_ngram.bin into host DRAM (zero pread syscalls)
+    bool ssd_direct = false;                 // use O_DIRECT unbuffered NVMe reads + small RAM cache for PLE & Engram
+    bool graph_replay = true;                // use SYCL command_graph decode replay on single-GPU hot decode
     xmx::Dot dot = xmx::Dot::subbyte;        // Battlemage native int2/int4/int8 DPAS
     bool mixed_projections = false;          // allow int2/int4/int8 attention, HC, and shared FFN tensors
     bool peer_access = true;
@@ -51,6 +53,14 @@ struct Settings {
     std::uint8_t kv_bits = 8;                // QSA KV cache bit-width: 8 (Q8_0) or 4 (Q4_0 packed nibbles)
     bool emb_host = false;                   // keep INT8 embedding table (~500 MiB) in host RAM, gather on CPU
     std::filesystem::path capture_calibration; // optional dir to dump Hadamard-space prefill activations for GPTQ
+    // Optional Layer-1 DeepSeek-V4.1 Engram grafting (NVMe SSD + small RAM clock cache)
+    std::filesystem::path engram_graft;
+    std::filesystem::path engram_table;
+    float engram_alpha = 0.80f;
+    float engram_tau = 0.05f;
+    std::size_t engram_cache_mib = 256;
+    bool engram_shuffled = false;
+    std::filesystem::path dump_l1_dir;       // optional dir to dump Layer-1 post-PLE mean-stream hidden states
 };
 
 struct Counters {
@@ -122,6 +132,7 @@ public:
     std::size_t position(std::size_t sequence) const;
     Counters counters() const;
     void print_profile() const;
+    void print_engram_stats() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

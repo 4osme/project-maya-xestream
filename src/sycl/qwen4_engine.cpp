@@ -1,4 +1,5 @@
 #include "qwen4_engine.hpp"
+#include "qwen4_engram.hpp"
 #include "cpu_cold_moe.hpp"
 #include "qwen4_mtp.hpp"
 #include "qwen4_vision.hpp"
@@ -300,7 +301,7 @@ public:
     PleSsdReader(const PleSsdReader&) = delete;
     PleSsdReader& operator=(const PleSsdReader&) = delete;
 
-    bool open_dir(const std::filesystem::path& dir, bool ram_mode = false) {
+    bool open_dir(const std::filesystem::path& dir, bool ram_mode = false, bool direct_io = false) {
         const auto json_path = dir / "ple_ngram.json";
         const auto bin_path = dir / "ple_ngram.bin";
         if (!std::filesystem::is_regular_file(json_path) || !std::filesystem::is_regular_file(bin_path)) {
@@ -368,7 +369,22 @@ public:
             cache_.assign(kCacheSlots, CacheEntry{});
         }
 #else
-        fd_ = ::open(bin_path.c_str(), O_RDONLY | O_CLOEXEC);
+        direct_io_ = false;
+        fd_ = -1;
+#if defined(__linux__) && defined(O_DIRECT)
+        if (!ram_mode && direct_io) {
+            fd_ = ::open(bin_path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+            if (fd_ >= 0) {
+                direct_io_ = true;
+            } else {
+                std::cerr << "Qwen4 PLE O_DIRECT open failed (" << std::strerror(errno)
+                          << "); falling back to buffered pread\n";
+            }
+        }
+#endif
+        if (fd_ < 0) {
+            fd_ = ::open(bin_path.c_str(), O_RDONLY | O_CLOEXEC);
+        }
         if (fd_ < 0) {
             throw std::runtime_error("failed to open ple_ngram.bin: " + std::string(std::strerror(errno)));
         }
@@ -382,6 +398,8 @@ public:
                     ::madvise(addr, file_size_, MADV_WILLNEED);
                 }
             }
+        } else if (direct_io_) {
+            linux_cache_.assign(kLinuxCacheSlots, LinuxCacheEntry{});
         }
 #endif
         return true;
@@ -393,6 +411,13 @@ public:
     bool active() const { return fd_ >= 0; }
 #endif
     bool ram_resident() const { return mapped_ != nullptr; }
+    bool direct_io() const {
+#ifdef _WIN32
+        return false;
+#else
+        return direct_io_;
+#endif
+    }
 
     // One 256-byte pread per (token, head) - a cold chunk would otherwise wait 16 x rows times the
     // device latency on the calling thread. The token chain is sequential, the reads are not, so the
@@ -538,6 +563,77 @@ public:
             }
             read_ops += ssd_reads;
             return ssd_reads * ple_head_dim * sizeof(std::uint16_t);
+        }
+#else
+        if (!mapped_ && direct_io_) {
+            auto cache_slot = [](std::uint64_t off) -> std::size_t {
+                return static_cast<std::size_t>(((off >> 8) * 11400714819323198485ull) >> (64 - kLinuxCacheBits));
+            };
+            auto unpack_row = [&](std::size_t item_idx, const std::uint16_t* bf_row) {
+                float* out_row = dst_fp32 + item_idx * ple_head_dim;
+                for (std::size_t d = 0; d < ple_head_dim; ++d) {
+                    const std::uint32_t bits = static_cast<std::uint32_t>(bf_row[d]) << 16;
+                    out_row[d] = std::bit_cast<float>(bits);
+                }
+            };
+            struct PleMiss { std::size_t item_idx; std::uint64_t off; std::array<std::uint16_t, ple_head_dim> bf; };
+            std::vector<PleMiss> misses;
+            misses.reserve(items);
+            for (std::size_t i = 0; i < items; ++i) {
+                const std::uint64_t off = offsets[i];
+                const auto& ce = linux_cache_[cache_slot(off)];
+                if (ce.off == off) {
+                    unpack_row(i, ce.bf.data());
+                } else {
+                    misses.push_back(PleMiss{i, off, {}});
+                }
+            }
+            if (!misses.empty()) {
+                std::atomic<bool> direct_failed{false};
+                const std::size_t n_miss = misses.size();
+                const std::size_t n_th = n_miss >= 4 ? std::min<std::size_t>(8, n_miss) : 1;
+                auto dworker = [&](std::size_t first, std::size_t last) {
+                    alignas(4096) std::uint8_t aligned_buf[8192];
+                    constexpr std::size_t row_bytes = ple_head_dim * sizeof(std::uint16_t);
+                    for (std::size_t m = first; m < last; ++m) {
+                        const std::uint64_t off = misses[m].off;
+                        const std::uint64_t a0 = off & ~4095ull;
+                        const std::size_t skip = static_cast<std::size_t>(off - a0);
+                        const std::size_t want = ((skip + row_bytes + 4095ull) & ~4095ull);
+                        const ssize_t got = ::pread(fd_, aligned_buf, want, static_cast<off_t>(a0));
+                        if (got < static_cast<ssize_t>(skip + row_bytes)) {
+                            direct_failed.store(true, std::memory_order_relaxed);
+                            return;
+                        }
+                        std::memcpy(misses[m].bf.data(), aligned_buf + skip, row_bytes);
+                        unpack_row(misses[m].item_idx, misses[m].bf.data());
+                    }
+                };
+                if (n_th <= 1) {
+                    dworker(0, n_miss);
+                } else {
+                    std::vector<std::thread> pool;
+                    pool.reserve(n_th - 1);
+                    for (std::size_t t = 1; t < n_th; ++t) {
+                        const std::size_t i0 = (n_miss * t) / n_th;
+                        const std::size_t i1 = (n_miss * (t + 1)) / n_th;
+                        if (i0 < i1) pool.emplace_back(dworker, i0, i1);
+                    }
+                    dworker(0, n_miss / n_th);
+                    for (auto& th : pool) th.join();
+                }
+                if (direct_failed.load(std::memory_order_relaxed)) {
+                    throw std::runtime_error("O_DIRECT pread failed on ple_ngram.bin");
+                }
+                for (const auto& m : misses) {
+                    auto& ce = linux_cache_[cache_slot(m.off)];
+                    ce.off = m.off;
+                    ce.bf = m.bf;
+                }
+                read_ops += n_miss;
+                return n_miss * ple_head_dim * sizeof(std::uint16_t);
+            }
+            return 0;
         }
 #endif
         const std::size_t threads = mapped_
@@ -685,7 +781,15 @@ private:
     bool skip_iocp_on_success_ = false;
     mutable std::vector<CacheEntry> cache_;
 #else
+    static constexpr unsigned kLinuxCacheBits = 18; // 262,144 x 264 B ~= 69 MiB direct-mapped RAM cache
+    static constexpr std::size_t kLinuxCacheSlots = std::size_t{1} << kLinuxCacheBits;
+    struct LinuxCacheEntry {
+        std::uint64_t off = std::numeric_limits<std::uint64_t>::max();
+        std::array<std::uint16_t, ple_head_dim> bf{};
+    };
     int fd_ = -1;
+    bool direct_io_ = false;
+    mutable std::vector<LinuxCacheEntry> linux_cache_;
 #endif
     const std::byte* mapped_ = nullptr;
     std::size_t file_size_ = 0;
@@ -1169,8 +1273,10 @@ struct Engine::Impl {
             std::filesystem::is_regular_file(root.parent_path() / "ple_ngram.json")) {
             ple_dir = root.parent_path();
         }
-        if (ple_reader.open_dir(ple_dir, s.ple_ram)) {
-            std::cerr << "Qwen4 PLE " << (ple_reader.ram_resident() ? "DRAM mmap" : "SSD streaming")
+        if (ple_reader.open_dir(ple_dir, s.ple_ram, s.ssd_direct)) {
+            std::cerr << "Qwen4 PLE "
+                      << (ple_reader.ram_resident() ? "DRAM mmap"
+                          : (ple_reader.direct_io() ? "SSD O_DIRECT + 69 MiB cache" : "SSD streaming"))
                       << " enabled from " << ple_dir << '\n';
         } else {
             std::cerr << "Qwen4 ple_ngram.json not found in " << ple_dir << "; skipping PLE N-gram SSD lookup\n";
@@ -1438,6 +1544,24 @@ struct Engine::Impl {
         if (s.enable_vision) {
             vision = std::make_unique<VisionEncoder>(lanes.front()->compute, lanes.front()->copy, root);
             if (vision->active()) ledger.front().vision_weights = vision->vram_bytes();
+        }
+        if (!s.engram_graft.empty() && !s.engram_table.empty()) {
+            EngramConfig ec;
+            ec.graft_path = s.engram_graft;
+            ec.table_path = s.engram_table;
+            ec.alpha0 = s.engram_alpha;
+            ec.tau = s.engram_tau;
+            ec.cache_mib = s.engram_cache_mib;
+            ec.shuffled = s.engram_shuffled;
+            ec.direct_io = s.ssd_direct;
+            std::size_t engram_lane = 0;
+            for (std::size_t d = 0; d < lanes.size(); ++d) {
+                if (ple_layer >= ranges[d].first && ple_layer < ranges[d].second) {
+                    engram_lane = d;
+                    break;
+                }
+            }
+            engram = std::make_unique<EngramGraft>(lanes[engram_lane]->compute, ec);
         }
         if (s.enable_mtp) {
             auto& last = *lanes.back();
@@ -2295,6 +2419,7 @@ struct Engine::Impl {
             }
         }
         ple_prev_tokens[sequence] = ckpt_ple_prev_tokens[slot];
+        if (engram) engram->restore_checkpoint(sequence, slot);
         sycl::event::wait_and_throw(copies);
     }
 
@@ -2432,6 +2557,15 @@ struct Engine::Impl {
             }
         }
 
+        // Overlap Layer-1 DeepSeek-V4.1 Engram NVMe pread with Embedding + Layer 0.
+        std::future<void> engram_future;
+        if (engram && rows >= 1) {
+            const bool save_ckpts = save_gdn_after_row0 && rows >= 2 && rows <= 6;
+            engram_future = std::async(std::launch::async, [this, sequence, tokens, save_ckpts]() {
+                engram->fetch_host(sequence, tokens, engram_host, save_ckpts);
+            });
+        }
+
         for (std::size_t d = 0; d < lanes.size(); ++d) {
             auto& lane = *lanes[d];
             const auto [begin, end] = ranges[d];
@@ -2441,9 +2575,58 @@ struct Engine::Impl {
             const bool use_bf16_streams = allow_bf16_streams && (rows >= 64) && settings.fused_hc &&
                                           non_routed_hadamard && (lane.dot != xmx::Dot::bf16) &&
                                           (lane.hc_bf != nullptr);
+            const bool can_graph_decode = settings.graph_replay && (lanes.size() == 1) && (rows <= 6) &&
+                !prof && !settings.trace_mtp && settings.dump_l1_dir.empty() &&
+                settings.capture_calibration.empty() && (begin == 0) && (end == layers) &&
+                lane.compute.get_device().has(sycl::aspect::ext_oneapi_limited_graph) &&
+                layer[0].all_hot && layer[0].gpu_experts_dev && (layer[0].expert_bits_mask != 0) &&
+                (lane.dot == xmx::Dot::subbyte) && lane.fused_jobs_dev && lane.down_jobs_dev &&
+                (rows * routes <= Lane::prefill_wave_cap) &&
+                (rows * routes * (expert_intermediate / xmx::group_k) <= lane.down_integer.groups);
+            DecodeGraphSet* gset = can_graph_decode
+                ? &decode_graphs[DecodeGraphKey{sequence, rows, save_gdn_after_row0}]
+                : nullptr;
+            std::unique_ptr<SyclRecGraph> rec_graph;
+            int rec_seg = -1;
+            std::size_t rec_routed_base = 0;
+            std::size_t rec_hot_base = 0;
+            bool skip_to_qsa = false;
+            Events graph_qsa_deps;
+            auto start_rec = [&](int seg_id) {
+                deps.clear();
+                lane.integer.busy = {};
+                lane.down_integer.busy = {};
+                rec_graph = std::make_unique<SyclRecGraph>(lane.compute.get_context(), lane.compute.get_device());
+                rec_graph->begin_recording(lane.compute);
+                rec_seg = seg_id;
+                rec_routed_base = stats.routed_experts;
+                rec_hot_base = stats.hot_hits;
+            };
+            auto finish_rec = [&]() -> sycl::event {
+                rec_graph->end_recording(lane.compute);
+                auto& seg = gset->segs[static_cast<std::size_t>(rec_seg)];
+                seg.exec = std::make_unique<SyclExecGraph>(rec_graph->finalize());
+                seg.end_pending_post = pending_post;
+                seg.routed_experts = stats.routed_experts - rec_routed_base;
+                seg.hot_hits = stats.hot_hits - rec_hot_base;
+                rec_graph.reset();
+                rec_seg = -1;
+                return lane.compute.ext_oneapi_graph(*seg.exec);
+            };
             for (std::size_t l = begin; l < end; ++l) {
                 const auto& m = meta[l];
                 auto& w = layer[l];
+
+                if (gset && l == 0) {
+                    if (gset->segs[0].exec) {
+                        deps = {lane.compute.ext_oneapi_graph(*gset->segs[0].exec)};
+                        pending_post = gset->segs[0].end_pending_post;
+                        stats.routed_experts += gset->segs[0].routed_experts;
+                        stats.hot_hits += gset->segs[0].hot_hits;
+                        continue;
+                    }
+                    start_rec(0);
+                }
 
                 if (l == ple_layer && ple_reader.active()) {
                     if (ple_future.valid()) {
@@ -2513,44 +2696,53 @@ struct Engine::Impl {
                     mark(deps, pb.ple_ms, t0);
                 }
 
-                const bool use_quant = lane.dot != xmx::Dot::bf16;
-                if (use_bf16_streams && !streams_in_bf16) {
-                    deps = {cast_fp32_to_bf16(lane.compute, lane.streams, lane.hc_bf, rows * hc_width, deps)};
-                    streams_in_bf16 = true;
-                }
-                sycl::event prep_a;
-                HcProfileEvents hc_a_prof{};
-                if (use_quant && settings.fused_hc) {
-                    prep_a = run_hc_fused(lane, rows, fp(w, m.hc_attn.norm),
-                                          proj(m.hc_attn.down, w.fixed.at(m.hc_attn.down)),
-                                          proj(m.hc_attn.up, w.fixed.at(m.hc_attn.up)),
-                                          fp(w, m.hc_attn.inject), deps, pending_post,
-                                          /*need_layer_in=*/false, /*need_bf_out=*/non_routed_hadamard,
-                                          nullptr, prof ? &hc_a_prof : nullptr,
-                                          /*skip_quant=*/non_routed_hadamard,
-                                          streams_in_bf16 ? lane.hc_bf : nullptr);
-                } else {
-                    auto hc_a_delta = run_hc_lowrank(lane, rows, fp(w, m.hc_attn.norm),
-                                                     proj(m.hc_attn.down, w.fixed.at(m.hc_attn.down)),
-                                                     proj(m.hc_attn.up, w.fixed.at(m.hc_attn.up)), deps, pending_post);
-                    prep_a = hc_pre_mix(lane.compute, rows, lane.hc_fp, lane.hc_delta,
-                                        fp(w, m.hc_attn.inject), lane.x, lane.branch_scale, {hc_a_delta},
-                                        lane.norm, use_quant ? &lane.integer : nullptr);
-                }
-                pending_post = false;
-                mark({prep_a}, pb.hc_attn_ms, t0);
-                if (prof && use_quant && settings.fused_hc) {
-                    auto ev_ms = [](const sycl::event& e) {
-                        const auto s = e.get_profiling_info<sycl::info::event_profiling::command_start>();
-                        const auto t = e.get_profiling_info<sycl::info::event_profiling::command_end>();
-                        return t >= s ? static_cast<double>(t - s) * 1e-6 : 0.0;
-                    };
-                    pb.hc_rms_ms += ev_ms(hc_a_prof.rmsnorm);
-                    pb.hc_down_ms += ev_ms(hc_a_prof.down);
-                    pb.hc_act_ms += ev_ms(hc_a_prof.act);
-                    pb.hc_up_ms += ev_ms(hc_a_prof.up);
+                if (l == ple_layer && !settings.dump_l1_dir.empty()) {
+                    sycl::event::wait_and_throw(deps);
+                    std::vector<float> h_streams(rows * hc_width);
+                    lane.compute.memcpy(h_streams.data(), lane.streams, h_streams.size() * sizeof(float)).wait();
+                    std::vector<float> h_mean(rows * hidden);
+                    for (std::size_t r = 0; r < rows; ++r) {
+                        const float* s0 = h_streams.data() + r * hc_width;
+                        const float* s1 = s0 + hidden;
+                        const float* s2 = s1 + hidden;
+                        const float* s3 = s2 + hidden;
+                        float* dst = h_mean.data() + r * hidden;
+                        for (std::size_t c = 0; c < hidden; ++c) {
+                            dst[c] = 0.25f * (s0[c] + s1[c] + s2[c] + s3[c]);
+                        }
+                    }
+                    std::filesystem::create_directories(settings.dump_l1_dir);
+                    {
+                        std::ofstream ft(settings.dump_l1_dir / "l1_tokens.u32", std::ios::binary | std::ios::app);
+                        ft.write(reinterpret_cast<const char*>(tokens.data()),
+                                 static_cast<std::streamsize>(rows * sizeof(std::uint32_t)));
+                    }
+                    {
+                        std::ofstream fh(settings.dump_l1_dir / "l1_hidden.f32", std::ios::binary | std::ios::app);
+                        fh.write(reinterpret_cast<const char*>(h_mean.data()),
+                                 static_cast<std::streamsize>(h_mean.size() * sizeof(float)));
+                    }
                 }
 
+                if (l == ple_layer && engram) {
+                    if (engram_future.valid()) engram_future.get();
+                    deps = {engram->apply_streams(lane.compute, engram_host, rows, lane.streams, deps)};
+                }
+
+                if (gset && l == ple_layer) {
+                    if (gset->segs[1].exec) {
+                        graph_qsa_deps = {lane.compute.ext_oneapi_graph(*gset->segs[1].exec)};
+                        pending_post = gset->segs[1].end_pending_post;
+                        stats.routed_experts += gset->segs[1].routed_experts;
+                        stats.hot_hits += gset->segs[1].hot_hits;
+                        l = 2; // loop increment lands on l = 3 (first QSA layer)
+                        skip_to_qsa = true;
+                        continue;
+                    }
+                    start_rec(1);
+                }
+
+                const bool use_quant = lane.dot != xmx::Dot::bf16;
                 const bool nr_xve = non_routed_hadamard && (rows <= 6);
                 const auto is_dp4a_bits = [](unsigned b) { return b == 4u || b == 8u; };
                 const bool att_dp4a = nr_xve && (qsa_layer(l)
@@ -2558,14 +2750,53 @@ struct Engine::Impl {
                        is_dp4a_bits(m.v->bits) && is_dp4a_bits(m.idx_qk->bits))
                     : (is_dp4a_bits(m.qkv->bits) && is_dp4a_bits(m.z->bits) &&
                        is_dp4a_bits(m.a->bits) && is_dp4a_bits(m.b->bits)));
-                sycl::event att_in_ev = prep_a;
-                if (non_routed_hadamard) {
-                    att_in_ev = (nr_xve && !att_dp4a)
-                        ? xmx::fwht_bf16(lane.compute, rows, hidden, lane.norm, lane.norm_rot, {prep_a})
-                        : xmx::fwht_quantize_per_token(lane.compute, rows, hidden, lane.norm, lane.pc_in_q, lane.pc_in_sc, {prep_a});
-                    if (!settings.capture_calibration.empty() && rows > 4 && !qsa_layer(l)) {
-                        capture_pc(lane.compute, "l." + std::to_string(l) + ".attn.qkv",
-                                   lane.pc_in_q, lane.pc_in_sc, rows, hidden, att_in_ev);
+                sycl::event att_in_ev;
+                if (!skip_to_qsa) {
+                    if (use_bf16_streams && !streams_in_bf16) {
+                        deps = {cast_fp32_to_bf16(lane.compute, lane.streams, lane.hc_bf, rows * hc_width, deps)};
+                        streams_in_bf16 = true;
+                    }
+                    sycl::event prep_a;
+                    HcProfileEvents hc_a_prof{};
+                    if (use_quant && settings.fused_hc) {
+                        prep_a = run_hc_fused(lane, rows, fp(w, m.hc_attn.norm),
+                                              proj(m.hc_attn.down, w.fixed.at(m.hc_attn.down)),
+                                              proj(m.hc_attn.up, w.fixed.at(m.hc_attn.up)),
+                                              fp(w, m.hc_attn.inject), deps, pending_post,
+                                              /*need_layer_in=*/false, /*need_bf_out=*/non_routed_hadamard,
+                                              nullptr, prof ? &hc_a_prof : nullptr,
+                                              /*skip_quant=*/non_routed_hadamard,
+                                              streams_in_bf16 ? lane.hc_bf : nullptr);
+                    } else {
+                        auto hc_a_delta = run_hc_lowrank(lane, rows, fp(w, m.hc_attn.norm),
+                                                         proj(m.hc_attn.down, w.fixed.at(m.hc_attn.down)),
+                                                         proj(m.hc_attn.up, w.fixed.at(m.hc_attn.up)), deps, pending_post);
+                        prep_a = hc_pre_mix(lane.compute, rows, lane.hc_fp, lane.hc_delta,
+                                            fp(w, m.hc_attn.inject), lane.x, lane.branch_scale, {hc_a_delta},
+                                            lane.norm, use_quant ? &lane.integer : nullptr);
+                    }
+                    pending_post = false;
+                    mark({prep_a}, pb.hc_attn_ms, t0);
+                    if (prof && use_quant && settings.fused_hc) {
+                        auto ev_ms = [](const sycl::event& e) {
+                            const auto s = e.get_profiling_info<sycl::info::event_profiling::command_start>();
+                            const auto t = e.get_profiling_info<sycl::info::event_profiling::command_end>();
+                            return t >= s ? static_cast<double>(t - s) * 1e-6 : 0.0;
+                        };
+                        pb.hc_rms_ms += ev_ms(hc_a_prof.rmsnorm);
+                        pb.hc_down_ms += ev_ms(hc_a_prof.down);
+                        pb.hc_act_ms += ev_ms(hc_a_prof.act);
+                        pb.hc_up_ms += ev_ms(hc_a_prof.up);
+                    }
+                    att_in_ev = prep_a;
+                    if (non_routed_hadamard) {
+                        att_in_ev = (nr_xve && !att_dp4a)
+                            ? xmx::fwht_bf16(lane.compute, rows, hidden, lane.norm, lane.norm_rot, {prep_a})
+                            : xmx::fwht_quantize_per_token(lane.compute, rows, hidden, lane.norm, lane.pc_in_q, lane.pc_in_sc, {prep_a});
+                        if (!settings.capture_calibration.empty() && rows > 4 && !qsa_layer(l)) {
+                            capture_pc(lane.compute, "l." + std::to_string(l) + ".attn.qkv",
+                                       lane.pc_in_q, lane.pc_in_sc, rows, hidden, att_in_ev);
+                        }
                     }
                 }
 
@@ -2594,38 +2825,46 @@ struct Engine::Impl {
                 Events att_done;
                 if (qsa_layer(l)) {
                     Events att_proj_evs;
-                    if (nr_xve) {
-                        const auto p0 = proj(m.q_gate, w.fixed.at(m.q_gate));
-                        const auto p1 = proj(m.k, w.fixed.at(m.k));
-                        const auto p2 = proj(m.v, w.fixed.at(m.v));
-                        const auto p3 = proj(m.idx_qk, w.fixed.at(m.idx_qk));
-                        if (att_dp4a) {
-                            att_proj_evs.push_back(xmx::multiply_per_channel_dp4a_gemv_multi4(
-                                lane.compute, rows, m.q_gate->inputs, lane.pc_in_q, lane.pc_in_sc,
-                                {p0.packed, lane.qkv, m.q_gate->outputs, p0.bits},
-                                {p1.packed, lane.k_qsa, m.k->outputs, p1.bits},
-                                {p2.packed, lane.v_qsa, m.v->outputs, p2.bits},
-                                {p3.packed, lane.idx_qk, m.idx_qk->outputs, p3.bits}, {att_in_ev}));
-                        } else if (p0.bits == p1.bits && p0.bits == p2.bits && p0.bits == p3.bits) {
-                            att_proj_evs.push_back(xmx::multiply_per_channel_xve_gemv_multi4(
-                                lane.compute, p0.bits, rows, m.q_gate->inputs, lane.norm_rot,
-                                {p0.packed, lane.qkv, m.q_gate->outputs},
-                                {p1.packed, lane.k_qsa, m.k->outputs},
-                                {p2.packed, lane.v_qsa, m.v->outputs},
-                                {p3.packed, lane.idx_qk, m.idx_qk->outputs}, {att_in_ev}));
-                        } else {
-                            att_proj_evs = {proj_att(m.q_gate, lane.qkv), proj_att(m.k, lane.k_qsa),
-                                            proj_att(m.v, lane.v_qsa), proj_att(m.idx_qk, lane.idx_qk)};
-                        }
+                    if (skip_to_qsa) {
+                        att_proj_evs = std::move(graph_qsa_deps);
+                        skip_to_qsa = false;
                     } else {
-                        auto qg = proj_att(m.q_gate, lane.qkv);
-                        auto k = proj_att(m.k, lane.k_qsa);
-                        auto v = proj_att(m.v, lane.v_qsa);
-                        auto idx = proj_att(m.idx_qk, lane.idx_qk);
-                        att_proj_evs = {qg, k, v, idx};
-                        if (use_quant && !non_routed_hadamard) lane.integer.busy = lane.compute.ext_oneapi_submit_barrier(att_proj_evs);
+                        if (nr_xve) {
+                            const auto p0 = proj(m.q_gate, w.fixed.at(m.q_gate));
+                            const auto p1 = proj(m.k, w.fixed.at(m.k));
+                            const auto p2 = proj(m.v, w.fixed.at(m.v));
+                            const auto p3 = proj(m.idx_qk, w.fixed.at(m.idx_qk));
+                            if (att_dp4a) {
+                                att_proj_evs.push_back(xmx::multiply_per_channel_dp4a_gemv_multi4(
+                                    lane.compute, rows, m.q_gate->inputs, lane.pc_in_q, lane.pc_in_sc,
+                                    {p0.packed, lane.qkv, m.q_gate->outputs, p0.bits},
+                                    {p1.packed, lane.k_qsa, m.k->outputs, p1.bits},
+                                    {p2.packed, lane.v_qsa, m.v->outputs, p2.bits},
+                                    {p3.packed, lane.idx_qk, m.idx_qk->outputs, p3.bits}, {att_in_ev}));
+                            } else if (p0.bits == p1.bits && p0.bits == p2.bits && p0.bits == p3.bits) {
+                                att_proj_evs.push_back(xmx::multiply_per_channel_xve_gemv_multi4(
+                                    lane.compute, p0.bits, rows, m.q_gate->inputs, lane.norm_rot,
+                                    {p0.packed, lane.qkv, m.q_gate->outputs},
+                                    {p1.packed, lane.k_qsa, m.k->outputs},
+                                    {p2.packed, lane.v_qsa, m.v->outputs},
+                                    {p3.packed, lane.idx_qk, m.idx_qk->outputs}, {att_in_ev}));
+                            } else {
+                                att_proj_evs = {proj_att(m.q_gate, lane.qkv), proj_att(m.k, lane.k_qsa),
+                                                proj_att(m.v, lane.v_qsa), proj_att(m.idx_qk, lane.idx_qk)};
+                            }
+                        } else {
+                            auto qg = proj_att(m.q_gate, lane.qkv);
+                            auto k = proj_att(m.k, lane.k_qsa);
+                            auto v = proj_att(m.v, lane.v_qsa);
+                            auto idx = proj_att(m.idx_qk, lane.idx_qk);
+                            att_proj_evs = {qg, k, v, idx};
+                            if (use_quant && !non_routed_hadamard) lane.integer.busy = lane.compute.ext_oneapi_submit_barrier(att_proj_evs);
+                        }
+                        mark(att_proj_evs, pb.att_proj_ms, t0);
+                        if (rec_seg >= 0) {
+                            att_proj_evs = {finish_rec()};
+                        }
                     }
-                    mark(att_proj_evs, pb.att_proj_ms, t0);
                     auto& seq = w.sequence[sequence];
                     auto app = qsa_append_q8(lane.compute, positions[sequence], rows,
                                              lane.qkv, lane.k_qsa, lane.v_qsa, lane.idx_qk,
@@ -2646,6 +2885,26 @@ struct Engine::Impl {
                                               sel_stride);
                     att_done = {ctx};
                     mark(att_done, pb.qsa_ms, t0);
+                    if (gset) {
+                        const int post_seg = 2 + static_cast<int>(l / 4);
+                        if (gset->segs[static_cast<std::size_t>(post_seg)].exec) {
+                            auto& seg = gset->segs[static_cast<std::size_t>(post_seg)];
+                            auto gev = lane.compute.ext_oneapi_graph(*seg.exec);
+                            pending_post = seg.end_pending_post;
+                            stats.routed_experts += seg.routed_experts;
+                            stats.hot_hits += seg.hot_hits;
+                            if (l + 1 == end) {
+                                deps = {gev};
+                                break;
+                            }
+                            graph_qsa_deps = {gev};
+                            l += 3; // loop increment lands on l + 4 (next QSA layer)
+                            skip_to_qsa = true;
+                            continue;
+                        }
+                        att_done.clear();
+                        start_rec(post_seg);
+                    }
                     if (prof) {
                         auto ev_ms = [](const Events& evs) -> double {
                             double ms = 0.0;
@@ -4030,6 +4289,9 @@ struct Engine::Impl {
                     }
                     std::cerr << "\n";
                 }
+                if (rec_seg == 0 || (rec_seg >= 0 && l + 1 == end)) {
+                    deps = {finish_rec()};
+                }
             }
 
             if (d + 1 < lanes.size()) {
@@ -4724,6 +4986,7 @@ struct Engine::Impl {
         mtp_positions[sequence] = 0;
         mtp_has_prev[sequence] = false;
         ple_prev_tokens[sequence] = {0, 0};
+        if (engram) engram->reset(sequence);
         if (mtp_step_ready) {
             mtp_step_ready->wait_and_throw();
             mtp_step_ready.reset();
@@ -4737,6 +5000,8 @@ struct Engine::Impl {
     bool non_routed_hadamard = false;
     int i2_mode = 0;
     PleSsdReader ple_reader;
+    std::unique_ptr<EngramGraft> engram;
+    std::vector<float> engram_host;
     std::unique_ptr<VisionEncoder> vision;
     std::unique_ptr<MtpModule> mtp;
     std::unique_ptr<CpuColdMoeExecutor> cpu_cold;
@@ -4744,6 +5009,31 @@ struct Engine::Impl {
     std::array<Schema, layers> meta;
     std::array<Layer, layers> layer;
     std::vector<std::unique_ptr<Lane>> lanes;
+    using SyclRecGraph = sycl::ext::oneapi::experimental::command_graph<
+        sycl::ext::oneapi::experimental::graph_state::modifiable>;
+    using SyclExecGraph = sycl::ext::oneapi::experimental::command_graph<
+        sycl::ext::oneapi::experimental::graph_state::executable>;
+    struct DecodeGraphSeg {
+        std::unique_ptr<SyclExecGraph> exec;
+        bool end_pending_post = false;
+        std::size_t routed_experts = 0;
+        std::size_t hot_hits = 0;
+    };
+    struct DecodeGraphKey {
+        std::size_t sequence = 0;
+        std::size_t rows = 0;
+        bool save_ckpt = false;
+        bool operator==(const DecodeGraphKey&) const = default;
+    };
+    struct DecodeGraphKeyHash {
+        std::size_t operator()(const DecodeGraphKey& k) const noexcept {
+            return (k.sequence << 8) ^ (k.rows << 1) ^ static_cast<std::size_t>(k.save_ckpt);
+        }
+    };
+    struct DecodeGraphSet {
+        std::array<DecodeGraphSeg, 12> segs;
+    };
+    std::unordered_map<DecodeGraphKey, DecodeGraphSet, DecodeGraphKeyHash> decode_graphs;
     std::vector<std::pair<std::size_t, std::size_t>> ranges;
     std::vector<std::pair<float*, float*>> boundary;
     Ref embed{}, head{}, final_norm{}, hc_final_norm{}, hc_final_down{}, hc_final_up{};
@@ -4977,6 +5267,7 @@ void Engine::reset_sequence(std::size_t sequence) { impl_->reset_sequence(sequen
 std::size_t Engine::position(std::size_t sequence) const { return impl_->positions.at(sequence); }
 Counters Engine::counters() const { return impl_->stats; }
 void Engine::print_profile() const { impl_->print_profile(); }
+void Engine::print_engram_stats() const { if (impl_->engram) impl_->engram->print_stats(); }
 
 std::uint32_t greedy_token(std::span<const float> logits) {
     return static_cast<std::uint32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());

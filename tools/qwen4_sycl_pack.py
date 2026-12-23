@@ -151,8 +151,46 @@ def validate_config(path: Path):
         raise ValueError(f"unexpected num_hidden_layers: {cfg['num_hidden_layers']} (expected {LAYERS})")
 
 
+def load_ablate_edits(path: Path | None, scale: float = 1.0) -> dict[str, tuple[np.ndarray, float]]:
+    """Load directional ablation bases (B [hidden, k], strength s) from edit.safetensors."""
+    if path is None:
+        return {}
+    from safetensors import safe_open
+    edits: dict[str, tuple[np.ndarray, float]] = {}
+    with safe_open(str(path), framework="numpy") as f:
+        keys = set(f.keys())
+        for k in sorted(keys):
+            if not k.endswith(".B"):
+                continue
+            base = k[:-2]
+            s_key = base + ".s"
+            B = np.ascontiguousarray(f.get_tensor(k).astype(np.float32))
+            s_val = float(np.asarray(f.get_tensor(s_key), dtype=np.float32).reshape(-1)[0]) * float(scale)
+            edits[base] = (B, s_val)
+    return edits
+
+
 class Qwen4Checkpoint(Checkpoint):
-    """Extends Checkpoint with fused 3D expert tensor slicing and Qwen4 layout transforms."""
+    """Extends Checkpoint with fused 3D expert tensor slicing, Qwen4 layout transforms, and optional directional ablation."""
+
+    def __init__(self, path: Path, ablate_edit: Path | None = None, ablate_scale: float = 1.0):
+        super().__init__(path)
+        self._ablate_edits = load_ablate_edits(ablate_edit, ablate_scale)
+        self._ablate_applied: set[str] = set()
+
+    def tensor(self, name: str):
+        arr = super().tensor(name)
+        edit = self._ablate_edits.get(name)
+        if edit is not None:
+            B, s = edit
+            if arr.ndim == 2 and arr.shape[0] == B.shape[0]:
+                arr = arr - (s * B) @ (B.T @ arr)
+            elif arr.ndim == 3 and arr.shape[1] == B.shape[0]:
+                arr = arr - np.matmul(s * B, np.matmul(B.T, arr))
+            else:
+                raise ValueError(f"ablate shape mismatch for {name}: W={arr.shape}, B={B.shape}")
+            self._ablate_applied.add(name)
+        return arr
 
     @functools.lru_cache(maxsize=2)
     def fused_3d(self, name: str):
@@ -313,9 +351,9 @@ def build_synthetic(root: Path, writer: Writer, expert_bits: int, hot_bits: int,
 _worker_ckpt: Qwen4Checkpoint | None = None
 
 
-def _init_worker(path: Path):
+def _init_worker(path: Path, ablate_edit: Path | None = None, ablate_scale: float = 1.0):
     global _worker_ckpt
-    _worker_ckpt = Qwen4Checkpoint(path)
+    _worker_ckpt = Qwen4Checkpoint(path, ablate_edit=ablate_edit, ablate_scale=ablate_scale)
 
 
 def load_hot_json(path: Path | None):
@@ -585,7 +623,9 @@ def _expert_payload(s: Spec, factor_path: Path | None, mse_clip: bool, hadamard:
 def convert(args):
     validate_config(args.checkpoint)
     hot = load_hot_json(args.hot_json) if args.hot_json else load_hot(args.hot_profile, args.hot_per_layer)
-    ckpt = Qwen4Checkpoint(args.checkpoint)
+    ckpt = Qwen4Checkpoint(args.checkpoint, ablate_edit=args.ablate_edit, ablate_scale=args.ablate_scale)
+    if args.ablate_edit:
+        print(f"loaded {len(ckpt._ablate_edits)} directional ablation edits from {args.ablate_edit} (scale={args.ablate_scale})", flush=True)
     include_norm = "model.language_model.norm.weight" in ckpt.index
     i2_mode = 2 if args.i2_vq4d else (1 if args.i2_odd else 0)
     writer = Writer(args.output, checksum=True)
@@ -632,7 +672,11 @@ def convert(args):
 
     try:
         if args.jobs > 1:
-            pool = ProcessPoolExecutor(max_workers=args.jobs, initializer=_init_worker, initargs=(args.checkpoint,))
+            pool = ProcessPoolExecutor(
+                max_workers=args.jobs,
+                initializer=_init_worker,
+                initargs=(args.checkpoint, args.ablate_edit, args.ablate_scale),
+            )
         NON_ROUTED_PC_SUFFIXES = (
             ".attn.qkv", ".attn.z", ".attn.a", ".attn.b",
             ".attn.q_gate", ".attn.k", ".attn.v", ".attn.idx_qk",
@@ -736,6 +780,10 @@ def main():
                      help="also export mtp_w8.{bin,json} and mtp_w4.{bin,json} XMX sidecars")
     cli.add_argument("--only-quant-mtp", action="store_true",
                      help="export only mtp_w8 and mtp_w4 XMX sidecars from --checkpoint into --output")
+    cli.add_argument("--ablate-edit", type=Path, default=None,
+                     help="optional directional ablation edit.safetensors (<name>.B, <name>.s) applied in fp32 before quantization")
+    cli.add_argument("--ablate-scale", type=float, default=1.0,
+                     help="multiplier on edit.safetensors strength s (default: 1.0)")
     cli.add_argument("--jobs", type=int, default=1)
     args = cli.parse_args()
 
