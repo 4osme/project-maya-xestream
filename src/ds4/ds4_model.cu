@@ -35595,8 +35595,14 @@ struct Model::Impl {
                          (int) use_pcie, l.lay.fmt, l.n_cls, pc && pc->ring ? 1 : 0, pc && pc->stage ? 1 : 0,
                          pc ? pc->ring_n : 0, pc ? pc->ring_stride : 0, pc ? pc->stage_stride : 0, l.blob);
         }
+        static const int sync_cpu_n =
+            std::getenv("DS4_SYNC_CPU_N") != nullptr ? std::max(0, std::atoi(std::getenv("DS4_SYNC_CPU_N"))) : 0;
+        static const int sync_cpu_max_tok =
+            std::getenv("DS4_SYNC_CPU_MAX_TOK") != nullptr ? std::max(1, std::atoi(std::getenv("DS4_SYNC_CPU_MAX_TOK"))) : 4;
         int sex[kWin * kPicks], srow0[kWin * kPicks], sn[kWin * kPicks];
         int nsex = 0;
+        int off_e[kWin * kPicks];
+        int n_off = 0;
         for (int e = 0; e < l.n_exp; ++e) {
             const auto& pe = per[(size_t) e];
             if (pe.empty()) continue;
@@ -35613,7 +35619,34 @@ struct Model::Impl {
                     ++nrows;
                 }
                 ++nvex;
-            } else if (use_pcie) {
+            } else {
+                off_e[n_off++] = e;
+            }
+        }
+        // When PCIe streaming is active and DS4_SYNC_CPU_N > 0, offload the lightest experts (fewest tokens)
+        // to the AVX-VNNI CPU lane so CPU runs in parallel while GPU executes VRAM + PCIe-streamed experts.
+        bool send_cpu[kWin * kPicks] = {};
+        if (!use_pcie) {
+            for (int oi = 0; oi < n_off; ++oi) send_cpu[oi] = true;
+        } else if (sync_cpu_n > 0 && n_off > 0) {
+            int ord[kWin * kPicks];
+            for (int oi = 0; oi < n_off; ++oi) ord[oi] = oi;
+            std::sort(ord, ord + n_off, [&](int a, int b) {
+                return per[(size_t) off_e[a]].size() < per[(size_t) off_e[b]].size();
+            });
+            int taken = 0;
+            for (int k = 0; k < n_off && taken < sync_cpu_n; ++k) {
+                const int oi = ord[k];
+                if ((int) per[(size_t) off_e[oi]].size() <= sync_cpu_max_tok) {
+                    send_cpu[oi] = true;
+                    ++taken;
+                }
+            }
+        }
+        for (int oi = 0; oi < n_off; ++oi) {
+            const int e = off_e[oi];
+            const auto& pe = per[(size_t) e];
+            if (!send_cpu[oi]) {
                 sex[nsex] = e;
                 srow0[nsex] = nrows;
                 sn[nsex] = (int) pe.size();
@@ -35650,30 +35683,53 @@ struct Model::Impl {
             x3::MvJob j[2 * kWin * kPicks];
             if (nvex > 0) {
                 int nj = 0;
+                int nvrows = 0;
                 for (int i = 0; i < nvex; ++i) {
                     const auto& vm = l.vm[(size_t) vex[i]];
                     j[nj++] = job(vm[0], d.xe + (size_t) vrow0[i] * D, d.xg + (size_t) vrow0[i] * g.ff, vn[i], D, g.ff);
                     j[nj++] = job(vm[1], d.xe + (size_t) vrow0[i] * D, d.xu + (size_t) vrow0[i] * g.ff, vn[i], D, g.ff);
+                    nvrows += vn[i];
                 }
+                if (!mv_n(d, j, nj, err)) return false;
+                swiglu(d.xg, d.xu, nvrows * g.ff, g.lim, d.xhh, s);
+                nj = 0;
+                for (int i = 0; i < nvex; ++i)
+                    j[nj++] = job(l.vm[(size_t) vex[i]][2], d.xhh + (size_t) vrow0[i] * g.ff, d.ed + (size_t) vrow0[i] * D,
+                                  vn[i], g.ff, D);
                 if (!mv_n(d, j, nj, err)) return false;
             }
             if (nsex > 0) {
                 struct SyncRing {
                     enum { kMax = 64 };
                     cudaEvent_t ev[kMax]{};
+                    cudaEvent_t copy_ev[kMax]{};
                     bool busy[kMax]{};
                     int head = 0;
                     bool init = false;
                 };
-                static SyncRing srs;
+                static SyncRing srs_per_dev[8];
+                SyncRing& srs = srs_per_dev[d.id & 7];
                 const int cap = std::min({pc->ring_n, pc->S > 0 ? pc->S : pc->ring_n, (int) SyncRing::kMax});
                 if (!srs.init) {
-                    for (int i = 0; i < SyncRing::kMax; ++i) CK(cudaEventCreateWithFlags(&srs.ev[i], cudaEventDisableTiming));
+                    for (int i = 0; i < SyncRing::kMax; ++i) {
+                        CK(cudaEventCreateWithFlags(&srs.ev[i], cudaEventDisableTiming));
+                        CK(cudaEventCreateWithFlags(&srs.copy_ev[i], cudaEventDisableTiming));
+                    }
                     srs.init = true;
                 }
-                if (nsex <= cap) {
+                static const int sync_chunk =
+                    std::getenv("DS4_SYNC_CHUNK") != nullptr ? std::max(1, std::atoi(std::getenv("DS4_SYNC_CHUNK"))) : 4;
+                static const bool sync_prof =
+                    std::getenv("DS4_SYNC_PROF") != nullptr && std::atoi(std::getenv("DS4_SYNC_PROF")) != 0;
+                static double sp_repack_ms = 0.0, sp_h2d_ms = 0.0, sp_gpu_ms = 0.0, sp_wait_ms = 0.0;
+                static int64_t sp_calls = 0, sp_exps = 0;
+                const int chunk = std::min(cap, sync_chunk);
+                cudaStream_t cs = pc->cs ? pc->cs : s;
+                for (int base = 0; base < nsex; base += chunk) {
+                    const int nb = std::min(chunk, nsex - base);
                     int slots[SyncRing::kMax];
-                    for (int bi = 0; bi < nsex; ++bi) {
+                    const double tw0 = sync_prof ? now_ms() : 0.0;
+                    for (int bi = 0; bi < nb; ++bi) {
                         const int sl = (srs.head + bi) % cap;
                         slots[bi] = sl;
                         if (srs.busy[sl]) {
@@ -35681,36 +35737,55 @@ struct Model::Impl {
                             srs.busy[sl] = false;
                         }
                     }
-                    srs.head = (srs.head + nsex) % cap;
+                    srs.head = (srs.head + nb) % cap;
+                    const double tr0 = sync_prof ? now_ms() : 0.0;
+                    if (sync_prof) sp_wait_ms += tr0 - tw0;
                     std::atomic<bool> rok{true};
                     std::function<void(int)> do_read = [&](int bi) {
-                        const int e = sex[bi];
+                        const int e = sex[base + bi];
                         uint8_t* dst = pc->stage + (size_t) slots[bi] * pc->stage_stride;
+                        const bool is_split = (e < (int) l.esplit.size() && l.esplit[(size_t) e]);
+                        if (!is_split) {
+                            const int fi = l.region_file[(size_t) e];
+                            if ((size_t) fi < pk.maps.size() && pk.maps[(size_t) fi].first != nullptr) {
+                                repack(l, e, pk.maps[(size_t) fi].first + l.region_off[(size_t) e], dst);
+                                return;
+                            }
+                        }
                         thread_local std::vector<uint8_t> reg;
                         reg.resize(l.region_bytes[(size_t) e]);
-                        const bool ok = (e < (int) l.esplit.size() && l.esplit[(size_t) e])
+                        const bool ok = is_split
                                             ? read_split(l, e, reg.data())
                                             : pk.read_at(l.region_file[(size_t) e], l.region_off[(size_t) e], reg.size(), reg.data());
                         if (ok) repack(l, e, reg.data(), dst);
                         else rok.store(false, std::memory_order_relaxed);
                     };
-                    if (pc->readers && nsex > 1) {
-                        pc->readers->start(nsex, do_read);
+                    if (pc->readers && nb > 1) {
+                        pc->readers->start(nb, do_read);
                         pc->readers->wait();
                     } else {
-                        for (int bi = 0; bi < nsex; ++bi) do_read(bi);
+                        for (int bi = 0; bi < nb; ++bi) do_read(bi);
                     }
                     if (!rok.load()) {
                         err = "DS4_SYNC_PCIE: failed reading streamed EXL3 expert";
                         return false;
                     }
-                    for (int bi = 0; bi < nsex; ++bi)
+                    const double th0 = sync_prof ? now_ms() : 0.0;
+                    if (sync_prof) sp_repack_ms += th0 - tr0;
+                    for (int bi = 0; bi < nb; ++bi)
                         CK(cudaMemcpyAsync(pc->ring + (size_t) slots[bi] * pc->ring_stride,
                                            pc->stage + (size_t) slots[bi] * pc->stage_stride,
-                                           l.blob, cudaMemcpyHostToDevice, s));
+                                           l.blob, cudaMemcpyHostToDevice, cs));
+                    if (cs != s) {
+                        CK(cudaEventRecord(srs.copy_ev[slots[nb - 1]], cs));
+                        CK(cudaStreamWaitEvent(s, srs.copy_ev[slots[nb - 1]], 0));
+                    }
+                    const double tg0 = sync_prof ? now_ms() : 0.0;
+                    if (sync_prof) sp_h2d_ms += tg0 - th0;
                     std::array<x3::Mat, 3> sm[SyncRing::kMax];
                     int nj = 0;
-                    for (int bi = 0; bi < nsex; ++bi) {
+                    int mb_rows = 0;
+                    for (int bi = 0; bi < nb; ++bi) {
                         const uint8_t* b = pc->ring + (size_t) slots[bi] * pc->ring_stride;
                         for (int r = 0; r < 3; ++r) {
                             x3::Mat& m = sm[bi][(size_t) r];
@@ -35724,118 +35799,35 @@ struct Model::Impl {
                             m.cb = l.lay.cb;
                             m.ld = 0;
                         }
-                        j[nj++] = job(sm[bi][0], d.xe + (size_t) srow0[bi] * D, d.xg + (size_t) srow0[bi] * g.ff, sn[bi], D, g.ff);
-                        j[nj++] = job(sm[bi][1], d.xe + (size_t) srow0[bi] * D, d.xu + (size_t) srow0[bi] * g.ff, sn[bi], D, g.ff);
+                        const int idx = base + bi;
+                        j[nj++] = job(sm[bi][0], d.xe + (size_t) srow0[idx] * D, d.xg + (size_t) srow0[idx] * g.ff, sn[idx], D, g.ff);
+                        j[nj++] = job(sm[bi][1], d.xe + (size_t) srow0[idx] * D, d.xu + (size_t) srow0[idx] * g.ff, sn[idx], D, g.ff);
+                        mb_rows += sn[idx];
                     }
                     if (!mv_n(d, j, nj, err)) return false;
-                    swiglu(d.xg, d.xu, nrows * g.ff, g.lim, d.xhh, s);
+                    swiglu(d.xg + (size_t) srow0[base] * g.ff, d.xu + (size_t) srow0[base] * g.ff,
+                           mb_rows * g.ff, g.lim, d.xhh + (size_t) srow0[base] * g.ff, s);
                     nj = 0;
-                    for (int i = 0; i < nvex; ++i)
-                        j[nj++] = job(l.vm[(size_t) vex[i]][2], d.xhh + (size_t) vrow0[i] * g.ff, d.ed + (size_t) vrow0[i] * D,
-                                      vn[i], g.ff, D);
-                    for (int bi = 0; bi < nsex; ++bi)
-                        j[nj++] = job(sm[bi][2], d.xhh + (size_t) srow0[bi] * g.ff, d.ed + (size_t) srow0[bi] * D, sn[bi], g.ff, D);
+                    for (int bi = 0; bi < nb; ++bi) {
+                        const int idx = base + bi;
+                        j[nj++] = job(sm[bi][2], d.xhh + (size_t) srow0[idx] * g.ff, d.ed + (size_t) srow0[idx] * D, sn[idx], g.ff, D);
+                    }
                     if (!mv_n(d, j, nj, err)) return false;
-                    for (int bi = 0; bi < nsex; ++bi) {
+                    for (int bi = 0; bi < nb; ++bi) {
                         CK(cudaEventRecord(srs.ev[slots[bi]], s));
                         srs.busy[slots[bi]] = true;
                     }
-                    st.stream_experts += nsex;
-                } else {
-                    for (int base = 0; base < nsex; base += cap) {
-                        const int nb = std::min(cap, nsex - base);
-                        int slots[SyncRing::kMax];
-                        for (int bi = 0; bi < nb; ++bi) {
-                            const int sl = (srs.head + bi) % cap;
-                            slots[bi] = sl;
-                            if (srs.busy[sl]) {
-                                CK(cudaEventSynchronize(srs.ev[sl]));
-                                srs.busy[sl] = false;
-                            }
-                        }
-                        srs.head = (srs.head + nb) % cap;
-                        std::atomic<bool> rok{true};
-                        std::function<void(int)> do_read = [&](int bi) {
-                            const int e = sex[base + bi];
-                            uint8_t* dst = pc->stage + (size_t) slots[bi] * pc->stage_stride;
-                            thread_local std::vector<uint8_t> reg;
-                            reg.resize(l.region_bytes[(size_t) e]);
-                            const bool ok = (e < (int) l.esplit.size() && l.esplit[(size_t) e])
-                                                ? read_split(l, e, reg.data())
-                                                : pk.read_at(l.region_file[(size_t) e], l.region_off[(size_t) e], reg.size(), reg.data());
-                            if (ok) repack(l, e, reg.data(), dst);
-                            else rok.store(false, std::memory_order_relaxed);
-                        };
-                        if (pc->readers && nb > 1) {
-                            pc->readers->start(nb, do_read);
-                            pc->readers->wait();
-                        } else {
-                            for (int bi = 0; bi < nb; ++bi) do_read(bi);
-                        }
-                        if (!rok.load()) {
-                            err = "DS4_SYNC_PCIE: failed reading streamed EXL3 expert";
-                            return false;
-                        }
-                        for (int bi = 0; bi < nb; ++bi)
-                            CK(cudaMemcpyAsync(pc->ring + (size_t) slots[bi] * pc->ring_stride,
-                                               pc->stage + (size_t) slots[bi] * pc->stage_stride,
-                                               l.blob, cudaMemcpyHostToDevice, s));
-                        std::array<x3::Mat, 3> sm[SyncRing::kMax];
-                        int nj = 0;
-                        for (int bi = 0; bi < nb; ++bi) {
-                            const uint8_t* b = pc->ring + (size_t) slots[bi] * pc->ring_stride;
-                            for (int r = 0; r < 3; ++r) {
-                                x3::Mat& m = sm[bi][(size_t) r];
-                                m = x3::Mat{};
-                                m.trellis = (const uint32_t*) (b + l.lay.trellis[r]);
-                                m.suh = (const uint16_t*) (b + l.lay.suh[r]);
-                                m.svh = (const uint16_t*) (b + l.lay.svh[r]);
-                                m.k = r < 2 ? g.dim : g.ff;
-                                m.n = r < 2 ? g.ff : g.dim;
-                                m.k2 = l.lay.k2[r];
-                                m.cb = l.lay.cb;
-                                m.ld = 0;
-                            }
-                            const int idx = base + bi;
-                            j[nj++] = job(sm[bi][0], d.xe + (size_t) srow0[idx] * D, d.xg + (size_t) srow0[idx] * g.ff, sn[idx], D, g.ff);
-                            j[nj++] = job(sm[bi][1], d.xe + (size_t) srow0[idx] * D, d.xu + (size_t) srow0[idx] * g.ff, sn[idx], D, g.ff);
-                        }
-                        if (!mv_n(d, j, nj, err)) return false;
-                        for (int bi = 0; bi < nb; ++bi) {
-                            const int idx = base + bi;
-                            swiglu(d.xg + (size_t) srow0[idx] * g.ff, d.xu + (size_t) srow0[idx] * g.ff,
-                                   sn[idx] * g.ff, g.lim, d.xhh + (size_t) srow0[idx] * g.ff, s);
-                        }
-                        nj = 0;
-                        for (int bi = 0; bi < nb; ++bi) {
-                            const int idx = base + bi;
-                            j[nj++] = job(sm[bi][2], d.xhh + (size_t) srow0[idx] * g.ff, d.ed + (size_t) srow0[idx] * D, sn[idx], g.ff, D);
-                        }
-                        if (!mv_n(d, j, nj, err)) return false;
-                        for (int bi = 0; bi < nb; ++bi) {
-                            CK(cudaEventRecord(srs.ev[slots[bi]], s));
-                            srs.busy[slots[bi]] = true;
-                        }
-                    }
-                    st.stream_experts += nsex;
-                    if (nvex > 0) {
-                        for (int i = 0; i < nvex; ++i)
-                            swiglu(d.xg + (size_t) vrow0[i] * g.ff, d.xu + (size_t) vrow0[i] * g.ff,
-                                   vn[i] * g.ff, g.lim, d.xhh + (size_t) vrow0[i] * g.ff, s);
-                        int nj = 0;
-                        for (int i = 0; i < nvex; ++i)
-                            j[nj++] = job(l.vm[(size_t) vex[i]][2], d.xhh + (size_t) vrow0[i] * g.ff, d.ed + (size_t) vrow0[i] * D,
-                                          vn[i], g.ff, D);
-                        if (!mv_n(d, j, nj, err)) return false;
+                    if (sync_prof) sp_gpu_ms += now_ms() - tg0;
+                }
+                st.stream_experts += nsex;
+                if (sync_prof) {
+                    ++sp_calls;
+                    sp_exps += nsex;
+                    if (sp_calls % 200 == 0) {
+                        std::fprintf(stderr, "ds4 sync_prof (n=%lld exps=%lld): wait=%.1fms repack=%.1fms h2d_sub=%.1fms gpu_sub=%.1fms\n",
+                                     (long long) sp_calls, (long long) sp_exps, sp_wait_ms, sp_repack_ms, sp_h2d_ms, sp_gpu_ms);
                     }
                 }
-            } else if (nvex > 0) {
-                swiglu(d.xg, d.xu, nrows * g.ff, g.lim, d.xhh, s);
-                int nj = 0;
-                for (int i = 0; i < nvex; ++i)
-                    j[nj++] = job(l.vm[(size_t) vex[i]][2], d.xhh + (size_t) vrow0[i] * g.ff, d.ed + (size_t) vrow0[i] * D,
-                                  vn[i], g.ff, D);
-                if (!mv_n(d, j, nj, err)) return false;
             }
         }
         if (!ents.empty()) {

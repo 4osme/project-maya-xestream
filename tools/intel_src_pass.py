@@ -483,7 +483,7 @@ LINE_PATCH = {
 # experts' MMQ path (ds4_iq.cu's !MAYA_DS4_IQ_ONLY blocks); and every "AMD or the CUDA peer all-reduce" condition - the
 # Intel build has no peer all-reduce (one GPU; CMakeLists.txt takes DS4_CUDA_PEER_AR away), so Intel reads them false
 _DS4_PEER = {"src/ds4/ds4_kernels.cu": (6095, 8859),
-             "src/ds4/ds4_model.cu": (1473, 1611, 3154, 7642, 23869, 25283, 25370, 25777, 26208, 26218, 26242, 26367, 31609, 32173, 32722, 35985, 36318)}
+             "src/ds4/ds4_model.cu": (1473, 1611, 3154, 7642, 23869, 25283, 25370, 25777, 26208, 26218, 26242, 26367, 31609, 32173, 32722, 35977, 36310)}
 _DS4_AMD = {"src/ds4/ds4_kernels.cu": (2158, 7375, 7737, 8165, 8189, 8392),
             # (the EXL3 kernels maya-ds4 runs: AMD's byte-sum / permute / funnel-shift builtins, its packed 16-bit
             #  multiplies, its address-space cast, its gfx11 prompt kernels - Intel takes CUDA's plain forms there and

@@ -37,18 +37,21 @@
 #define EXL3_AVX512_VNNI __attribute__((target("avx512f,avx512bw,avx512vnni,fma")))
 #define EXL3_AVX512_VBMI2 __attribute__((target("avx512f,avx512bw,avx512vnni,avx512vbmi2,fma")))
 #define EXL3_AVX2 __attribute__((target("avx2,fma,f16c")))
+#define EXL3_AVX2_VNNI __attribute__((target("avx2,fma,f16c,avxvnni")))
 #define EXL3_AVX2_INLINE __attribute__((target("avx2,fma,f16c"), always_inline)) inline
 #elif defined(_MSC_VER)
 #define EXL3_AVX512
 #define EXL3_AVX512_VNNI
 #define EXL3_AVX512_VBMI2
 #define EXL3_AVX2
+#define EXL3_AVX2_VNNI
 #define EXL3_AVX2_INLINE __forceinline
 #else
 #define EXL3_AVX512
 #define EXL3_AVX512_VNNI
 #define EXL3_AVX512_VBMI2
 #define EXL3_AVX2
+#define EXL3_AVX2_VNNI
 #define EXL3_AVX2_INLINE inline
 #endif
 
@@ -65,8 +68,204 @@ float k_zero() { return 1024.0f * f32_from_f16(0x1eee) + f32_from_f16(0xc931); }
 // EXL3-INT8 (cb == 3, mul24 = 0x00DCD12D) tile accumulation:
 // p in [0..255]: lane = p >> 3, j = p & 7 -> row = 8 * (lane >> 4) + j, col = lane & 15.
 // q = (bytesum(state * 0x00DCD12D) - 509) >> 2; acc[i][col_off + c] += sum_r xh[i][ks*16 + r] * float(q).
+#if defined(EXL3_X86)
+inline bool cpu_has_avx2_runtime() {
+    static const bool ok = [] {
+        unsigned a = 0, b = 0, c = 0, d = 0;
+#if defined(_MSC_VER)
+        int r[4]; __cpuidex(r, 7, 0); b = (unsigned) r[1];
+        __cpuid(r, 1); c = (unsigned) r[2];
+#else
+        unsigned max_leaf = __get_cpuid_max(0, nullptr);
+        if (max_leaf < 7) return false;
+        __cpuid_count(1, 0, a, b, c, d);
+        const bool fma = (c & (1u << 12)) != 0;
+        const bool osxs = (c & (1u << 27)) != 0;
+        if (!fma || !osxs) return false;
+        __cpuid_count(7, 0, a, b, c, d);
+#endif
+        return (b & (1u << 5)) != 0;
+    }();
+    return ok;
+}
+
+inline bool cpu_has_avx_vnni_runtime() {
+    static const bool ok = [] {
+        if (!cpu_has_avx2_runtime()) return false;
+        unsigned a = 0, b = 0, c = 0, d = 0;
+#if defined(_MSC_VER)
+        int r[4]; __cpuidex(r, 7, 1); a = (unsigned) r[0];
+#else
+        unsigned max_leaf = __get_cpuid_max(0, nullptr);
+        if (max_leaf < 7) return false;
+        __cpuid_count(7, 1, a, b, c, d);
+#endif
+        return (a & (1u << 4)) != 0;
+    }();
+    return ok;
+}
+
+template <int K2>
+struct Mul24Tab {
+    alignas(32) int32_t i0[32][8] = {};
+    alignas(32) int32_t i1[32][8] = {};
+    alignas(32) int32_t sr[32][8] = {};
+    alignas(32) int32_t sl[32][8] = {};
+};
+
+template <int K2>
+constexpr Mul24Tab<K2> make_mul24_tab() {
+    Mul24Tab<K2> t{};
+    constexpr int W = 4 * K2;
+    constexpr int ring = 128 * K2;
+    for (int g = 0; g < 32; ++g) {
+        for (int j = 0; j < 8; ++j) {
+            const int p = g * 8 + j;
+            const int b1 = ((p + 1) * K2) / 2 + ring;
+            const int w1 = ((b1 - 1) >> 5) % W;
+            const int w0 = ((b1 - 16) >> 5) % W;
+            const int sh = (((b1 - 1) >> 5) + 1) * 32 - b1;
+            t.i0[g][j] = w0;
+            t.i1[g][j] = w1;
+            t.sr[g][j] = sh;
+            t.sl[g][j] = 32 - sh;
+        }
+    }
+    return t;
+}
+
+template <int K2>
+inline constexpr Mul24Tab<K2> kMul24Tab = make_mul24_tab<K2>();
+
+template <int K2>
+EXL3_AVX2 static inline __m256 mul24_dec8_avx2(const uint32_t* tile, int g) {
+    constexpr auto& T = kMul24Tab<K2>;
+    const __m256i v0 = _mm256_setr_epi32(
+        (int) tile[T.i0[g][0]], (int) tile[T.i0[g][1]], (int) tile[T.i0[g][2]], (int) tile[T.i0[g][3]],
+        (int) tile[T.i0[g][4]], (int) tile[T.i0[g][5]], (int) tile[T.i0[g][6]], (int) tile[T.i0[g][7]]);
+    const __m256i v1 = _mm256_setr_epi32(
+        (int) tile[T.i1[g][0]], (int) tile[T.i1[g][1]], (int) tile[T.i1[g][2]], (int) tile[T.i1[g][3]],
+        (int) tile[T.i1[g][4]], (int) tile[T.i1[g][5]], (int) tile[T.i1[g][6]], (int) tile[T.i1[g][7]]);
+    const __m256i vsr = _mm256_load_si256((const __m256i*) T.sr[g]);
+    const __m256i vsl = _mm256_load_si256((const __m256i*) T.sl[g]);
+    const __m256i st = _mm256_and_si256(
+        _mm256_or_si256(_mm256_srlv_epi32(v1, vsr), _mm256_sllv_epi32(v0, vsl)),
+        _mm256_set1_epi32(0xffff));
+    const __m256i x = _mm256_mullo_epi32(st, _mm256_set1_epi32((int) kMul24));
+    const __m256i vff = _mm256_set1_epi32(0xff);
+    const __m256i b01 = _mm256_add_epi32(_mm256_and_si256(x, vff), _mm256_and_si256(_mm256_srli_epi32(x, 8), vff));
+    const __m256i b23 = _mm256_add_epi32(_mm256_and_si256(_mm256_srli_epi32(x, 16), vff), _mm256_srli_epi32(x, 24));
+    const __m256i bsum = _mm256_add_epi32(b01, b23);
+    const __m256i q = _mm256_srai_epi32(_mm256_sub_epi32(bsum, _mm256_set1_epi32(509)), 2);
+    return _mm256_cvtepi32_ps(q);
+}
+
+template <int K2>
+EXL3_AVX2_VNNI static inline __m256 mul24_dec8_vnni(const uint32_t* tile, int g) {
+    constexpr auto& T = kMul24Tab<K2>;
+    const __m256i v0 = _mm256_setr_epi32(
+        (int) tile[T.i0[g][0]], (int) tile[T.i0[g][1]], (int) tile[T.i0[g][2]], (int) tile[T.i0[g][3]],
+        (int) tile[T.i0[g][4]], (int) tile[T.i0[g][5]], (int) tile[T.i0[g][6]], (int) tile[T.i0[g][7]]);
+    const __m256i v1 = _mm256_setr_epi32(
+        (int) tile[T.i1[g][0]], (int) tile[T.i1[g][1]], (int) tile[T.i1[g][2]], (int) tile[T.i1[g][3]],
+        (int) tile[T.i1[g][4]], (int) tile[T.i1[g][5]], (int) tile[T.i1[g][6]], (int) tile[T.i1[g][7]]);
+    const __m256i vsr = _mm256_load_si256((const __m256i*) T.sr[g]);
+    const __m256i vsl = _mm256_load_si256((const __m256i*) T.sl[g]);
+    const __m256i st = _mm256_and_si256(
+        _mm256_or_si256(_mm256_srlv_epi32(v1, vsr), _mm256_sllv_epi32(v0, vsl)),
+        _mm256_set1_epi32(0xffff));
+    const __m256i x = _mm256_mullo_epi32(st, _mm256_set1_epi32((int) kMul24));
+    const __m256i bsum = _mm256_dpbusd_epi32(_mm256_setzero_si256(), x, _mm256_set1_epi32(0x01010101));
+    const __m256i q = _mm256_srai_epi32(_mm256_sub_epi32(bsum, _mm256_set1_epi32(509)), 2);
+    return _mm256_cvtepi32_ps(q);
+}
+
+EXL3_AVX2 static inline __m128 hsum4_avx2(__m256 a, __m256 b, __m256 c, __m256 d) {
+    const __m256 ab = _mm256_hadd_ps(a, b);
+    const __m256 cd = _mm256_hadd_ps(c, d);
+    const __m256 abcd = _mm256_hadd_ps(ab, cd);
+    return _mm_add_ps(_mm256_castps256_ps128(abcd), _mm256_extractf128_ps(abcd, 1));
+}
+
+template <int K2>
+EXL3_AVX2 void mul24_tile_acc_n_avx2(const uint32_t* tile, const float* const* xh, int n, int ks,
+                                     float* const* acc, int col_off) {
+    const int r0 = ks * 16;
+    __m256 qlo[16], qhi[16];
+    for (int c = 0; c < 16; ++c) {
+        qlo[c] = mul24_dec8_avx2<K2>(tile, c);
+        qhi[c] = mul24_dec8_avx2<K2>(tile, 16 + c);
+    }
+    for (int i = 0; i < n; ++i) {
+        const __m256 xl = _mm256_loadu_ps(xh[i] + r0);
+        const __m256 xh_v = _mm256_loadu_ps(xh[i] + r0 + 8);
+        float* ap = acc[i] + col_off;
+        for (int c = 0; c < 16; c += 4) {
+            const __m256 p0 = _mm256_fmadd_ps(xh_v, qhi[c + 0], _mm256_mul_ps(xl, qlo[c + 0]));
+            const __m256 p1 = _mm256_fmadd_ps(xh_v, qhi[c + 1], _mm256_mul_ps(xl, qlo[c + 1]));
+            const __m256 p2 = _mm256_fmadd_ps(xh_v, qhi[c + 2], _mm256_mul_ps(xl, qlo[c + 2]));
+            const __m256 p3 = _mm256_fmadd_ps(xh_v, qhi[c + 3], _mm256_mul_ps(xl, qlo[c + 3]));
+            const __m128 s4 = hsum4_avx2(p0, p1, p2, p3);
+            _mm_storeu_ps(ap + c, _mm_add_ps(_mm_loadu_ps(ap + c), s4));
+        }
+    }
+}
+
+template <int K2>
+EXL3_AVX2_VNNI void mul24_tile_acc_n_vnni(const uint32_t* tile, const float* const* xh, int n, int ks,
+                                          float* const* acc, int col_off) {
+    const int r0 = ks * 16;
+    __m256 qlo[16], qhi[16];
+    for (int c = 0; c < 16; ++c) {
+        qlo[c] = mul24_dec8_vnni<K2>(tile, c);
+        qhi[c] = mul24_dec8_vnni<K2>(tile, 16 + c);
+    }
+    for (int i = 0; i < n; ++i) {
+        const __m256 xl = _mm256_loadu_ps(xh[i] + r0);
+        const __m256 xh_v = _mm256_loadu_ps(xh[i] + r0 + 8);
+        float* ap = acc[i] + col_off;
+        for (int c = 0; c < 16; c += 4) {
+            const __m256 p0 = _mm256_fmadd_ps(xh_v, qhi[c + 0], _mm256_mul_ps(xl, qlo[c + 0]));
+            const __m256 p1 = _mm256_fmadd_ps(xh_v, qhi[c + 1], _mm256_mul_ps(xl, qlo[c + 1]));
+            const __m256 p2 = _mm256_fmadd_ps(xh_v, qhi[c + 2], _mm256_mul_ps(xl, qlo[c + 2]));
+            const __m256 p3 = _mm256_fmadd_ps(xh_v, qhi[c + 3], _mm256_mul_ps(xl, qlo[c + 3]));
+            const __m256 ab = _mm256_hadd_ps(p0, p1);
+            const __m256 cd = _mm256_hadd_ps(p2, p3);
+            const __m256 abcd = _mm256_hadd_ps(ab, cd);
+            const __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(abcd), _mm256_extractf128_ps(abcd, 1));
+            _mm_storeu_ps(ap + c, _mm_add_ps(_mm_loadu_ps(ap + c), s4));
+        }
+    }
+}
+#endif
+
 inline void mul24_tile_acc_n(const uint32_t* tile, int k2, const float* const* xh, int n, int ks,
                              float* const* acc, int col_off) {
+#if defined(EXL3_X86)
+    if (cpu_has_avx_vnni_runtime()) {
+        switch (k2) {
+            case 2: mul24_tile_acc_n_vnni<2>(tile, xh, n, ks, acc, col_off); return;
+            case 3: mul24_tile_acc_n_vnni<3>(tile, xh, n, ks, acc, col_off); return;
+            case 4: mul24_tile_acc_n_vnni<4>(tile, xh, n, ks, acc, col_off); return;
+            case 5: mul24_tile_acc_n_vnni<5>(tile, xh, n, ks, acc, col_off); return;
+            case 6: mul24_tile_acc_n_vnni<6>(tile, xh, n, ks, acc, col_off); return;
+            case 7: mul24_tile_acc_n_vnni<7>(tile, xh, n, ks, acc, col_off); return;
+            case 8: mul24_tile_acc_n_vnni<8>(tile, xh, n, ks, acc, col_off); return;
+            default: break;
+        }
+    } else if (cpu_has_avx2_runtime()) {
+        switch (k2) {
+            case 2: mul24_tile_acc_n_avx2<2>(tile, xh, n, ks, acc, col_off); return;
+            case 3: mul24_tile_acc_n_avx2<3>(tile, xh, n, ks, acc, col_off); return;
+            case 4: mul24_tile_acc_n_avx2<4>(tile, xh, n, ks, acc, col_off); return;
+            case 5: mul24_tile_acc_n_avx2<5>(tile, xh, n, ks, acc, col_off); return;
+            case 6: mul24_tile_acc_n_avx2<6>(tile, xh, n, ks, acc, col_off); return;
+            case 7: mul24_tile_acc_n_avx2<7>(tile, xh, n, ks, acc, col_off); return;
+            case 8: mul24_tile_acc_n_avx2<8>(tile, xh, n, ks, acc, col_off); return;
+            default: break;
+        }
+    }
+#endif
     const int W = 4 * k2;
     const int ring = 128 * k2;
     auto dec_q = [&](int p) -> float {

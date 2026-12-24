@@ -594,6 +594,7 @@ constexpr unsigned cudaEventDefault = 0, cudaEventBlockingSync = 1, cudaEventDis
 struct MayaSyclEvent {
     std::chrono::steady_clock::time_point t;
     sycl::event ev;       // (deferred: the stream's work up to the record; else an event that has happened)
+    const sycl::queue* q = nullptr;  // queue that recorded `ev` (for cross-device safety)
     bool timed = true;
 };
 using cudaEvent_t = MayaSyclEvent*;
@@ -624,13 +625,15 @@ inline cudaError_t cudaEventDestroy(cudaEvent_t e) {
     return cudaSuccess;
 }
 inline cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t s = nullptr) {
+    sycl::queue& q = maya::sycl_compat::queue_of(s);
+    e->q = &q;
     if (e->timed || !maya::sycl_compat::events_deferred()) {
-        maya::sycl_compat::sync(maya::sycl_compat::queue_of(s), "(wait) cudaEventRecord");
+        maya::sycl_compat::sync(q, "(wait) cudaEventRecord");
         e->ev = sycl::event{};
     } else {
         auto& P = maya::sycl_compat::prof();
         const double t0 = P.mode ? P.now() : 0;
-        e->ev = maya::sycl_compat::queue_of(s).ext_oneapi_submit_barrier();
+        e->ev = q.ext_oneapi_submit_barrier();
         if (P.mode) P.add("(event) cudaEventRecord", P.now() - t0, 0);
     }
     e->t = std::chrono::steady_clock::now();
@@ -651,7 +654,14 @@ inline cudaError_t cudaStreamWaitEvent(cudaStream_t s, cudaEvent_t e, unsigned =
     if (maya::sycl_compat::event_done(e->ev)) return cudaSuccess;
     auto& P = maya::sycl_compat::prof();
     const double t0 = P.mode ? P.now() : 0;
-    maya::sycl_compat::queue_of(s).ext_oneapi_submit_barrier({e->ev});
+    sycl::queue& q = maya::sycl_compat::queue_of(s);
+    if (e->q != nullptr && e->q->get_device() != q.get_device()) {
+        // Level Zero aborts on cross-device ext_oneapi_submit_barrier; fall back to host wait.
+        e->ev.wait_and_throw();
+        if (P.mode) P.add("(wait) cudaStreamWaitEvent(xdev)", 0, P.now() - t0);
+        return cudaSuccess;
+    }
+    q.ext_oneapi_submit_barrier({e->ev});
     if (P.mode) P.add("(event) cudaStreamWaitEvent", P.now() - t0, 0);
     return cudaSuccess;
 }
