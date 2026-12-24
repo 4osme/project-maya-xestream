@@ -2371,23 +2371,25 @@ static void reconstruct_rows_fused_t(const Mat& m, uint16_t* dst, bool bf16, cud
     const int k_blks = m.k >> 7;
     const int W = (K2 > 0) ? (4 * K2) : (4 * m.k2);
     const int k2_rt = m.k2;
+    constexpr int kWgSize = 32;
+    constexpr uint32_t kRowStrideB = 272u; // 128*2 + 16 B pad (16B-aligned, reduces Pass 3 SLM bank conflicts)
+    constexpr uint32_t kSlmBytes = 128u * kRowStrideB; // 34,816 B
 
     q.submit([&](sycl::handler& h) {
         h.parallel_for(
-            sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(n_blks), static_cast<size_t>(k_blks) * 16),
-                              sycl::range<2>(1, 16)),
+            sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(n_blks), static_cast<size_t>(k_blks) * kWgSize),
+                              sycl::range<2>(1, kWgSize)),
             [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
-                // 128 rows * 128 cols * 2 B (FP16) = 32 KB SLM
-                es::slm_init<32768u>();
+                es::slm_init<kSlmBytes>();
                 const int nb = static_cast<int>(it.get_group(0));
                 const int kb = static_cast<int>(it.get_group(1));
                 const int lid = static_cast<int>(it.get_local_id(1));
                 const int r0 = nb * 128;
                 const int c0 = kb * 128;
 
-                // Pass 1: Decode 64 (8x8) trellis tiles directly into 32 KB SLM
+                // Pass 1: Decode 64 (8x8) trellis tiles directly into SLM (2 tiles per thread)
                 #pragma unroll
-                for (int t = lid; t < 64; t += 16) {
+                for (int t = lid; t < 64; t += kWgSize) {
                     const int tc_rel = t >> 3;
                     const int ks_rel = t & 7;
                     const int tc = nb * 8 + tc_rel;
@@ -2406,39 +2408,39 @@ static void reconstruct_rows_fused_t(const Mat& m, uint16_t* dst, bool bf16, cud
                         es::simd<int8_t, 16> qb = cw.template bit_cast_view<int8_t>();
                         es::simd<sycl::half, 16> ch(es::simd<float, 16>(qb) * kScale);
                         es::slm_block_store<uint16_t, 16>(
-                            static_cast<uint32_t>((tc_rel * 16 + c) * 256u + ks_rel * 32u),
+                            static_cast<uint32_t>((tc_rel * 16 + c) * kRowStrideB + ks_rel * 32u),
                             ch.template bit_cast_view<uint16_t>());
                     }
                 }
                 es::barrier();
 
-                // Pass 2: Row-wise 128-point Hadamard + suh along K, in-place in SLM
+                // Pass 2: Row-wise 128-point Hadamard + suh along K, in-place in SLM (4 rows per thread)
                 es::simd<float, 128> suh = load_f16_as_f32_128(m.suh + c0);
                 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const int row = i * 16 + lid;
+                for (int i = 0; i < 4; ++i) {
+                    const int row = i * kWgSize + lid;
                     es::simd<uint16_t, 128> raw = es::slm_block_load<uint16_t, 128>(
-                        static_cast<uint32_t>(row * 256u));
+                        static_cast<uint32_t>(row * kRowStrideB));
                     es::simd<float, 128> v(raw.template bit_cast_view<sycl::half>());
                     had128_vec(v);
                     v *= suh;
                     es::simd<sycl::half, 128> vh(v);
-                    es::slm_block_store<uint16_t, 128>(static_cast<uint32_t>(row * 256u),
+                    es::slm_block_store<uint16_t, 128>(static_cast<uint32_t>(row * kRowStrideB),
                                                        vh.template bit_cast_view<uint16_t>());
                 }
                 es::barrier();
 
-                // Pass 3: Col-wise 128-point Hadamard + svh along N, 2 cols packed per uint32_t
+                // Pass 3: Col-wise 128-point Hadamard + svh along N, 2 cols packed per uint32_t (2 pairs per thread)
                 es::simd<float, 128> svh = load_f16_as_f32_128(m.svh + r0);
                 #pragma unroll
-                for (int p = 0; p < 4; ++p) {
-                    const int pair = p * 16 + lid;
-                    es::simd<uint32_t, 16> base_offs(static_cast<uint32_t>(pair * 4u), 256u);
+                for (int p = 0; p < 2; ++p) {
+                    const int pair = p * kWgSize + lid;
+                    es::simd<uint32_t, 16> base_offs(static_cast<uint32_t>(pair * 4u), kRowStrideB);
                     es::simd<float, 128> v0, v1;
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) {
                         es::simd<uint32_t, 16> pk =
-                            es::slm_gather<uint32_t, 16>(base_offs + static_cast<uint32_t>(i * 4096u));
+                            es::slm_gather<uint32_t, 16>(base_offs + static_cast<uint32_t>(i * 16u * kRowStrideB));
                         auto h16 = pk.template bit_cast_view<uint16_t>();
                         es::simd<uint16_t, 16> lo = h16.template select<16, 2>(0);
                         es::simd<uint16_t, 16> hi = h16.template select<16, 2>(1);
@@ -2471,18 +2473,18 @@ static void reconstruct_rows_fused_t(const Mat& m, uint16_t* dst, bool bf16, cud
                         interleaved.template select<16, 2>(0) = o0;
                         interleaved.template select<16, 2>(1) = o1;
                         es::slm_scatter<uint32_t, 16>(
-                            base_offs + static_cast<uint32_t>(i * 4096u),
+                            base_offs + static_cast<uint32_t>(i * 16u * kRowStrideB),
                             interleaved.template bit_cast_view<uint32_t>());
                     }
                 }
                 es::barrier();
 
-                // Pass 4: Coalesced 256-byte burst store from SLM to global VRAM
+                // Pass 4: Coalesced 256-byte burst store from SLM to global VRAM (4 rows per thread)
                 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const int row = i * 16 + lid;
+                for (int i = 0; i < 4; ++i) {
+                    const int row = i * kWgSize + lid;
                     es::simd<uint16_t, 128> out16 = es::slm_block_load<uint16_t, 128>(
-                        static_cast<uint32_t>(row * 256u));
+                        static_cast<uint32_t>(row * kRowStrideB));
                     es::block_store<uint16_t, 128>(
                         dst + static_cast<size_t>(r0 + row) * m.k + c0, out16);
                 }
