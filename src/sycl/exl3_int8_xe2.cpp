@@ -308,7 +308,25 @@ SYCL_ESIMD_FUNCTION inline void decode_mul24_tile_pack4_t(const uint32_t* tile, 
         for (int i = 0; i < W; i += 4) tw_v.template select<4, 1>(i) = es::block_load<uint32_t, 4>(tile + i);
     }
 
-    if constexpr (Vec && K2 == 3) {
+    if constexpr (Vec && K2 == 2) {
+        es::simd<uint32_t, 8> bw = bswap32_vec<8>(tw_v);
+        es::simd<uint8_t, 64> b64;
+        b64.template select<32, 1>(0) = bw.template bit_cast_view<uint8_t>();
+        b64.template select<32, 1>(32) = bw.template bit_cast_view<uint8_t>();
+        auto pack_g = [&](auto h_half_c, auto j0_c) SYCL_ESIMD_FUNCTION -> es::simd<int32_t, 16> {
+            constexpr int bp = decltype(h_half_c)::value * 128 + decltype(j0_c)::value;
+            es::simd<uint32_t, 16> q0 = decode_mul24_row_k2<bp + 0>(b64);
+            es::simd<uint32_t, 16> q1 = decode_mul24_row_k2<bp + 1>(b64);
+            es::simd<uint32_t, 16> q2 = decode_mul24_row_k2<bp + 2>(b64);
+            es::simd<uint32_t, 16> q3 = decode_mul24_row_k2<bp + 3>(b64);
+            es::simd<uint32_t, 16> pk = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+            return pk.template bit_cast_view<int32_t>();
+        };
+        w_pack[0] = pack_g(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
+        w_pack[1] = pack_g(std::integral_constant<int, 0>{}, std::integral_constant<int, 4>{});
+        w_pack[2] = pack_g(std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
+        w_pack[3] = pack_g(std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{});
+    } else if constexpr (Vec && K2 == 3) {
         es::simd<uint32_t, 12> bw = bswap32_vec<12>(tw_v);
         es::simd<uint8_t, 96> b96;
         b96.template select<48, 1>(0) = bw.template bit_cast_view<uint8_t>();
@@ -804,7 +822,7 @@ void launch_mv_batch4(sycl::queue& q, const MvBatch16& batch, int max_ncol, int 
                         const float sx3 = nt >= 4 ? es::slm_block_load<float, 4>(kSxSlmOff + static_cast<uint32_t>((sk * 4 + 3) * 16u))[0] : 0.0f;
                         if (sx0 != 0.0f || sx1 != 0.0f || sx2 != 0.0f || sx3 != 0.0f) {
                             es::simd<int32_t, 64> acc_i;
-                            xmx_dpas_blk128<4, K2, (K2 != 2)>(f.trellis, f.ld, tc, blk, f.k2, kXSlmOff, sk, kSplitK, false, acc_i);
+                            xmx_dpas_blk128<4, K2, true>(f.trellis, f.ld, tc, blk, f.k2, kXSlmOff, sk, kSplitK, false, acc_i);
                             if (sx0 != 0.0f) acc_f[0] += es::simd<float, 16>(acc_i.template select<16, 1>(0)) * sx0;
                             if (sx1 != 0.0f) acc_f[1] += es::simd<float, 16>(acc_i.template select<16, 1>(16)) * sx1;
                             if (sx2 != 0.0f) acc_f[2] += es::simd<float, 16>(acc_i.template select<16, 1>(32)) * sx2;
@@ -991,7 +1009,7 @@ void launch_gu_swiglu1(sycl::queue& q, const GuBatch8& batch, int max_bands, flo
                                         const int ks = blk * 8 + ks_loc;
                                         const uint32_t* tile = tr + (static_cast<size_t>(ks) * ld + tc) * W;
                                         es::simd<int32_t, 16> w_pack[4];
-                                        decode_mul24_tile_pack4_t<2, false>(tile, w_pack);
+                                        decode_mul24_tile_pack4_t<2, true>(tile, w_pack);
                                         #pragma unroll
                                         for (int g = 0; g < 4; ++g) {
                                             es::simd<int32_t, 16> xv(x_pack[ks_loc * 4 + g]);
@@ -1110,7 +1128,7 @@ void launch_gu_swiglu4(sycl::queue& q, const GuBatch8& batch, int max_ncol, int 
                             const float sx3 = nt >= 4 ? es::slm_block_load<float, 4>(kSxSlmOff + static_cast<uint32_t>((sk * 4 + 3) * 16u))[0] : 0.0f;
                             if (sx0 != 0.0f || sx1 != 0.0f || sx2 != 0.0f || sx3 != 0.0f) {
                                 es::simd<int32_t, 64> acc_i;
-                                xmx_dpas_blk128<4, K2, (K2 != 2)>(tr, ld, tc, blk, k2_m, kXSlmOff, sk, kSplitK, false, acc_i);
+                                xmx_dpas_blk128<4, K2, true>(tr, ld, tc, blk, k2_m, kXSlmOff, sk, kSplitK, false, acc_i);
                                 if (sx0 != 0.0f) acc_f[0] += es::simd<float, 16>(acc_i.template select<16, 1>(0)) * sx0;
                                 if (sx1 != 0.0f) acc_f[1] += es::simd<float, 16>(acc_i.template select<16, 1>(16)) * sx1;
                                 if (sx2 != 0.0f) acc_f[2] += es::simd<float, 16>(acc_i.template select<16, 1>(32)) * sx2;
