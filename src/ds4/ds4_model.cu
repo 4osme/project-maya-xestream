@@ -35743,14 +35743,18 @@ struct Model::Impl {
                         if (ok) repack(l, e, reg.data(), dst); else rok.store(false, std::memory_order_relaxed);
                     };
                     int need_rd = 0;
-                    for (int bi = 0; bi < nb; ++bi) if (!exl3_pinned(l, sex[base + bi])) ++need_rd;
+                    for (int bi = 0; bi < nb; ++bi) {
+                        const int e = sex[base + bi];
+                        if (exl3_pinned(l, e)) CK(cudaMemcpyAsync(pc->ring + (size_t) slots[bi] * pc->ring_stride, l.exl3_pin[(size_t) e], l.blob, cudaMemcpyHostToDevice, cs));
+                        else ++need_rd;
+                    }
                     if (pc->readers && need_rd > 1) { pc->readers->start(nb, do_read); pc->readers->wait(); }
                     else if (need_rd > 0) { for (int bi = 0; bi < nb; ++bi) do_read(bi); }
                     if (!rok.load()) { err = "DS4_SYNC_PCIE: failed reading streamed EXL3 expert"; return false; }
                     const double th0 = sync_prof ? now_ms() : 0.0;
                     if (sync_prof) sp_repack_ms += th0 - tr0;
-                    for (int bi = 0; bi < nb; ++bi)
-                        CK(cudaMemcpyAsync(pc->ring + (size_t) slots[bi] * pc->ring_stride, exl3_pinned(l, sex[base + bi]) ? l.exl3_pin[(size_t) sex[base + bi]] : (pc->stage + (size_t) slots[bi] * pc->stage_stride), l.blob, cudaMemcpyHostToDevice, cs));
+                    for (int bi = 0; bi < nb; ++bi) if (!exl3_pinned(l, sex[base + bi]))
+                        CK(cudaMemcpyAsync(pc->ring + (size_t) slots[bi] * pc->ring_stride, pc->stage + (size_t) slots[bi] * pc->stage_stride, l.blob, cudaMemcpyHostToDevice, cs));
                     if (cs != s) CK(cudaEventRecord(srs.copy_ev[slots[nb - 1]], cs));
                     if (sync_prof) sp_h2d_ms += now_ms() - th0;
                     return true;
@@ -35814,10 +35818,6 @@ struct Model::Impl {
                                      (long long) sp_calls, (long long) sp_exps, sp_wait_ms, sp_repack_ms, sp_h2d_ms, sp_gpu_ms);
                     }
                 }
-                // line-count neutral pad
-                // line-count neutral pad
-                // line-count neutral pad
-                // line-count neutral pad
                 // line-count neutral pad
                 // line-count neutral pad
                 // line-count neutral pad
