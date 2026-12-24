@@ -1232,7 +1232,7 @@ struct Layer {
     int n_vram = 0;
     uint8_t* vram_base = nullptr;
     std::vector<int> slot;                      // expert -> VRAM slot or -1
-    std::vector<int> ram;                       // expert -> RAM-tier slot or -1 (a GGUF's in-place experts; empty: none)
+    std::vector<int> ram; std::vector<uint8_t*> exl3_pin; // expert -> RAM-tier slot / pinned EXL3 blob
     std::vector<uint8_t*> host;                 // expert -> host (non-null: on the CPU lane; its halves in hh)
     unsigned long long* rh_tab = nullptr;   // (MAYA_MIXED_HELPER hot: the decode routing's VRAM table, the helper's 0)
     std::vector<uint8_t*> helper;               // expert -> its blob in the helper GPU's pool (DS4_HELPER), or null:
@@ -2741,7 +2741,7 @@ struct Model::Impl {
     struct RamSwap {
         int layer = 0, in = -1, out = -1, slot = -1;
     };
-    std::vector<uint8_t*> ram_slots, ram_chunks;
+    std::vector<uint8_t*> ram_slots, ram_chunks, exl3_pin_chunks; int exl3_pin_dev = -1;
     std::vector<size_t> ram_chunk_bytes;
     bool ram_pinned = false;   // the slots are pinned memory (the prompt path DMAs them from where they lie)
     bool ln_zc = false;        // the stream lane pulls the CPU lane's copied experts in place (zc_pin)
@@ -3581,7 +3581,7 @@ struct Model::Impl {
         for (size_t i = 0; i < ram_chunks.size(); ++i) {
             if (i < zc_chunk.size() && zc_chunk[i]) cudaHostUnregister(ram_chunks[i]);
             os::anon_free(ram_chunks[i], ram_chunk_bytes[i]);
-        }
+        } free_exl3_pin();
         for (size_t di = 0; di < prof_pool.size(); ++di) {
             if (cudaSetDevice((int) di) != cudaSuccess) continue;
             for (cudaEvent_t e : prof_pool[di]) (void) cudaEventDestroy(e);
@@ -9521,7 +9521,7 @@ struct Model::Impl {
     // runs - the readers gathering only a member's blocks of the down (mx_down_member); else a member's part staged as
     // its layout (read_mx_part, one DMA), alone the blob (read_mx) or an EXL3 expert's file region, as before
     bool stream_direct(const Layer& l, int e) const {
-        return cp_dma && l.lay.fmt == gg::kFmtMXFP4 && !l.ram.empty() && l.ram[(size_t) e] >= 0;
+        return (cp_dma && l.lay.fmt == gg::kFmtMXFP4 && !l.ram.empty() && l.ram[(size_t) e] >= 0) || exl3_pinned(l, e);
     }
     bool stage_needed(const Layer& l, int e) const { return !stream_direct(l, e) || l.nm > 1; }
     // (DS4_FLOW_HELPER, an EXL3 pack in place) expert e of l in the helper's pool: its blob there - the VRAM slots'
@@ -9605,7 +9605,7 @@ struct Model::Impl {
             if (!ok) err = "streaming FITQ layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed";
             return ok;
         }
-        if (stream_direct(l, e) && (l.nm == 1 || si != nullptr)) {
+        if (exl3_pinned(l, e)) { ok = cp(dst, l.exl3_pin[(size_t) e], l.blob); if (!ok) err = "streaming pinned EXL3 failed"; return ok; } if (stream_direct(l, e) && (l.nm == 1 || si != nullptr)) {
             const int s = l.ram[(size_t) e];
             if (l.nm == 1) {
                 for (int r = 0; r < 3; ++r) {
@@ -14317,7 +14317,7 @@ struct Model::Impl {
         if (file_experts)
             std::fprintf(stderr, "ds4: experts loaded in %.1f s (%.1f GB of the CPU lane's read ahead)\n",
                          (now_ms() - t0) / 1000.0, warm / 1e9);
-        return true;
+        init_exl3_pin(); return true;
     }
 
     std::string describe() const {
@@ -35743,7 +35743,7 @@ struct Model::Impl {
                     std::atomic<bool> rok{true};
                     std::function<void(int)> do_read = [&](int bi) {
                         const int e = sex[base + bi];
-                        uint8_t* dst = pc->stage + (size_t) slots[bi] * pc->stage_stride;
+                        if (exl3_pinned(l, e)) return; uint8_t* dst = pc->stage + (size_t) slots[bi] * pc->stage_stride;
                         const bool is_split = (e < (int) l.esplit.size() && l.esplit[(size_t) e]);
                         if (!is_split) {
                             const int fi = l.region_file[(size_t) e];
@@ -35760,10 +35760,10 @@ struct Model::Impl {
                         if (ok) repack(l, e, reg.data(), dst);
                         else rok.store(false, std::memory_order_relaxed);
                     };
-                    if (pc->readers && nb > 1) {
+                    int need_rd = 0; for (int bi = 0; bi < nb; ++bi) if (!exl3_pinned(l, sex[base + bi])) ++need_rd; if (pc->readers && need_rd > 1) {
                         pc->readers->start(nb, do_read);
                         pc->readers->wait();
-                    } else {
+                    } else if (need_rd > 0) {
                         for (int bi = 0; bi < nb; ++bi) do_read(bi);
                     }
                     if (!rok.load()) {
@@ -35774,7 +35774,7 @@ struct Model::Impl {
                     if (sync_prof) sp_repack_ms += th0 - tr0;
                     for (int bi = 0; bi < nb; ++bi)
                         CK(cudaMemcpyAsync(pc->ring + (size_t) slots[bi] * pc->ring_stride,
-                                           pc->stage + (size_t) slots[bi] * pc->stage_stride,
+                                           exl3_pinned(l, sex[base + bi]) ? l.exl3_pin[(size_t) sex[base + bi]] : (pc->stage + (size_t) slots[bi] * pc->stage_stride),
                                            l.blob, cudaMemcpyHostToDevice, cs));
                     if (cs != s) {
                         CK(cudaEventRecord(srs.copy_ev[slots[nb - 1]], cs));
@@ -36979,6 +36979,116 @@ struct Model::Impl {
             v.push_back("INFO vision=off");
         }
         return v;
+    }
+
+    bool exl3_pinned(const Layer& l, int e) const {
+        return l.lay.fmt == 0 && l.nm == 1 && (size_t) e < l.exl3_pin.size() && l.exl3_pin[(size_t) e] != nullptr;
+    }
+    void free_exl3_pin() {
+        if (!exl3_pin_chunks.empty()) {
+            if (exl3_pin_dev >= 0) cudaSetDevice(exl3_pin_dev);
+            for (uint8_t* p : exl3_pin_chunks) cudaFreeHost(p);
+            exl3_pin_chunks.clear();
+        }
+    }
+    void init_exl3_pin() {
+        const char* epin_env = std::getenv("DS4_EXL3_RAM_PIN");
+        const char* epin_gb_env = std::getenv("DS4_EXL3_RAM_GB");
+        if (!file_experts || !((epin_env != nullptr && std::atoi(epin_env) != 0) || epin_gb_env != nullptr)) return;
+        const double tp0 = now_ms();
+        struct PinJob { int il, e; uint32_t hits; size_t blob; };
+        std::vector<PinJob> pjobs;
+        int pin_dev = -1;
+        for (Layer& l : L) {
+            if (l.lay.fmt != 0 || l.nm != 1 || l.n_cls > 1) continue;
+            l.exl3_pin.assign((size_t) l.n_exp, nullptr);
+            for (int e = 0; e < l.n_exp; ++e) {
+                if (l.slot[(size_t) e] >= 0) continue;
+                if (pin_dev < 0 && l.dev >= 0 && (size_t) l.dev < devs.size()) pin_dev = devs[(size_t) l.dev].id;
+                const size_t pidx = (size_t) l.il * (size_t) g.n_exp + (size_t) e;
+                const uint32_t h = pidx < prof.size() ? prof[pidx] : 0u;
+                pjobs.push_back({l.il, e, h, l.blob});
+            }
+        }
+        if (pjobs.empty() || pin_dev < 0) return;
+        std::stable_sort(pjobs.begin(), pjobs.end(), [](const PinJob& a, const PinJob& b) { return a.hits > b.hits; });
+        const double gb_req = epin_gb_env != nullptr ? std::atof(epin_gb_env) : 0.0;
+        const double avail = std::max(0.0, (double) ram_room() - 4.0e9);
+        const size_t budget = gb_req > 0.0 ? (size_t) (gb_req * 1e9) : (size_t) avail;
+        exl3_pin_dev = pin_dev;
+        cudaSetDevice(pin_dev);
+        constexpr size_t kChunkSz = 512ull * 1024 * 1024;
+        uint8_t* cur_chunk = nullptr;
+        size_t cur_off = 0, total_pinned_b = 0, take_n = 0;
+        for (; take_n < pjobs.size(); ++take_n) {
+            const size_t sz = (pjobs[take_n].blob + 63ull) & ~63ull;
+            if (total_pinned_b + sz > budget) break;
+            if (cur_chunk == nullptr || cur_off + sz > kChunkSz) {
+                const size_t alloc_sz = std::max(kChunkSz, sz);
+                void* mem = nullptr;
+                if (cudaHostAlloc(&mem, alloc_sz, cudaHostAllocDefault) != cudaSuccess || mem == nullptr) {
+                    (void) cudaGetLastError();
+                    break;
+                }
+                cur_chunk = (uint8_t*) mem;
+                cur_off = 0;
+                exl3_pin_chunks.push_back(cur_chunk);
+            }
+            L[(size_t) pjobs[take_n].il].exl3_pin[(size_t) pjobs[take_n].e] = cur_chunk + cur_off;
+            cur_off += sz;
+            total_pinned_b += sz;
+        }
+        pjobs.resize(take_n);
+        std::sort(pjobs.begin(), pjobs.end(), [&](const PinJob& a, const PinJob& b) {
+            const Layer &la = L[(size_t) a.il], &lb = L[(size_t) b.il];
+            if (la.region_file[(size_t) a.e] != lb.region_file[(size_t) b.e])
+                return la.region_file[(size_t) a.e] < lb.region_file[(size_t) b.e];
+            return la.region_off[(size_t) a.e] < lb.region_off[(size_t) b.e];
+        });
+        std::atomic<size_t> pi{0};
+        std::atomic<bool> pbad{false};
+        std::vector<std::thread> pth;
+        const int nth = std::min<int>(8, std::max<int>(1, (int) std::thread::hardware_concurrency()));
+        for (int t = 0; t < nth && !pjobs.empty(); ++t) {
+            pth.emplace_back([&] {
+                std::vector<uint8_t> reg;
+                for (size_t idx; (idx = pi.fetch_add(1)) < pjobs.size() && !pbad.load();) {
+                    const PinJob& pj = pjobs[idx];
+                    const Layer& l = L[(size_t) pj.il];
+                    const int e = pj.e;
+                    uint8_t* dst = l.exl3_pin[(size_t) e];
+                    const bool is_split = (e < (int) l.esplit.size() && l.esplit[(size_t) e]);
+                    if (!is_split) {
+                        const int fi = l.region_file[(size_t) e];
+                        if ((size_t) fi < pk.maps.size() && pk.maps[(size_t) fi].first != nullptr) {
+                            repack(l, e, pk.maps[(size_t) fi].first + l.region_off[(size_t) e], dst);
+                            os::advise(pk.fds[(size_t) fi], l.region_off[(size_t) e], l.region_bytes[(size_t) e], false);
+                            continue;
+                        }
+                    }
+                    reg.resize(l.region_bytes[(size_t) e]);
+                    const bool ok = is_split
+                                        ? read_split(l, e, reg.data())
+                                        : pk.read_at(l.region_file[(size_t) e], l.region_off[(size_t) e], reg.size(), reg.data());
+                    if (ok) {
+                        repack(l, e, reg.data(), dst);
+                        if (!is_split)
+                            os::advise(pk.fds[(size_t) l.region_file[(size_t) e]], l.region_off[(size_t) e],
+                                       l.region_bytes[(size_t) e], false);
+                    } else {
+                        pbad.store(true);
+                    }
+                }
+            });
+        }
+        for (auto& t : pth) t.join();
+        if (pbad.load()) {
+            for (Layer& l : L) l.exl3_pin.clear();
+            std::fprintf(stderr, "ds4: DS4_EXL3_RAM_PIN failed reading experts; falling back to file reads\n");
+        } else {
+            std::fprintf(stderr, "ds4: DS4_EXL3_RAM_PIN: pinned %zu offloaded EXL3 experts (%.1f GB, %zu chunks) in %.1f s\n",
+                         pjobs.size(), (double) total_pinned_b / 1e9, exl3_pin_chunks.size(), (now_ms() - tp0) / 1000.0);
+        }
     }
 };
 
