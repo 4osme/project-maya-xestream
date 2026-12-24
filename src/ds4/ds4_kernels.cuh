@@ -334,6 +334,18 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
                  int ckv_fmt = kKvFp4, int heads_per_block = 0, const AttnScratch* scr = nullptr,
                  const Finish* fin = nullptr, bool* fin_done = nullptr, const uint16_t* q16 = nullptr);
+namespace xe2 {
+#if defined(MAYA_USE_SYCL)
+bool sparse_attn_xmx_bf16(const float* q, const uint16_t* win, const uint8_t* ckv, int ckv_is_fp4,
+                          const int* sel, int sel_stride,
+                          int t0_base, int win_len, int R, int kcap, long long p0, long long lo,
+                          const float* sink, int heads, int T, float scale, float* out, cudaStream_t s);
+#else
+inline bool sparse_attn_xmx_bf16(const float*, const uint16_t*, const uint8_t*, int, const int*, int,
+                                 int, int, int, int, long long, long long, const float*, int, int, float,
+                                 float*, cudaStream_t) { return false; }
+#endif
+}
 /// Whether sparse_attn(kKvFp4, kAttnWmma) runs the RDNA WMMA kernel on the current device (accepts q16 and fused fin).
 bool sparse_attn_wmma_ready(int heads, int d);
 /// (fin, DS4_FIN_FOLD: the few-queries path's plain kernel applies finish(out vectors, fin) in the same launch and sets

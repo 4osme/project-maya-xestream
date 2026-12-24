@@ -8252,7 +8252,7 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         std::fprintf(stderr, "ds4 sparse_attn: head dim %d (rows %d) not covered\n", d, ckv_fmt);
         return;
     }
-    if (ckv_fmt == kKvBf16) {
+    if (a.gen != 0 && a.tree == 0 && (heads & 15) == 0 && T >= 16 && xe2::sparse_attn_xmx_bf16(q, win, (const uint8_t*) ckv, ckv_fmt == kKvFp4 ? 1 : 0, sel, sel_stride, a.t0, a.win, a.R, a.kcap, a.p0, a.lo, sink, heads, T, scale, out, s)) return; if (ckv_fmt == kKvBf16) {
         pdl_launch(sparse_attn_kernel<false>, dim3(heads, T), kThreads, 0, s, q, win, (const uint16_t*) ckv, sel, sel_stride, a,
                    sink, heads, d, scale, out, Finish());
         return;

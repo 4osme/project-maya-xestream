@@ -577,7 +577,7 @@ if(MAYA_ENABLE_SYCL)
   # (the kernel files the engine and its tests share)
   maya_glm_sycl_sources(_ds4_sycl_k ds4/ds4_kernels.cu ds4/ds4_gguf.cu ds4/ds4_iq.cu ds4/ds4_lt.cu
                         kernels/cuda/exl3.cu kernels/cuda/exl3_legacy.cu)
-  add_library(ds4_sycl_exl3_xe2 OBJECT EXCLUDE_FROM_ALL src/sycl/exl3_int8_xe2.cpp)
+  add_library(ds4_sycl_exl3_xe2 OBJECT EXCLUDE_FROM_ALL src/sycl/exl3_int8_xe2.cpp src/sycl/ds4_sparse_attn_xe2.cpp)
   target_link_libraries(ds4_sycl_exl3_xe2 PRIVATE maya_sycl_runtime)
   set_target_properties(ds4_sycl_exl3_xe2 PROPERTIES CXX_STANDARD 20)
   add_library(ds4_sycl_kern OBJECT EXCLUDE_FROM_ALL ${_ds4_sycl_k})
