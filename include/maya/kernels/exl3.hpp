@@ -30,6 +30,9 @@ namespace maya::kernels::exl3 {
 
 /// The weight type the engine's MvJob / WSlot carry for EXL3: their weight pointer is a (host) const Mat*.
 constexpr int kTypeEXL3 = 200;
+constexpr int kCbMul24 = 3;
+constexpr uint32_t kMul24Const = 0x00DCD12Du;
+constexpr float kMul24Scale = 4.0f * 887.0f / 131072.0f;
 
 /// One EXL3 matrix, or a column range of one (a view: trellis/svh advanced to its first column, ld the row stride).
 struct Mat {

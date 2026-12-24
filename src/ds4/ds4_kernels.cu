@@ -9,6 +9,7 @@
 #include "ds4_sm120a.cuh"
 #endif
 #include "ds4_numerics.cuh"
+#include "ds4_attn_split.cuh"
 #include "ds4_q6k.cuh"
 #include "ds4_pool.hpp"
 
@@ -8321,6 +8322,12 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
                                     scr, fin, fin_done, s)) {
             return;
         }
+#endif
+        if (attnsplit::try_sparse_attn_split(q, win, (const uint8_t*) ckv, sel, sel_stride, a, sink, heads, T, scale,
+                                             out, s)) {
+            return;
+        }
+#if defined(MAYA_DS4_HAS_SM120A) && !defined(MAYA_USE_HIP)
         if (!sm120a::unpack_sel_fp4((const uint8_t*) ckv, sel, sel_stride, a, T, scr->cap, scr->rows, s))
 #endif
         pdl_launch(unpack_sel_kernel, dim3(cdiv(sel_stride, kStage), T), kThreads, 0, s, (const uint8_t*) ckv, sel, sel_stride, a,

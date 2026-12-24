@@ -4405,14 +4405,20 @@ struct Model::Impl {
             err = pre + ": not an EXL3 matrix in the pack";
             return false;
         }
-        if (pk.get(pre + ".mul1") == nullptr) {
-            err = pre + ": only the mul1 codebook is covered";
+        const Tensor* mul1_t = pk.get(pre + ".mul1");
+        if (mul1_t == nullptr) {
+            err = pre + ": only the mul1/mul24 codebook is covered";
             return false;
+        }
+        int det_cb = 2;
+        if (mul1_t->bytes == 4) {
+            uint32_t mv = 0;
+            if (pk.read(*mul1_t, &mv) && mv == x3::kMul24Const) det_cb = x3::kCbMul24;
         }
         m.k = (int) tr->shape[0] * 16;
         m.n = (int) tr->shape[1] * 16;
         m.k2 = (int) tr->shape[2] / 8;
-        m.cb = 2;
+        m.cb = det_cb;
         m.ld = 0;
         if (np > 1) {
             const int whole = cols ? m.n : m.k;
@@ -5199,6 +5205,10 @@ struct Model::Impl {
                         m.n = n;
                         m.k2 = (int) tr->shape[2] / 8;
                         m.cb = 2;
+                        if (const Tensor* m1 = pk.get(E + parts[r] + ".mul1"); m1 != nullptr && m1->bytes == 4) {
+                            uint32_t mv = 0;
+                            if (pk.read(*m1, &mv) && mv == x3::kMul24Const) m.cb = x3::kCbMul24;
+                        }
                         m.ld = 0;
                         x3::reconstruct_rows(m, d_f16, false, d0.st);
                         uint16_t* dst16 = batch_f16.data() + ((size_t) bi * 3u + (size_t) r) * mat_elems;
@@ -5304,9 +5314,9 @@ struct Model::Impl {
                     err = E + parts[r] + ": not an EXL3 (mul1) matrix";
                     return false;
                 }
-                if (tr->shape[2] % 8 != 0 || !x3::k2_supported((int) tr->shape[2] / 8, 2)) {
+                if (tr->shape[2] % 8 != 0 || !x3::k2_supported((int) tr->shape[2] / 8, 3)) {
                     err = E + parts[r] + ": " + std::to_string(tr->shape[2]) +
-                          " int16 a tile - the kernels take K 1..8 and 1.5 / 2.5 / 3.5 (mul1)";
+                          " int16 a tile - the kernels take K 1..8 and 1.5 / 2.5 / 3.5 / 4.5 (mul1)";
                     return false;
                 }
                 sg.k2[r] = (int) tr->shape[2] / 8;
@@ -5384,6 +5394,10 @@ struct Model::Impl {
                 }
             }
             lay.cb = 2;
+            if (const Tensor* m1 = pk.get(P + "0." + parts[0] + ".mul1"); m1 != nullptr && m1->bytes == 4) {
+                uint32_t mv = 0;
+                if (pk.read(*m1, &mv) && mv == x3::kMul24Const) lay.cb = x3::kCbMul24;
+            }
             l.cblob[c] = off;
             bmax = std::max(bmax, off);
             if (l.n_cls > 1 && !x3::mixed_supported(lay)) {
@@ -7358,13 +7372,12 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: CPU lane's experts pinned in %.1f s\n", (now_ms() - tr) / 1000.0);
             if (file_experts) {   // in place: each device's staging for its ring, and its readers (DS4_READERS, 8)
                 size_t mr = 0;
-                for (const Layer& l : L)
-                    if (!l.mtp) {
+                for (const Layer& l : L) {
                         for (uint64_t r : l.region_bytes) mr = std::max<size_t>(mr, r);
                         if (l.lay.fmt == gg::kFmtMXFP4) {   // (a GGUF's: read as its blob)
                             mr = std::max(mr, l.blob);
                             for (int r = 0; r < 3; ++r) flow_part[r] = std::max(flow_part[r], mx_part_bytes(l, r));
-                        } else if (l.lay.fmt == fq::kFmtFITQ || flow_helper)   // FITQ or EXL3 helper: staged as its blob
+                        } else if (l.lay.fmt == 0 || l.lay.fmt == fq::kFmtFITQ || flow_helper)   // EXL3, FITQ or helper: staged as its blob
                             mr = std::max(mr, l.blob);
                     }
                 const char* nr = std::getenv("DS4_READERS");
@@ -8223,12 +8236,14 @@ struct Model::Impl {
             size_t stride = 0;
             for (const Layer& l : L)
                 for (int m = 0; m < l.nm; ++m)
-                    if (member(l, m).dev == (int) di && !l.mtp) {
-                        has_eg = has_eg || l.eg >= 0;
-                        has_first = has_first || l.il == 0;
+                    if (member(l, m).dev == (int) di) {
+                        if (!l.mtp) {
+                            has_eg = has_eg || l.eg >= 0;
+                            has_first = has_first || l.il == 0;
+                            lend = lend && l.nm == 1 && (l.lay.fmt == gg::kFmtMXFP4 ? borrow_on : ((l.lay.fmt == 0 || l.lay.fmt == fq::kFmtFITQ) && x3l && l.n_cls == 1));
+                            x3 = x3 || l.lay.fmt == 0 || l.lay.fmt == fq::kFmtFITQ;
+                        }
                         stride = std::max(stride, align256(unit(member(l, m))));
-                        lend = lend && l.nm == 1 && (l.lay.fmt == gg::kFmtMXFP4 ? borrow_on : ((l.lay.fmt == 0 || l.lay.fmt == fq::kFmtFITQ) && x3l && l.n_cls == 1));
-                        x3 = x3 || l.lay.fmt == 0 || l.lay.fmt == fq::kFmtFITQ;
                     }
             c.has_eg = has_eg, c.has_first = has_first;
             c.tp_lend = tp_ok[di] && stride > 0;   // (DS4_TP_BORROW: lend is false here - its layers are a group's)
@@ -8643,6 +8658,7 @@ struct Model::Impl {
             p.k = h.k[r];
             p.n = h.n[r];
             p.k2 = L0.lay.k2[r];
+            p.cb = L0.lay.cb;
             return p;
         };
         struct ThreadScratch {
@@ -9023,11 +9039,25 @@ struct Model::Impl {
     // h16[lr0 + r] = FP16 clamped SwiGLU of the expert's gate and up over x16[row_tok[row + r]], r < n
     bool fat_gate_up(Chunk& c, const x3::SetArgs& sa, const uint8_t* blob, int row, int n, int a, int D, int FF,
                      cudaStream_t s, std::string& err) {
-        const int tg = gg::expert_type(sa.lay, 0);
-        if (!gg::iq::f16_rows(tg, blob + sa.lay.trellis[0], D, FF, c.fat_w, D, s) ||
-            !gg::iq::f16_rows(tg, blob + sa.lay.trellis[1], D, FF, c.fat_w + (size_t) FF * D, D, s)) {
-            err = "the busy experts' path: gate / up not decoded";
-            return false;
+        if (sa.lay.fmt == 0) {
+            x3::Mat mg{}, mu{};
+            mg.trellis = reinterpret_cast<const uint32_t*>(blob + sa.lay.trellis[0]);
+            mg.suh = reinterpret_cast<const uint16_t*>(blob + sa.lay.suh[0]);
+            mg.svh = reinterpret_cast<const uint16_t*>(blob + sa.lay.svh[0]);
+            mg.k = D; mg.n = FF; mg.k2 = sa.lay.k2[0]; mg.cb = sa.lay.cb; mg.ld = FF >> 4;
+            mu.trellis = reinterpret_cast<const uint32_t*>(blob + sa.lay.trellis[1]);
+            mu.suh = reinterpret_cast<const uint16_t*>(blob + sa.lay.suh[1]);
+            mu.svh = reinterpret_cast<const uint16_t*>(blob + sa.lay.svh[1]);
+            mu.k = D; mu.n = FF; mu.k2 = sa.lay.k2[1]; mu.cb = sa.lay.cb; mu.ld = FF >> 4;
+            x3::reconstruct_rows(mg, c.fat_w, false, s);
+            x3::reconstruct_rows(mu, c.fat_w + (size_t) FF * D, false, s);
+        } else {
+            const int tg = gg::expert_type(sa.lay, 0);
+            if (!gg::iq::f16_rows(tg, blob + sa.lay.trellis[0], D, FF, c.fat_w, D, s) ||
+                !gg::iq::f16_rows(tg, blob + sa.lay.trellis[1], D, FF, c.fat_w + (size_t) FF * D, D, s)) {
+                err = "the busy experts' path: gate / up not decoded";
+                return false;
+            }
         }
         const float one = 1.0f, zero = 0.0f;
         for (int p0 = 0; p0 < n; p0 += c.fat_r) {
@@ -9046,9 +9076,18 @@ struct Model::Impl {
     // y[lr0 + r] = down(h16[lr0 + r]), r < n
     bool fat_down(Chunk& c, const x3::SetArgs& sa, const uint8_t* blob, int lr0, int n, int D, int FF, cudaStream_t s,
                   std::string& err) {
-        if (!gg::iq::f16_rows(gg::expert_type(sa.lay, 2), blob + sa.lay.trellis[2], FF, D, c.fat_w, FF, s)) {
-            err = "the busy experts' path: down not decoded";
-            return false;
+        if (sa.lay.fmt == 0) {
+            x3::Mat md{};
+            md.trellis = reinterpret_cast<const uint32_t*>(blob + sa.lay.trellis[2]);
+            md.suh = reinterpret_cast<const uint16_t*>(blob + sa.lay.suh[2]);
+            md.svh = reinterpret_cast<const uint16_t*>(blob + sa.lay.svh[2]);
+            md.k = FF; md.n = D; md.k2 = sa.lay.k2[2]; md.cb = sa.lay.cb; md.ld = D >> 4;
+            x3::reconstruct_rows(md, c.fat_w, false, s);
+        } else {
+            if (!gg::iq::f16_rows(gg::expert_type(sa.lay, 2), blob + sa.lay.trellis[2], FF, D, c.fat_w, FF, s)) {
+                err = "the busy experts' path: down not decoded";
+                return false;
+            }
         }
         const float one = 1.0f, zero = 0.0f;
         if (cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, n, FF, &one, c.fat_w, CUDA_R_16F, FF,
@@ -10450,8 +10489,10 @@ struct Model::Impl {
                 std::vector<int> fat;
                 const bool ringed = wbase >= c.ring && wbase < c.ring + (size_t) c.ring_n * c.ring_stride;
                 // (low-bit experts only, both roles: the MXFP4 tiles take every row of a set)
-                if (sa.lay.fmt == gg::kFmtMXFP4 && gg::expert_type(sa.lay, 0) != gg::kTypeMXFP4 &&
-                    gg::expert_type(sa.lay, 2) != gg::kTypeMXFP4 && sa.mix.n == 0 && (!ringed || chunk_par()) &&
+                const bool exl3_fat_ok = sa.lay.fmt == 0 && sa.lay.cb == 3 && !use_fused && sa.mix.n == 0;
+                if (((sa.lay.fmt == gg::kFmtMXFP4 && gg::expert_type(sa.lay, 0) != gg::kTypeMXFP4 &&
+                      gg::expert_type(sa.lay, 2) != gg::kTypeMXFP4 && sa.mix.n == 0 && (!ringed || chunk_par())) ||
+                     exl3_fat_ok) &&
                     fat_ready(d, c, D, FF)) {
                     int rest = 0;
                     for (int i = i0; i < j; ++i) {
@@ -10512,8 +10553,16 @@ struct Model::Impl {
                     x3::set_down(sa, h16_buf, FF, acc_out, D, d.st);
                     did_fused = true;
                 } else {
-                    x3::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st);
-                    x3::set_down(sa, c.h16, FF, c.y, D, d.st);
+                    if (sa.max_rows > 0) x3::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st);
+                    for (const int i : fat)
+                        if (!fat_gate_up(c, sa, sa.wbase + (size_t) (i - i0) * stride, b[i], b[i + 1] - b[i], a, D, FF,
+                                         d.st, err))
+                            return false;
+                    if (sa.max_rows > 0) x3::set_down(sa, c.h16, FF, c.y, D, d.st);
+                    for (const int i : fat)
+                        if (!fat_down(c, sa, sa.wbase + (size_t) (i - i0) * stride, b[i] - a, b[i + 1] - b[i], D, FF,
+                                      d.st, err))
+                            return false;
                 }
                 if (dump_y != nullptr && (dump_y_layer < 0 || l.il == dump_y_layer)) {
                     std::vector<int> bb(b + i0, b + j + 1);
@@ -10811,7 +10860,7 @@ struct Model::Impl {
             m.k = r < 2 ? g.dim : g.ff;
             m.n = r < 2 ? g.ff : g.dim;
             m.k2 = lay.k2[r];
-            m.cb = 2;
+            m.cb = lay.cb;
             m.ld = 0;
         }
     }
@@ -16856,6 +16905,7 @@ struct Model::Impl {
             p.k = r < 2 ? E : FH;
             p.n = r < 2 ? FH : E;
             p.k2 = l.lay.k2[r];
+            p.cb = l.lay.cb;
             return p;
         };
         auto xh = [&](int X, int sl, int r) { return c_xh.data() + ((size_t) (X * kSlots + sl) * 2 + r) * E; };
@@ -17298,6 +17348,7 @@ struct Model::Impl {
             p.k = h.k[r];
             p.n = h.n[r];
             p.k2 = l.lay.k2[r];
+            p.cb = l.lay.cb;
             return p;
         };
         auto nodes = [&](int n, const std::function<void(int)>* f, int ph) { run_nodes(n, f, ph); };
@@ -22392,9 +22443,13 @@ struct Model::Impl {
     }
     // a layer the PCIe lane can serve: a trunk layer of one GPU, a GGUF's experts, whose decode picks fit the slots
     static bool lane_layer_ok(const Layer& l) {
-        return !l.mtp && l.nm == 1 && l.lay.fmt == gg::kFmtMXFP4 && l.k_exp > 0 && l.k_exp <= kPicks && l.blob > 0;
+        return !l.mtp && l.nm == 1 && (l.lay.fmt == gg::kFmtMXFP4 || (l.lay.fmt == 0 && l.n_cls <= 1)) &&
+               l.k_exp > 0 && l.k_exp <= kPicks && l.blob > 0;
     }
     std::string lane_fmt(const Layer& l) const {
+        if (l.lay.fmt == 0)
+            return "EXL3-" + std::to_string(l.lay.k2[0]) + "/" + std::to_string(l.lay.k2[1]) + "/" +
+                   std::to_string(l.lay.k2[2]) + " " + std::to_string(l.blob) + " B";
         return std::string(gg::type_name(gg::expert_type(l.lay, 0))) + "/" + gg::type_name(gg::expert_type(l.lay, 1)) +
                "/" + gg::type_name(gg::expert_type(l.lay, 2)) + " " + std::to_string(l.blob) + " B";
     }
@@ -22433,7 +22488,7 @@ struct Model::Impl {
     // 32 GB card's experts).  Not where every expert of its layers fits in VRAM (no CPU lane), nor where the times file
     // says this GPU's split never streams (its start costs no VRAM then).
     bool lane_alloc(std::string& err) {
-        if (!pk.gguf || lane_env_off() || o.repeatable || !moe_token_path || sync_decode) return true;
+        if (lane_env_off() || o.repeatable || !moe_token_path || sync_decode) return true;
         ln_file = lane_file();
         if (const char* v = std::getenv("DS4_STREAM_FORCE")) ln_force = v;
         ln_zc_all = std::getenv("DS4_STREAM_ZC_ALL") != nullptr && std::atoi(std::getenv("DS4_STREAM_ZC_ALL")) != 0;
@@ -22503,19 +22558,37 @@ struct Model::Impl {
         const bool held = zc || (!l.ram.empty() && l.ram[(size_t) e] >= 0);
         // (the RAM store's copy when it holds one: pinned while it is copied, nothing read from the files)
         const int ss = !held && store_reads(l, e) ? store->acquire(l.il, e) : -1;
-        bool ok = !held || zc || read_mx(l, e, stg);
-        for (int r = 0; r < 3; ++r) {
-            if (ok && !held && ss >= 0)
-                std::memcpy(stg + l.lay.trellis[r], store->mat_of(ss, r), mx_part_bytes(l, r));
-            else if (ok && !held)
-                ok = pk.read_at(l.mx_file[r], l.mx_off[r] + (uint64_t) e * l.mx_stride[r], mx_part_bytes(l, r),
-                                stg + l.lay.trellis[r]);
+        if (l.lay.fmt == 0) {
+            bool ok = true;
+            if (!zc) {
+                thread_local std::vector<uint8_t> reg_buf;
+                reg_buf.resize(l.region_bytes[(size_t) e]);
+                ok = (e < (int) l.esplit.size() && l.esplit[(size_t) e])
+                         ? read_split(l, e, reg_buf.data())
+                         : pk.read_at(l.region_file[(size_t) e], l.region_off[(size_t) e], reg_buf.size(), reg_buf.data());
+                if (ok) repack(l, e, reg_buf.data(), stg);
+            }
             if (!ok && *(volatile unsigned*) &J.pull->bad[i] == 0u) {
                 J.bad.fetch_or(1u << i);
                 *(volatile unsigned*) &J.pull->bad[i] = 1u;
             }
             std::atomic_thread_fence(std::memory_order_release);
-            *(volatile unsigned*) &J.pull->ready[i][r] = J.seq;
+            for (int r = 0; r < 3; ++r) *(volatile unsigned*) &J.pull->ready[i][r] = J.seq;
+        } else {
+            bool ok = !held || zc || read_mx(l, e, stg);
+            for (int r = 0; r < 3; ++r) {
+                if (ok && !held && ss >= 0)
+                    std::memcpy(stg + l.lay.trellis[r], store->mat_of(ss, r), mx_part_bytes(l, r));
+                else if (ok && !held)
+                    ok = pk.read_at(l.mx_file[r], l.mx_off[r] + (uint64_t) e * l.mx_stride[r], mx_part_bytes(l, r),
+                                    stg + l.lay.trellis[r]);
+                if (!ok && *(volatile unsigned*) &J.pull->bad[i] == 0u) {
+                    J.bad.fetch_or(1u << i);
+                    *(volatile unsigned*) &J.pull->bad[i] = 1u;
+                }
+                std::atomic_thread_fence(std::memory_order_release);
+                *(volatile unsigned*) &J.pull->ready[i][r] = J.seq;
+            }
         }
         if (ss >= 0) store->unpin(ss);
         if (J.left.fetch_sub(1, std::memory_order_acq_rel) != 1 || ln_no_done.load()) return;
@@ -22549,6 +22622,13 @@ struct Model::Impl {
     }
     pcie::Mats lane_mats(const Layer& l) const {   // the layer's matrices in its blob
         pcie::Mats m;
+        if (l.lay.fmt == 0) {
+            m.off[0] = 0;
+            m.bytes[0] = l.blob;
+            m.off[1] = m.bytes[1] = 0;
+            m.off[2] = m.bytes[2] = 0;
+            return m;
+        }
         for (int r = 0; r < 3; ++r) {
             m.off[r] = l.lay.trellis[r];
             m.bytes[r] = mx_part_bytes(l, r);
@@ -22629,6 +22709,10 @@ struct Model::Impl {
     bool lane_warm(const Layer& l, int e) const {
         if (!l.ram.empty() && l.ram[(size_t) e] >= 0) return true;
         if (store && store->has(l.il, e)) return true;
+        if (l.lay.fmt == 0) {
+            const uint8_t* p = file_part(l, e);
+            return p != nullptr && os::resident_sampled(p, l.region_bytes[(size_t) e], 2);
+        }
         return os::resident_sampled(mx_mat(l, e, 0), mx_part_bytes(l, 0), 1) &&
                os::resident_sampled(mx_mat(l, e, 2), mx_part_bytes(l, 2), 1);
     }
@@ -23146,8 +23230,13 @@ struct Model::Impl {
         std::vector<double> t;
         for (int k = 0; k < 12; ++k) {
             cudaEventRecord(e0, d.st);
-            gg::moe_gate_up(ma, b.x, b.h, d.st);
-            gg::moe_down(ma, b.h, b.sh, b.out, d.st);
+            if (l.lay.fmt == 0) {
+                x3::moe_gate_up(ma, b.x, b.h, d.st);
+                x3::moe_down(ma, b.h, b.sh, b.out, d.st);
+            } else {
+                gg::moe_gate_up(ma, b.x, b.h, d.st);
+                gg::moe_down(ma, b.h, b.sh, b.out, d.st);
+            }
             cudaEventRecord(e1, d.st);
             cudaEventSynchronize(e1);
             float ms = 0.0f;
@@ -23205,7 +23294,10 @@ struct Model::Impl {
                 if (l.slot[(size_t) e] < 0 && (l.ram.empty() || l.ram[(size_t) e] < 0) && !lane_warm(l, e)) cold = e;
             if (cold >= 0) {
                 const double a = now_ms();
-                if (read_mx_file(l, cold, ln_host)) k.disk = now_ms() - a;
+                const bool ok_cold = l.lay.fmt == 0
+                    ? pk.read_at(l.region_file[(size_t) cold], l.region_off[(size_t) cold], l.region_bytes[(size_t) cold], ln_host)
+                    : read_mx_file(l, cold, ln_host);
+                if (ok_cold) k.disk = now_ms() - a;
             }
             if (!(k.disk > 0)) k.disk = 1000.0 * (double) l.blob / 2e9;
         }
@@ -23301,8 +23393,14 @@ struct Model::Impl {
                     if (want) ex.push_back(e);
                 }
             if (ex.empty()) continue;
-            if (!(store && store->covers(l.il)))
-                for (int e : ex) read_mx(l, e, ln_host);   // (their pages in RAM)
+            if (!(store && store->covers(l.il))) {
+                if (l.lay.fmt == 0) {
+                    for (int e : ex)
+                        pk.read_at(l.region_file[(size_t) e], l.region_off[(size_t) e], l.region_bytes[(size_t) e], ln_host);
+                } else {
+                    for (int e : ex) read_mx(l, e, ln_host);   // (their pages in RAM)
+                }
+            }
             LaneGpu b;
             Dev& d = devs[(size_t) C.dev];
             size_t tmp_b = 0;   // (freed below: not the device's scratch)
@@ -32784,6 +32882,8 @@ struct Model::Impl {
             }
             if (!tap(devs[(size_t) l.dev], il, T, err)) return false;
             if (!layer(l, 0, p0, T, wplan, err)) return false;
+            static const bool trace_layer = std::getenv("DS4_TRACE_LAYER") != nullptr && std::atoi(std::getenv("DS4_TRACE_LAYER")) != 0;
+            if (trace_layer) { CK(cudaStreamSynchronize(devs[(size_t) l.dev].st)); std::fprintf(stderr, "ds4: trace L%d T=%d p0=%lld ok\n", il, T, (long long) p0); std::fflush(stderr); }
             if (dump_h != nullptr) {   // DS4_DUMP_H: every layer's residual stream, for tools/ds4/compare.py --layers
                 Dev& dd = devs[(size_t) l.dev];
                 std::vector<float> hv((size_t) T * H * D);
@@ -35148,7 +35248,8 @@ struct Model::Impl {
             const bool rh_late_tok = rh_mir() && lead && rh_late_on() && rh_direct_on(l);
             const bool hd_tok = lead && helper_direct_on(l);
             if (T == 1 && moe_token_path && !rh_late_tok && !hd_tok) {
-                const int lc = lead && nm == 1 && lay.fmt == gg::kFmtMXFP4 ? lane_class(l.il) : -1;
+                const int lc = lead && nm == 1 && (lay.fmt == gg::kFmtMXFP4 || (lay.fmt == 0 && l.n_cls <= 1))
+                                   ? lane_class(l.il) : -1;
                 const bool zc_nowait = lc >= 0 && ln_zc_nowait && zc_layer_full(l);
                 if (zc_nowait && !zc_nowait_seen.exchange(true))
                     std::fprintf(stderr, "ds4: PCIe lane: layer %d has every non-VRAM expert pinned - no CPU response wait\n",
@@ -35198,7 +35299,8 @@ struct Model::Impl {
                                        d.plan_ptr, LD.plan2, l.k_exp, LD.blocks, s);
                     x3::MoeArgs m2 = ma;
                     m2.plan_ptr = LD.plan2;
-                    gg::moe_gate_up(m2, d.x, d.xg, s);
+                    if (mx) gg::moe_gate_up(m2, d.x, d.xg, s);
+                    else x3::moe_gate_up(m2, d.x, d.xg, s);
                 }
                 const bool rhd = rh_mir() && lead && rh_direct_on(l);
                 static const bool t1_ol_on = [] {
@@ -35240,7 +35342,9 @@ struct Model::Impl {
             } else {   // each distinct expert read once for the window's tokens
                 // the PCIe lane (a layer that streams, ln_win): the window's experts the host streams pulled into this
                 // GPU's slots, their entries into the plan - the grouping below takes them as VRAM ones
-                const int lc = ln_win && T <= kWin && lead && nm == 1 && lay.fmt == gg::kFmtMXFP4 ? lane_win_class(l.il) : -1;
+                const int lc = ln_win && T <= kWin && lead && nm == 1 &&
+                                       (lay.fmt == gg::kFmtMXFP4 || (lay.fmt == 0 && l.n_cls <= 1))
+                                   ? lane_win_class(l.il) : -1;
                 if (lc >= 0) {
                     const LaneDev& LD = ln_dev[(size_t) l.dev];
                     pcie::stream_fetch_win(ln_pull + slot, sq, LD.dflag, LD.vram, LD.stride, lane_mats(l), !LD.direct,
@@ -35478,6 +35582,21 @@ struct Model::Impl {
             }
         }
         int nslots = 0;
+        static const bool sync_pcie_on =
+            std::getenv("DS4_SYNC_PCIE") != nullptr && std::atoi(std::getenv("DS4_SYNC_PCIE")) != 0;
+        Chunk* const pc = sync_pcie_on && l.lay.fmt == 0 && l.n_cls <= 1 && (size_t) l.dev < chunks.size()
+                              ? chunks[(size_t) l.dev].get() : nullptr;
+        const bool use_pcie = pc != nullptr && pc->ring != nullptr && pc->stage != nullptr && pc->ring_n > 0 &&
+                              pc->ring_stride >= l.blob && pc->stage_stride >= l.blob;
+        static bool logged_pcie = false;
+        if (sync_pcie_on && !logged_pcie) {
+            logged_pcie = true;
+            std::fprintf(stderr, "ds4: DS4_SYNC_PCIE use=%d fmt=%d n_cls=%d ring=%d stage=%d ring_n=%d rstride=%zu sstride=%zu blob=%zu\n",
+                         (int) use_pcie, l.lay.fmt, l.n_cls, pc && pc->ring ? 1 : 0, pc && pc->stage ? 1 : 0,
+                         pc ? pc->ring_n : 0, pc ? pc->ring_stride : 0, pc ? pc->stage_stride : 0, l.blob);
+        }
+        int sex[kWin * kPicks], srow0[kWin * kPicks], sn[kWin * kPicks];
+        int nsex = 0;
         for (int e = 0; e < l.n_exp; ++e) {
             const auto& pe = per[(size_t) e];
             if (pe.empty()) continue;
@@ -35494,6 +35613,19 @@ struct Model::Impl {
                     ++nrows;
                 }
                 ++nvex;
+            } else if (use_pcie) {
+                sex[nsex] = e;
+                srow0[nsex] = nrows;
+                sn[nsex] = (int) pe.size();
+                for (const auto& tp : pe) {
+                    ga.src[nrows] = tp.first;
+                    const int t = tp.first;
+                    cm.row[t][cm.n[t]] = nrows;
+                    cm.w[t][cm.n[t]] = h_w[t * kPicks + tp.second];
+                    ++cm.n[t];
+                    ++nrows;
+                }
+                ++nsex;
             } else {
                 for (size_t a = 0; a < pe.size(); a += kc::kExl3CpuMaxN) {
                     Ent en;
@@ -35516,19 +35648,195 @@ struct Model::Impl {
         if (nrows > 0) {
             gather_rows(d.x, ga, nrows, D, d.xe, s);
             x3::MvJob j[2 * kWin * kPicks];
-            int nj = 0;
-            for (int i = 0; i < nvex; ++i) {
-                const auto& vm = l.vm[(size_t) vex[i]];
-                j[nj++] = job(vm[0], d.xe + (size_t) vrow0[i] * D, d.xg + (size_t) vrow0[i] * g.ff, vn[i], D, g.ff);
-                j[nj++] = job(vm[1], d.xe + (size_t) vrow0[i] * D, d.xu + (size_t) vrow0[i] * g.ff, vn[i], D, g.ff);
+            if (nvex > 0) {
+                int nj = 0;
+                for (int i = 0; i < nvex; ++i) {
+                    const auto& vm = l.vm[(size_t) vex[i]];
+                    j[nj++] = job(vm[0], d.xe + (size_t) vrow0[i] * D, d.xg + (size_t) vrow0[i] * g.ff, vn[i], D, g.ff);
+                    j[nj++] = job(vm[1], d.xe + (size_t) vrow0[i] * D, d.xu + (size_t) vrow0[i] * g.ff, vn[i], D, g.ff);
+                }
+                if (!mv_n(d, j, nj, err)) return false;
             }
-            if (!mv_n(d, j, nj, err)) return false;
-            swiglu(d.xg, d.xu, nrows * g.ff, g.lim, d.xhh, s);
-            nj = 0;
-            for (int i = 0; i < nvex; ++i)
-                j[nj++] = job(l.vm[(size_t) vex[i]][2], d.xhh + (size_t) vrow0[i] * g.ff, d.ed + (size_t) vrow0[i] * D,
-                              vn[i], g.ff, D);
-            if (!mv_n(d, j, nj, err)) return false;
+            if (nsex > 0) {
+                struct SyncRing {
+                    enum { kMax = 64 };
+                    cudaEvent_t ev[kMax]{};
+                    bool busy[kMax]{};
+                    int head = 0;
+                    bool init = false;
+                };
+                static SyncRing srs;
+                const int cap = std::min({pc->ring_n, pc->S > 0 ? pc->S : pc->ring_n, (int) SyncRing::kMax});
+                if (!srs.init) {
+                    for (int i = 0; i < SyncRing::kMax; ++i) CK(cudaEventCreateWithFlags(&srs.ev[i], cudaEventDisableTiming));
+                    srs.init = true;
+                }
+                if (nsex <= cap) {
+                    int slots[SyncRing::kMax];
+                    for (int bi = 0; bi < nsex; ++bi) {
+                        const int sl = (srs.head + bi) % cap;
+                        slots[bi] = sl;
+                        if (srs.busy[sl]) {
+                            CK(cudaEventSynchronize(srs.ev[sl]));
+                            srs.busy[sl] = false;
+                        }
+                    }
+                    srs.head = (srs.head + nsex) % cap;
+                    std::atomic<bool> rok{true};
+                    std::function<void(int)> do_read = [&](int bi) {
+                        const int e = sex[bi];
+                        uint8_t* dst = pc->stage + (size_t) slots[bi] * pc->stage_stride;
+                        thread_local std::vector<uint8_t> reg;
+                        reg.resize(l.region_bytes[(size_t) e]);
+                        const bool ok = (e < (int) l.esplit.size() && l.esplit[(size_t) e])
+                                            ? read_split(l, e, reg.data())
+                                            : pk.read_at(l.region_file[(size_t) e], l.region_off[(size_t) e], reg.size(), reg.data());
+                        if (ok) repack(l, e, reg.data(), dst);
+                        else rok.store(false, std::memory_order_relaxed);
+                    };
+                    if (pc->readers && nsex > 1) {
+                        pc->readers->start(nsex, do_read);
+                        pc->readers->wait();
+                    } else {
+                        for (int bi = 0; bi < nsex; ++bi) do_read(bi);
+                    }
+                    if (!rok.load()) {
+                        err = "DS4_SYNC_PCIE: failed reading streamed EXL3 expert";
+                        return false;
+                    }
+                    for (int bi = 0; bi < nsex; ++bi)
+                        CK(cudaMemcpyAsync(pc->ring + (size_t) slots[bi] * pc->ring_stride,
+                                           pc->stage + (size_t) slots[bi] * pc->stage_stride,
+                                           l.blob, cudaMemcpyHostToDevice, s));
+                    std::array<x3::Mat, 3> sm[SyncRing::kMax];
+                    int nj = 0;
+                    for (int bi = 0; bi < nsex; ++bi) {
+                        const uint8_t* b = pc->ring + (size_t) slots[bi] * pc->ring_stride;
+                        for (int r = 0; r < 3; ++r) {
+                            x3::Mat& m = sm[bi][(size_t) r];
+                            m = x3::Mat{};
+                            m.trellis = (const uint32_t*) (b + l.lay.trellis[r]);
+                            m.suh = (const uint16_t*) (b + l.lay.suh[r]);
+                            m.svh = (const uint16_t*) (b + l.lay.svh[r]);
+                            m.k = r < 2 ? g.dim : g.ff;
+                            m.n = r < 2 ? g.ff : g.dim;
+                            m.k2 = l.lay.k2[r];
+                            m.cb = l.lay.cb;
+                            m.ld = 0;
+                        }
+                        j[nj++] = job(sm[bi][0], d.xe + (size_t) srow0[bi] * D, d.xg + (size_t) srow0[bi] * g.ff, sn[bi], D, g.ff);
+                        j[nj++] = job(sm[bi][1], d.xe + (size_t) srow0[bi] * D, d.xu + (size_t) srow0[bi] * g.ff, sn[bi], D, g.ff);
+                    }
+                    if (!mv_n(d, j, nj, err)) return false;
+                    swiglu(d.xg, d.xu, nrows * g.ff, g.lim, d.xhh, s);
+                    nj = 0;
+                    for (int i = 0; i < nvex; ++i)
+                        j[nj++] = job(l.vm[(size_t) vex[i]][2], d.xhh + (size_t) vrow0[i] * g.ff, d.ed + (size_t) vrow0[i] * D,
+                                      vn[i], g.ff, D);
+                    for (int bi = 0; bi < nsex; ++bi)
+                        j[nj++] = job(sm[bi][2], d.xhh + (size_t) srow0[bi] * g.ff, d.ed + (size_t) srow0[bi] * D, sn[bi], g.ff, D);
+                    if (!mv_n(d, j, nj, err)) return false;
+                    for (int bi = 0; bi < nsex; ++bi) {
+                        CK(cudaEventRecord(srs.ev[slots[bi]], s));
+                        srs.busy[slots[bi]] = true;
+                    }
+                    st.stream_experts += nsex;
+                } else {
+                    for (int base = 0; base < nsex; base += cap) {
+                        const int nb = std::min(cap, nsex - base);
+                        int slots[SyncRing::kMax];
+                        for (int bi = 0; bi < nb; ++bi) {
+                            const int sl = (srs.head + bi) % cap;
+                            slots[bi] = sl;
+                            if (srs.busy[sl]) {
+                                CK(cudaEventSynchronize(srs.ev[sl]));
+                                srs.busy[sl] = false;
+                            }
+                        }
+                        srs.head = (srs.head + nb) % cap;
+                        std::atomic<bool> rok{true};
+                        std::function<void(int)> do_read = [&](int bi) {
+                            const int e = sex[base + bi];
+                            uint8_t* dst = pc->stage + (size_t) slots[bi] * pc->stage_stride;
+                            thread_local std::vector<uint8_t> reg;
+                            reg.resize(l.region_bytes[(size_t) e]);
+                            const bool ok = (e < (int) l.esplit.size() && l.esplit[(size_t) e])
+                                                ? read_split(l, e, reg.data())
+                                                : pk.read_at(l.region_file[(size_t) e], l.region_off[(size_t) e], reg.size(), reg.data());
+                            if (ok) repack(l, e, reg.data(), dst);
+                            else rok.store(false, std::memory_order_relaxed);
+                        };
+                        if (pc->readers && nb > 1) {
+                            pc->readers->start(nb, do_read);
+                            pc->readers->wait();
+                        } else {
+                            for (int bi = 0; bi < nb; ++bi) do_read(bi);
+                        }
+                        if (!rok.load()) {
+                            err = "DS4_SYNC_PCIE: failed reading streamed EXL3 expert";
+                            return false;
+                        }
+                        for (int bi = 0; bi < nb; ++bi)
+                            CK(cudaMemcpyAsync(pc->ring + (size_t) slots[bi] * pc->ring_stride,
+                                               pc->stage + (size_t) slots[bi] * pc->stage_stride,
+                                               l.blob, cudaMemcpyHostToDevice, s));
+                        std::array<x3::Mat, 3> sm[SyncRing::kMax];
+                        int nj = 0;
+                        for (int bi = 0; bi < nb; ++bi) {
+                            const uint8_t* b = pc->ring + (size_t) slots[bi] * pc->ring_stride;
+                            for (int r = 0; r < 3; ++r) {
+                                x3::Mat& m = sm[bi][(size_t) r];
+                                m = x3::Mat{};
+                                m.trellis = (const uint32_t*) (b + l.lay.trellis[r]);
+                                m.suh = (const uint16_t*) (b + l.lay.suh[r]);
+                                m.svh = (const uint16_t*) (b + l.lay.svh[r]);
+                                m.k = r < 2 ? g.dim : g.ff;
+                                m.n = r < 2 ? g.ff : g.dim;
+                                m.k2 = l.lay.k2[r];
+                                m.cb = l.lay.cb;
+                                m.ld = 0;
+                            }
+                            const int idx = base + bi;
+                            j[nj++] = job(sm[bi][0], d.xe + (size_t) srow0[idx] * D, d.xg + (size_t) srow0[idx] * g.ff, sn[idx], D, g.ff);
+                            j[nj++] = job(sm[bi][1], d.xe + (size_t) srow0[idx] * D, d.xu + (size_t) srow0[idx] * g.ff, sn[idx], D, g.ff);
+                        }
+                        if (!mv_n(d, j, nj, err)) return false;
+                        for (int bi = 0; bi < nb; ++bi) {
+                            const int idx = base + bi;
+                            swiglu(d.xg + (size_t) srow0[idx] * g.ff, d.xu + (size_t) srow0[idx] * g.ff,
+                                   sn[idx] * g.ff, g.lim, d.xhh + (size_t) srow0[idx] * g.ff, s);
+                        }
+                        nj = 0;
+                        for (int bi = 0; bi < nb; ++bi) {
+                            const int idx = base + bi;
+                            j[nj++] = job(sm[bi][2], d.xhh + (size_t) srow0[idx] * g.ff, d.ed + (size_t) srow0[idx] * D, sn[idx], g.ff, D);
+                        }
+                        if (!mv_n(d, j, nj, err)) return false;
+                        for (int bi = 0; bi < nb; ++bi) {
+                            CK(cudaEventRecord(srs.ev[slots[bi]], s));
+                            srs.busy[slots[bi]] = true;
+                        }
+                    }
+                    st.stream_experts += nsex;
+                    if (nvex > 0) {
+                        for (int i = 0; i < nvex; ++i)
+                            swiglu(d.xg + (size_t) vrow0[i] * g.ff, d.xu + (size_t) vrow0[i] * g.ff,
+                                   vn[i] * g.ff, g.lim, d.xhh + (size_t) vrow0[i] * g.ff, s);
+                        int nj = 0;
+                        for (int i = 0; i < nvex; ++i)
+                            j[nj++] = job(l.vm[(size_t) vex[i]][2], d.xhh + (size_t) vrow0[i] * g.ff, d.ed + (size_t) vrow0[i] * D,
+                                          vn[i], g.ff, D);
+                        if (!mv_n(d, j, nj, err)) return false;
+                    }
+                }
+            } else if (nvex > 0) {
+                swiglu(d.xg, d.xu, nrows * g.ff, g.lim, d.xhh, s);
+                int nj = 0;
+                for (int i = 0; i < nvex; ++i)
+                    j[nj++] = job(l.vm[(size_t) vex[i]][2], d.xhh + (size_t) vrow0[i] * g.ff, d.ed + (size_t) vrow0[i] * D,
+                                  vn[i], g.ff, D);
+                if (!mv_n(d, j, nj, err)) return false;
+            }
         }
         if (!ents.empty()) {
             const double tc = now_ms();

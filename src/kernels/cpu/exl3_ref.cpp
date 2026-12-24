@@ -11,6 +11,13 @@ namespace maya::kernels::cpu {
 float exl3_decode(uint32_t state, int cb) {
     using maya::kernels::f16_from_f32;
     using maya::kernels::f32_from_f16;
+    if (cb == 3) {
+        // mul24 (EXL3-INT8): x = state * 0x00DCD12D, B = bytesum(x), q = (B - 509) >> 2, w = q * (4 * 887 / 131072)
+        const uint32_t x = state * 0x00DCD12Du;
+        const int32_t b = (int32_t) ((x & 0xffu) + ((x >> 8) & 0xffu) + ((x >> 16) & 0xffu) + (x >> 24));
+        const int32_t q = (b - 509) >> 2;
+        return (float) q * (4.0f * 887.0f / 131072.0f);
+    }
     if (cb == 2) {
         // fp16(1024 + byte sum) * fp16(0x1eee) + fp16(0xc931) in one FP16 FMA: the F32 FMA is exact here (a 22-bit
         // product plus a bias of the same magnitude), so the single rounding to FP16 matches the device's
@@ -25,7 +32,8 @@ float exl3_decode(uint32_t state, int cb) {
 }
 
 bool exl3_k2_valid(int k2, int cb) {
-    return (k2 >= 2 && k2 <= 16 && (k2 & 1) == 0 && cb >= 0 && cb <= 2) || ((k2 == 3 || k2 == 5 || k2 == 7) && cb == 2);
+    return (k2 >= 2 && k2 <= 16 && (k2 & 1) == 0 && cb >= 0 && cb <= 3) ||
+           ((k2 == 3 || k2 == 5 || k2 == 7) && (cb == 2 || cb == 3)) || (k2 == 9 && cb == 3);
 }
 
 void exl3_tile_states_k2(const uint32_t* t, int k2, uint16_t* st) {
@@ -47,8 +55,10 @@ void exl3_inner_k2(const uint32_t* trellis, int ld, int k, int n, int k2, int cb
             exl3_tile_states_k2(trellis + ((size_t) ks * ld + tc) * W, k2, st);
             for (int p = 0; p < 256; ++p) {
                 const int lane = p >> 3, j = p & 7;
-                const int r = ks * 16 + (lane & 3) * 2 + (j & 1) + 8 * ((j >> 1) & 1);
-                const int c = tc * 16 + (lane >> 2) + 8 * (j >> 2);
+                const int r = cb == 3 ? (ks * 16 + 8 * (lane >> 4) + j)
+                                      : (ks * 16 + (lane & 3) * 2 + (j & 1) + 8 * ((j >> 1) & 1));
+                const int c = cb == 3 ? (tc * 16 + (lane & 15))
+                                      : (tc * 16 + (lane >> 2) + 8 * (j >> 2));
                 w[(size_t) r * n + c] = exl3_decode(st[p], cb);
             }
         }

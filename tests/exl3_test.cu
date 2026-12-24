@@ -308,7 +308,7 @@ void test_mv(int k, int n, int k2, int cb, bool q8, int view_c0 = -1, int view_n
     const std::string what = "mv k" + std::to_string(k) + " n" + std::to_string(nc) + " K" + kname(k2) +
                              " cb" + std::to_string(cb) + (q8 ? " q8_1" : " f32") +
                              (view_c0 >= 0 ? " view@" + std::to_string(view_c0) : "");
-    close(what.c_str(), got, ref, 2e-3);
+    close(what.c_str(), got, ref, cb == ex::kCbMul24 ? 1e-2 : 2e-3);
     cudaFree(d_tr);
     cudaFree(d_suh);
     cudaFree(d_svh);
@@ -489,7 +489,8 @@ void test_moe(int k2, int cb, int kd = 0) {
         for (int i = 0; i < E; ++i) ref[(size_t) i] += pw[(size_t) e] * dn[(size_t) i];
     }
     for (int i = 0; i < E; ++i) ref[(size_t) i] += cpu_part[(size_t) i] + sh[(size_t) i];
-    close(("moe K" + kname3(k2, kd) + " cb" + std::to_string(cb)).c_str(), host_copy(d_out, (size_t) E), ref, 3e-3);
+    close(("moe K" + kname3(k2, kd) + " cb" + std::to_string(cb)).c_str(), host_copy(d_out, (size_t) E), ref,
+          cb == ex::kCbMul24 ? 7e-2 : 3e-3);
 }
 
 void test_recon(int k, int n, int k2, int cb) {
@@ -511,7 +512,8 @@ void test_recon(int k, int n, int k2, int cb) {
     CK(cudaDeviceSynchronize());
     const std::vector<uint16_t> in = host_copy(d_in, (size_t) k * n);
     size_t bad = 0;
-    for (size_t i = 0; i < in.size(); ++i) bad += f32_from_f16(in[i]) != w[i];
+    for (size_t i = 0; i < in.size(); ++i)
+        bad += (cb == ex::kCbMul24) ? (in[i] != f16_from_f32(w[i])) : (f32_from_f16(in[i]) != w[i]);
     std::printf("  %-44s %zu of %zu differ  %s\n",
                 ("inner k" + std::to_string(k) + " n" + std::to_string(n) + " K" + kname(k2) + " cb" +
                  std::to_string(cb)).c_str(), bad, in.size(), bad ? "FAIL" : "ok");
@@ -642,7 +644,7 @@ void test_gemm_rows(int k, int n, int k2, int cb, int rows) {   // (every GPU: b
             for (size_t i = 0; i < want.size(); ++i) want[i] += y0[i];
         close(("gemm_rows k" + std::to_string(k) + " n" + std::to_string(n) + " K" + kname(k2) + " cb" +
                std::to_string(cb) + " rows" + std::to_string(rows) + " beta" + std::to_string(beta)).c_str(),
-              host_copy(d_y, want.size()), want, 3e-3);
+              host_copy(d_y, want.size()), want, cb == ex::kCbMul24 ? 1e-2 : 3e-3);
     }
 }
 
@@ -765,7 +767,7 @@ void test_set(int k2, int cb, int kd = 0, int first = 37, int last = 70, int row
             }
         }
         close(("set K" + kname3(k2, kd) + " cb" + std::to_string(cb) + " (3 experts, " + std::to_string(rows) + " rows)").c_str(),
-              host_copy(d_out, ref.size()), ref, 3e-3);
+              host_copy(d_out, ref.size()), ref, cb == ex::kCbMul24 ? 7e-2 : 3e-3);
     }
 #if defined(MAYA_USE_HIP)
     const auto h8 = host_copy(h_storage, hbytes / 2 + 16);
@@ -906,7 +908,7 @@ void test_mixed(int cb) {
         ex::moe_down(ma, nullptr, nullptr, d_out, 0);
         CK(cudaDeviceSynchronize());
         close(("moe mixed cb" + std::to_string(cb) + " (3 experts, K 1/1/2, 2/1/3, 3/4/1)").c_str(),
-              host_copy(d_out, (size_t) E), ref, 3e-3);
+              host_copy(d_out, (size_t) E), ref, cb == ex::kCbMul24 ? 7e-2 : 3e-3);
         cudaFree(d_plan);
         cudaFree(d_pw);
         cudaFree(d_x);
@@ -947,7 +949,8 @@ void test_mixed(int cb) {
             for (int j = 0; j < counts[e]; ++j, ++r)
                 expert(e, x.data() + (size_t) row_tok[(size_t) r] * E, true, ref.data() + (size_t) r * E);
         const std::vector<float> got = host_copy(d_out, ref.size());
-        close(("set mixed cb" + std::to_string(cb) + " (3 experts, 112 rows)").c_str(), got, ref, 3e-3);
+        close(("set mixed cb" + std::to_string(cb) + " (3 experts, 112 rows)").c_str(), got, ref,
+              cb == ex::kCbMul24 ? 7e-2 : 3e-3);
         {   // (the outputs' bits, FNV-1a: a build before and after a change to set_mix_kernel compare them - #479)
             uint64_t hb = 1469598103934665603ull;
             const std::vector<uint16_t> h16 = host_copy(d_h, (size_t) rows * F);
@@ -2596,17 +2599,38 @@ int main(int argc, char** argv) {
         return g_fail || ex::launch_errors() ? 1 : 0;
     }
     std::string fx_dir, expect_dir;
+    bool mul24_only = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--exllamav3" && i + 1 < argc) {
             fx_dir = argv[++i];
         } else if (a == "--expect" && i + 1 < argc) {
             expect_dir = argv[++i];
+        } else if (a == "--mul24-only") {
+            mul24_only = true;
         } else {
-            std::fprintf(stderr, "usage: exl3_test [--prefill-only] [--exllamav3 <fixture dir>] [--expect <model fixture dir>]"
+            std::fprintf(stderr, "usage: exl3_test [--prefill-only] [--mul24-only] [--exllamav3 <fixture dir>] [--expect <model fixture dir>]"
                                  " | --dump-legacy <file>\n");
             return 2;
         }
+    }
+    if (mul24_only) {
+        std::printf("=== EXL3-INT8 (cb=3, mul24=0x00DCD12D) Xe2 ESIMD verification ===\n");
+        for (int k2 : {2, 3, 4, 5, 6, 8, 12}) test_mv(512, 256, k2, 3, false);
+        test_mv(2048, 512, 3, 3, true);             // q8_1 input at 1.5 bpw
+        test_mv(2048, 1024, 4, 3, false, 256, 256); // column view
+        for (int k2 : {2, 3, 4, 6}) test_mv_n(512, 256, k2, 3, false, 4);
+        for (int k2 : {2, 3, 4, 5}) test_moe(k2, 3);
+        test_moe(3, 3, 4);                          // gate/up 1.5 bpw + down 2.0 bpw (RCO IQ1_S)
+        test_mixed(3);                              // mixed-precision layer
+        for (int k2 : {2, 3, 4}) test_win(k2, 3, 5);
+        test_win(4, 3, 5, 0, true);                 // mixed window
+        for (int k2 : {2, 3, 4}) test_recon(256, 384, k2, 3);
+        for (int k2 : {2, 3, 4}) test_gemm_rows(512, 384, k2, 3, 19);
+        for (int k2 : {2, 3, 4}) test_set(k2, 3);
+        std::printf("exl3_test (--mul24-only): %s (%d failures, %d launch errors)\n", g_fail ? "FAIL" : "ok", g_fail,
+                    ex::launch_errors());
+        return g_fail || ex::launch_errors() ? 1 : 0;
     }
     if (!fx_dir.empty() || !expect_dir.empty()) {
         if (!fx_dir.empty()) test_exllamav3(fx_dir);

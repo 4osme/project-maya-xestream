@@ -18,6 +18,9 @@
 // below): this file's CUDA-core fallback was slower there (a V100 with EXL3-3.05bpw: decode 4.9 -> 4.4 tok/s).  The
 // prompt path below is this file's on every GPU.
 #include "maya/kernels/exl3.hpp"
+#if defined(MAYA_USE_SYCL)
+#include "maya/kernels/exl3_int8_xe2.hpp"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -4432,7 +4435,8 @@ Mat view(const Mat& m, int c0, int nc) {
 }
 
 bool k2_supported(int k2, int cb) {
-    return (k2 >= 2 && k2 <= 16 && (k2 & 1) == 0 && cb >= 0 && cb <= 2) || ((k2 == 3 || k2 == 5 || k2 == 7) && cb == 2);
+    return (k2 >= 2 && k2 <= 16 && (k2 & 1) == 0 && cb >= 0 && cb <= 3) ||
+           ((k2 == 3 || k2 == 5 || k2 == 7) && (cb == 2 || cb == 3)) || (k2 == 9 && cb == 3);
 }
 
 bool supported(const Mat& m) {
@@ -4505,6 +4509,11 @@ bool several_ok() {
 }
 
 bool mv(const MvJob* jobs, int n, cudaStream_t s) {
+#if defined(MAYA_USE_SYCL)
+    if (n > 0 && jobs != nullptr && jobs[0].m != nullptr && jobs[0].m->cb == kCbMul24) {
+        return xe2::mv(jobs, n, s);
+    }
+#endif
     EXL3_LEGACY(mv(jobs, n, s));
     if (n <= 0 || n > kMaxMvJobs) return false;
     Scratch* sc = scratch(s);
@@ -4707,7 +4716,12 @@ static bool mix_launch(const MixedLayouts& mx, F&& f) {
     }
 }
 bool mixed_supported(const ExpertLayout& lay) {
-    if (lay.fmt != 0 || lay.cb < 0 || lay.cb > 2) return false;
+    if (lay.fmt != 0 || lay.cb < 0 || lay.cb > 3) return false;
+    if (lay.cb == kCbMul24) {
+        for (int r = 0; r < 3; ++r)
+            if (!k2_supported(lay.k2[r], kCbMul24)) return false;
+        return true;
+    }
     for (int r = 0; r < 3; ++r)
         if (lay.k2[r] != 2 && lay.k2[r] != 4 && lay.k2[r] != 6 && lay.k2[r] != 8) return false;
     return true;
@@ -4723,6 +4737,18 @@ static bool mixed_ok(const MixedLayouts& mx, const char* what) {
 }
 
 void moe_gate_up(const MoeArgs& a, const float* x, float* h, cudaStream_t s) {
+#if defined(MAYA_USE_SYCL)
+    if ((a.mix.n > 0 && a.mix.lay[0].cb == kCbMul24) || (a.mix.n == 0 && a.lay.cb == kCbMul24)) {
+        float* h_use = h;
+        if (h_use == nullptr) {
+            Scratch* sc = scratch(s);
+            if (sc == nullptr) return;
+            h_use = sc->h;
+        }
+        xe2::moe_gate_up(a, x, h_use, s);
+        return;
+    }
+#endif
     if (a.mix.n > 0) {   // (a mixed layer: the same arithmetic on every GPU, no legacy kernels)
         KMoe m;
         if (!mixed_ok(a.mix, "moe_gate_up") || !moe_args(a, m, s)) return;
@@ -4751,6 +4777,18 @@ void moe_gate_up(const MoeArgs& a, const float* x, float* h, cudaStream_t s) {
 }
 
 void moe_down(const MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s) {
+#if defined(MAYA_USE_SYCL)
+    if ((a.mix.n > 0 && a.mix.lay[0].cb == kCbMul24) || (a.mix.n == 0 && a.lay.cb == kCbMul24)) {
+        const float* h_use = h;
+        if (h_use == nullptr) {
+            Scratch* sc = scratch(s);
+            if (sc == nullptr) return;
+            h_use = sc->h;
+        }
+        xe2::moe_down(a, h_use, sh_out, out, s);
+        return;
+    }
+#endif
     if (a.mix.n > 0) {
         KMoe m;
         if (!mixed_ok(a.mix, "moe_down") || !moe_args(a, m, s)) return;
@@ -4777,6 +4815,11 @@ void moe_down(const MoeArgs& a, const float* h, const float* sh_out, float* out,
 }
 
 bool win_experts(const WinArgs& a, cudaStream_t s) {
+#if defined(MAYA_USE_SYCL)
+    if ((a.mix.n > 0 && a.mix.lay[0].cb == kCbMul24) || (a.mix.n == 0 && a.lay.cb == kCbMul24)) {
+        return xe2::win_experts(a, s);
+    }
+#endif
     if (a.mix.n == 0) EXL3_LEGACY_MOE(a, win_experts(a, s));
     if (a.mix.n > 0 && !mixed_ok(a.mix, "win_experts")) return false;
     if (a.T < 1 || a.k < 1 || a.k > 8 || a.n_embd % kCols != 0 || a.n_ff % kCols != 0 || a.n_embd > kMaxMoeK ||
@@ -5045,6 +5088,12 @@ bool mma_supported() {
 
 void set_gate_up(const SetArgs& sa, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh,
                  cudaStream_t s) {
+#if defined(MAYA_USE_SYCL)
+    if ((sa.mix.n > 0 && sa.mix.lay[0].cb == kCbMul24) || (sa.mix.n == 0 && sa.lay.cb == kCbMul24)) {
+        xe2::set_gate_up(sa, x, ldx, row_idx, h16, ldh, s);
+        return;
+    }
+#endif
     if (sa.mix.n > 0) {   // (a mixed layer: every expert's own address and class, the portable kernels everywhere)
         if (sa.n_exp <= 0 || sa.max_rows <= 0) return;
         if (sa.eptr == nullptr || !mixed_ok(sa.mix, "set_gate_up")) return;
@@ -5134,6 +5183,12 @@ void set_gate_up(const SetArgs& sa, const float* x, int ldx, const int* row_idx,
 }
 
 void set_down(const SetArgs& sa, const uint16_t* h16, int ldh, float* y, int ldy, cudaStream_t s) {
+#if defined(MAYA_USE_SYCL)
+    if ((sa.mix.n > 0 && sa.mix.lay[0].cb == kCbMul24) || (sa.mix.n == 0 && sa.lay.cb == kCbMul24)) {
+        xe2::set_down(sa, h16, ldh, y, ldy, s);
+        return;
+    }
+#endif
     if (sa.mix.n > 0) {
         if (sa.n_exp <= 0 || sa.max_rows <= 0) return;
         if (sa.eptr == nullptr || !mixed_ok(sa.mix, "set_down")) return;
@@ -5209,6 +5264,12 @@ void set_down(const SetArgs& sa, const uint16_t* h16, int ldh, float* y, int ldy
 }
 
 void gemm_rows(const Mat& m, const uint16_t* x16, int ldx, int rows, float* y, int ldy, float beta, cudaStream_t s) {
+#if defined(MAYA_USE_SYCL)
+    if (m.cb == kCbMul24) {
+        xe2::gemm_rows(m, x16, ldx, rows, y, ldy, beta, s);
+        return;
+    }
+#endif
 #if !defined(MAYA_USE_HIP)
     if (rows <= 0) return;
     if (!mma_now()) {   // (before sm_80: the portable kernels)
@@ -5249,6 +5310,12 @@ void gemm_rows(const Mat& m, const uint16_t* x16, int ldx, int rows, float* y, i
 }
 
 void reconstruct_rows(const Mat& m, uint16_t* dst, bool bf16, cudaStream_t s) {
+#if defined(MAYA_USE_SYCL)
+    if (m.cb == kCbMul24) {
+        xe2::reconstruct_rows(m, dst, bf16, s);
+        return;
+    }
+#endif
     if (!supported(m) || !dispatch<RunRows>(m.k2, m.cb, m, dst, bf16, s)) {
         std::fprintf(stderr, "exl3 reconstruct_rows: unsupported matrix\n");
         g_launch_errors.fetch_add(1, std::memory_order_relaxed);
@@ -5258,6 +5325,12 @@ void reconstruct_rows(const Mat& m, uint16_t* dst, bool bf16, cudaStream_t s) {
 }
 
 void reconstruct_inner_rows(const Mat& m, uint16_t* dst, cudaStream_t s) {
+#if defined(MAYA_USE_SYCL)
+    if (m.cb == kCbMul24) {
+        xe2::reconstruct_inner_rows(m, dst, s);
+        return;
+    }
+#endif
     if (!supported(m) || !dispatch<RunInnerRows>(m.k2, m.cb, m, dst, s)) {
         std::fprintf(stderr, "exl3 reconstruct_inner_rows: unsupported matrix\n");
         g_launch_errors.fetch_add(1, std::memory_order_relaxed);
@@ -5308,6 +5381,12 @@ void rows_f16(const float* x, int ldx, const int* idx, int nrows, int ncols, uin
 }
 
 void reconstruct_inner(const Mat& m, uint16_t* dst, cudaStream_t s) {
+#if defined(MAYA_USE_SYCL)
+    if (m.cb == kCbMul24) {
+        xe2::reconstruct_inner(m, dst, s);
+        return;
+    }
+#endif
     if (!supported(m) || !dispatch<RunInner>(m.k2, m.cb, m, dst, s)) {
         std::fprintf(stderr, "exl3 reconstruct_inner: unsupported matrix\n");
         g_launch_errors.fetch_add(1, std::memory_order_relaxed);

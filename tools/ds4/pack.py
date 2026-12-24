@@ -392,13 +392,18 @@ def main() -> int:
     elif any(v[1] == "F8_E4M3" and not k.startswith("vision.") and ".engram.embed." not in k and
              not (k.endswith(".weight") and k[:-len("weight")] + "trellis" in st.t) for k, v in st.t.items()):
         raise SystemExit("%s keeps dense weights in FP8: python tools/ds4/fp8_dense.py --model %s first" % (model, model))
-    # (the same Engram shards' FP8 wkv.scale beside the quant's own stored wkv (F16/BF16 or an EXL3 trellis) is an
-    #  orphan: the engine has no dense F8_E8M0 kernel outside the Engram tables)
+    # (orphan FP8 weights/scales replaced by maya-dense-bf16.safetensors or EXL3 trellises: the engine has no dense
+    #  F8_E8M0 kernel outside the Engram tables, and attn.wo_a is replaced by attn.wo_a.slice.<g>.weight)
     for name in list(st.t):
-        if ".engram.wkv." not in name or st.t[name][1] not in ("F8_E4M3", "F8_E8M0"):
+        if ".engram.embed." in name or name.startswith("vision."):
+            continue
+        dt = st.t[name][1]
+        if dt not in ("F8_E4M3", "F8_E8M0"):
             continue
         stem = name.rsplit(".", 1)[0]
-        if stem + ".trellis" in st.t or (stem + ".weight" in st.t and st.t[stem + ".weight"][1] != "F8_E4M3"):
+        if (stem + ".trellis" in st.t or
+                (stem + ".weight" in st.t and st.t[stem + ".weight"][1] != "F8_E4M3") or
+                stem + ".slice.0.weight" in st.t):
             del st.t[name]
     vis = vision_bf16(st, model, pathlib.Path(a.vision).expanduser().resolve() if a.vision else model.parent / "vision")
     miss = need(st, t)

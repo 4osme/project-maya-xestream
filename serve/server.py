@@ -5896,6 +5896,16 @@ class Service:
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
+        max_temp = os.environ.get("MAYA_MAX_TEMPERATURE")
+        if max_temp:
+            try:
+                cap = float(max_temp)
+                if cap >= 0:
+                    cur_t = (sampling or {}).get("temperature")
+                    if cur_t is None or float(cur_t) > cap:
+                        sampling = {**(sampling or {}), "temperature": cap}
+            except ValueError:
+                pass
         responses = (sampling or {}).get("_responses") is True
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
         glm = getattr(self.template, "glm_effort", False) or getattr(self.template, "glm_dsa", False)

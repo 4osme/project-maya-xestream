@@ -56,9 +56,75 @@ namespace maya::kernels::cpu {
 namespace {
 
 constexpr uint32_t kMul1 = 0x83DCD12Du;
+constexpr uint32_t kMul24 = 0x00DCD12Du;
+constexpr float kMul24Scale = 4.0f * 887.0f / 131072.0f;
 
 float k_inv() { return f32_from_f16(0x1eee); }
 float k_zero() { return 1024.0f * f32_from_f16(0x1eee) + f32_from_f16(0xc931); }   // w = s * k_inv + k_zero
+
+// EXL3-INT8 (cb == 3, mul24 = 0x00DCD12D) tile accumulation:
+// p in [0..255]: lane = p >> 3, j = p & 7 -> row = 8 * (lane >> 4) + j, col = lane & 15.
+// q = (bytesum(state * 0x00DCD12D) - 509) >> 2; acc[i][col_off + c] += sum_r xh[i][ks*16 + r] * float(q).
+inline void mul24_tile_acc_n(const uint32_t* tile, int k2, const float* const* xh, int n, int ks,
+                             float* const* acc, int col_off) {
+    const int W = 4 * k2;
+    const int ring = 128 * k2;
+    auto dec_q = [&](int p) -> float {
+        const int b1 = ((p + 1) * k2) / 2 + ring;
+        const int i1 = (b1 - 1) >> 5, i0 = (b1 - 16) >> 5;
+        const int sh = ((i1 + 1) << 5) - b1;
+        const uint64_t m = ((uint64_t) tile[i0 % W] << 32) | (uint64_t) tile[i1 % W];
+        const uint32_t st = (uint32_t) ((m >> sh) & 0xffffu);
+        const uint32_t x = st * kMul24;
+        const int32_t b = (int32_t) ((x & 0xffu) + ((x >> 8) & 0xffu) + ((x >> 16) & 0xffu) + (x >> 24));
+        return (float) ((b - 509) >> 2);
+    };
+    const int r0 = ks * 16;
+    for (int c = 0; c < 16; ++c) {
+        float q[16];
+        const int p_lo = c * 8;
+        const int p_hi = 128 + c * 8;
+        for (int j = 0; j < 8; ++j) q[j] = dec_q(p_lo + j);
+        for (int j = 0; j < 8; ++j) q[8 + j] = dec_q(p_hi + j);
+        for (int i = 0; i < n; ++i) {
+            const float* xp = xh[i] + r0;
+            float s = 0.0f;
+            for (int r = 0; r < 16; ++r) s += xp[r] * q[r];
+            acc[i][col_off + c] += s;
+        }
+    }
+}
+
+void mul24_rows_acc_cols_n(const Exl3Part& m, const float* const* xh, int n, int ks0, int ks1, int c0, int c1,
+                           float* const* acc, bool zero_first) {
+    const int ld = m.n / 16;
+    const int W = 4 * m.k2;
+    const int t0 = c0 / 16, t1 = c1 / 16;
+    if (zero_first) {
+        for (int i = 0; i < n; ++i)
+            for (int j = c0; j < c1; ++j) acc[i][j] = 0.0f;
+    }
+    for (int ks = ks0; ks < ks1; ++ks) {
+        for (int tc = t0; tc < t1; ++tc) {
+            const uint32_t* tile = m.trellis + ((size_t) ks * ld + tc) * W;
+            mul24_tile_acc_n(tile, m.k2, xh, n, ks, acc, tc * 16);
+        }
+    }
+}
+
+void mul24_band_acc_n(const Exl3Part& m, const float* const* xh, int n, int c0, int ks0, int ks1, float* const* acc) {
+    const int ld = m.n / 16;
+    const int W = 4 * m.k2;
+    const int t0 = c0 / 16;
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < 128; ++j) acc[i][j] = 0.0f;
+    for (int ks = ks0; ks < ks1; ++ks) {
+        for (int tc = 0; tc < 8; ++tc) {
+            const uint32_t* tile = m.trellis + ((size_t) ks * ld + (t0 + tc)) * W;
+            mul24_tile_acc_n(tile, m.k2, xh, n, ks, acc, tc * 16);
+        }
+    }
+}
 
 // the 128-point Sylvester transform over sqrt(128), in place
 void had128(float* v) {
@@ -1671,17 +1737,29 @@ float exl3_cpu_prepare(const Exl3Part& m, const float* x, float* xh) {
 }
 
 void exl3_cpu_band_acc(const Exl3Part& m, const float* xh, int c0, int ks0, int ks1, float* acc) {
+    if (m.cb == 3) {
+        mul24_band_acc_n(m, &xh, 1, c0, ks0, ks1, &acc);
+        return;
+    }
     band_acc_tier(lane_tier(), m, xh, c0, ks0, ks1, acc);
 }
 
 void exl3_cpu_band_acc_n(const Exl3Part& m, const float* const* xh, int n, int c0, int ks0, int ks1,
                          float* const* acc) {
+    if (m.cb == 3) {
+        mul24_band_acc_n(m, xh, n, c0, ks0, ks1, acc);
+        return;
+    }
     band_acc_n_tier(lane_tier(), m, xh, n, c0, ks0, ks1, acc);
 }
 
 bool exl3_cpu_band_acc_on(int tier, const Exl3Part& m, const float* const* xh, int n, int c0, int ks0, int ks1,
                           float* const* acc) {
     if (tier < 0 || tier > kTierW16 || ((tier_mask() >> tier) & 1) == 0 || n < 1) return false;
+    if (m.cb == 3) {
+        mul24_band_acc_n(m, xh, n, c0, ks0, ks1, acc);
+        return true;
+    }
     if (n == 1) band_acc_tier(tier, m, xh[0], c0, ks0, ks1, acc[0]);
     else band_acc_n_tier(tier, m, xh, n, c0, ks0, ks1, acc);
     return true;
@@ -1693,6 +1771,10 @@ bool exl3_cpu_w16() { return lane_tier() == kTierW16; }
 
 void exl3_cpu_rows_acc_cols_n(const Exl3Part& m, const float* const* xh, int n, int ks0, int ks1, int c0, int c1,
                               float* const* acc) {
+    if (m.cb == 3) {
+        mul24_rows_acc_cols_n(m, xh, n, ks0, ks1, c0, c1, acc, true);
+        return;
+    }
     const int tier = lane_tier();
     const int t0 = c0 / 16, t1 = c1 / 16;
     for (int i0 = 0; i0 < n; i0 += kExl3CpuMaxN) {
@@ -1716,6 +1798,18 @@ size_t exl3_cpu_gemm_scratch() { return (size_t) kGemmK * 128; }
 
 void exl3_cpu_band_gemm(const Exl3Part& m, const float* const* xh, int n, int c0, int nb, float* const* acc,
                         float* wc) {
+    if (m.cb == 3) {
+        (void) wc;
+        for (int b = 0; b < nb; ++b) {
+            float* ap[kExl3CpuMaxN];
+            for (int i0 = 0; i0 < n; i0 += kExl3CpuMaxN) {
+                const int c = std::min(kExl3CpuMaxN, n - i0);
+                for (int i = 0; i < c; ++i) ap[i] = acc[i0 + i] + 128 * b;
+                mul24_band_acc_n(m, xh + i0, c, c0 + 128 * b, 0, m.k / 16, ap);
+            }
+        }
+        return;
+    }
 #if defined(EXL3_X86)
     if (exl3_cpu_tier() == 3) {
         switch (m.k2) {
@@ -1768,7 +1862,8 @@ void exl3_cpu_rows_acc(const Exl3Part& m, const float* xh, int ks0, int ks1, flo
 }
 
 void exl3_cpu_band_out(const Exl3Part& m, const float* acc, float xsum, int c0, float* y) {
-    const float ki = k_inv(), kz = k_zero() * xsum;
+    const float ki = m.cb == 3 ? kMul24Scale : k_inv();
+    const float kz = m.cb == 3 ? 0.0f : (k_zero() * xsum);
 #if defined(EXL3_X86)
     if (exl3_cpu_tier() >= 2) {
         band_out_avx512(acc, ki, kz, m.svh + c0, y);

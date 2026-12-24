@@ -21,6 +21,7 @@ struct Exl3Part {
     const uint16_t* suh = nullptr;       // FP16 bits [k]
     const uint16_t* svh = nullptr;       // FP16 bits [n]
     int k = 0, n = 0, k2 = 0;
+    int cb = 2;                          // 2: mul1 (0x83DCD12D), 3: mul24 EXL3-INT8 (0x00DCD12D)
 };
 /// Whether the CPU lane takes this bitrate (k2 2..16 even, or 3 / 5 / 7).
 inline bool exl3_cpu_k2_ok(int k2) { return (k2 >= 2 && k2 <= 16 && (k2 & 1) == 0) || k2 == 3 || k2 == 5 || k2 == 7; }
