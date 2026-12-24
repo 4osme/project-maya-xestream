@@ -6,7 +6,18 @@
 
 namespace maya::kernels::exl3::xe2 {
 
+struct GateUpSwigluJob {
+    const Mat* gate;
+    const Mat* up;
+    const float* xf;
+    float* h_out;
+    size_t xf_cs;
+    size_t h_cs;
+    int ncol;
+};
+
 bool mv(const MvJob* jobs, int n, cudaStream_t s);
+bool mv_gate_up_swiglu(const GateUpSwigluJob* jobs, int n, float limit, cudaStream_t s);
 void moe_gate_up(const MoeArgs& a, const float* x, float* h, cudaStream_t s);
 void moe_down(const MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s);
 bool win_experts(const WinArgs& a, cudaStream_t s);

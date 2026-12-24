@@ -847,3 +847,7 @@ void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, in
                     cudaStream_t d2h_src_s = nullptr, int ev_slot = 0, bool input_is_f16 = false);
 
 }  // namespace maya::ds4
+
+#ifdef MAYA_USE_SYCL
+#include "maya/kernels/exl3_int8_xe2.hpp"
+#endif
