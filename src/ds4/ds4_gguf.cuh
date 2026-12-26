@@ -91,6 +91,7 @@ x3::Mat view(const x3::Mat& m, int c0, int nc);
 /// x3::reconstruct_rows' layout from a BF16 or Q8_0 matrix: dst[r][c] = W[c][r] (n rows of k values), F16 or BF16
 /// bits (a Q8_0 weight rounded to them).
 void rows(const x3::Mat& m, uint16_t* dst, bool bf16, cudaStream_t s);
+bool q8_gemm(const x3::Mat& m, const uint16_t* x16, int ldx, int rows, float* y, int ldy, float beta, cudaStream_t s);
 
 /// x3::moe_gate_up / moe_down / win_experts / set_gate_up / set_down for a GGUF's experts (lay.fmt == kFmtMXFP4; the
 /// roles' types in lay.gg_type, see expert_type).
@@ -121,3 +122,97 @@ void lane_parity_mode(int mode);
 int launch_errors();
 
 }  // namespace maya::ds4::gguf
+
+namespace maya::ds4::xe2 {
+
+struct Q8JobXe2 {
+    const uint8_t* w;
+    size_t ld;
+    const int8_t* xq;
+    const float* xd;
+    float* y;
+    size_t ycs;
+    const float* bias;
+    float alpha;
+    int k, n, ncol;
+};
+
+struct Q8JobsXe2 {
+    Q8JobXe2 j[8];
+    int nj;
+};
+
+struct Q8QuantJobXe2 {
+    const float* x;
+    size_t ldx;
+    int8_t* q;
+    float* d;
+    int k, rows;
+};
+
+struct Q8QuantJobsXe2 {
+    Q8QuantJobXe2 j[16];
+    int nj;
+};
+
+struct HcMsnXe2 {
+    const float* h;
+    const float* fn;
+    const uint16_t* fn16;
+    const float* scale;
+    const float* base;
+    const float* lag_mix;
+    const float* norm_w;
+    float* mixes;
+    unsigned* cnt;
+    float* pre;
+    float* post;
+    float* comb;
+    float* pre_copy;
+    float* x;
+    int8_t* q;
+    float* qd;
+    int dim, hc, n_mix, iters, T;
+    float eps, hc_eps;
+};
+
+struct CombinePostXe2 {
+    int n[16];
+    int row[16][8];
+    float w[16][8];
+    int cpu[16];
+};
+
+#ifdef MAYA_USE_SYCL
+bool q8_mv_xe2(const Q8JobsXe2& J, int max_n, int max_c, cudaStream_t s);
+bool q8_quant_jobs_xe2(const Q8QuantJobsXe2& J, cudaStream_t s);
+bool q8_rows_xe2(const uint8_t* w, size_t ld, int k, int n, uint16_t* dst, bool bf16, cudaStream_t s);
+bool q8_gemm_xmx_s8(const uint8_t* w, size_t ld, int k, int n, const uint16_t* x16, int ldx, int rows, float* y, int ldy, float beta, cudaStream_t s);
+bool hc_msn_xe2(const HcMsnXe2& a, cudaStream_t s);
+bool combine_hc_post_xe2(const float* ed, const float* cpu, const float* sh, const CombinePostXe2& cm,
+                         const float* res, const float* post, const float* comb,
+                         const float* f_pre, float* d_pre, int dim, int T, float* out, cudaStream_t s);
+bool q8_mv_hc_post_xe2(const uint8_t* w, size_t ld, int k, int n, const float* x,
+                       const float* res, const float* post, const float* comb, float* out, cudaStream_t s);
+bool q8_mv_gu_swiglu_q8_xe2(const uint8_t* w1, const uint8_t* w3, size_t ld, int k, int n,
+                            const int8_t* xq, const float* xd, float lim,
+                            int8_t* out_q, float* out_d, cudaStream_t s);
+bool graph_begin_or_replay_xe2(uint64_t k0, uint64_t k1, uint64_t k2, cudaStream_t s);
+void graph_end_xe2(uint64_t k0, uint64_t k1, uint64_t k2, cudaStream_t s);
+#else
+inline bool q8_mv_xe2(const Q8JobsXe2&, int, int, cudaStream_t) { return false; }
+inline bool q8_quant_jobs_xe2(const Q8QuantJobsXe2&, cudaStream_t) { return false; }
+inline bool q8_rows_xe2(const uint8_t*, size_t, int, int, uint16_t*, bool, cudaStream_t) { return false; }
+inline bool q8_gemm_xmx_s8(const uint8_t*, size_t, int, int, const uint16_t*, int, int, float*, int, float, cudaStream_t) { return false; }
+inline bool hc_msn_xe2(const HcMsnXe2&, cudaStream_t) { return false; }
+inline bool combine_hc_post_xe2(const float*, const float*, const float*, const CombinePostXe2&,
+                                const float*, const float*, const float*, const float*, float*, int, int, float*, cudaStream_t) { return false; }
+inline bool q8_mv_hc_post_xe2(const uint8_t*, size_t, int, int, const float*,
+                              const float*, const float*, const float*, float*, cudaStream_t) { return false; }
+inline bool q8_mv_gu_swiglu_q8_xe2(const uint8_t*, const uint8_t*, size_t, int, int,
+                                   const int8_t*, const float*, float, int8_t*, float*, cudaStream_t) { return false; }
+inline bool graph_begin_or_replay_xe2(uint64_t, uint64_t, uint64_t, cudaStream_t) { return false; }
+inline void graph_end_xe2(uint64_t, uint64_t, uint64_t, cudaStream_t) {}
+#endif
+
+}  // namespace maya::ds4::xe2

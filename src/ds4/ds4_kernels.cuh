@@ -203,7 +203,8 @@ struct VlBits {
     uint32_t w[kVlRows / 32];
 };
 void route(const float* logits, const float* bias, int n, int k, int T, float route_scale, int* idx, float* w,
-           cudaStream_t s, const float* bias_vl = nullptr, const VlBits* vl = nullptr);
+           cudaStream_t s, const float* bias_vl = nullptr, const VlBits* vl = nullptr,
+           const unsigned long long* vram = nullptr, float prior = 0.0f);
 
 /// h = silu(min(g, lim)) * clamp(u, -lim, lim)  (lim <= 0: no clamp); n values.
 void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStream_t s);
@@ -339,11 +340,22 @@ namespace xe2 {
 bool sparse_attn_xmx_bf16(const float* q, const uint16_t* win, const uint8_t* ckv, int ckv_is_fp4,
                           const int* sel, int sel_stride,
                           int t0_base, int win_len, int R, int kcap, long long p0, long long lo,
-                          const float* sink, int heads, int T, float scale, float* out, cudaStream_t s);
+                          const float* sink, int heads, int T, float scale, float* out,
+                          uint16_t* o16, int fin_rd, int fin_pos, const float* fin_freqs, int fin_og,
+                          bool* fin_done, cudaStream_t s);
+bool sparse_attn_dec_xmx_bf16(const float* q, const uint16_t* win, const uint8_t* ckv,
+                              const int* sel, int sel_stride,
+                              const int* win0, const int* nwin, const int* nsel,
+                              const float* sink, int heads, int T, float scale, float* out,
+                              int fin_rd, int fin_pos, int fin_pos_step, const float* fin_freqs,
+                              int fin_quant, bool* fin_done, cudaStream_t s);
 #else
 inline bool sparse_attn_xmx_bf16(const float*, const uint16_t*, const uint8_t*, int, const int*, int,
                                  int, int, int, int, long long, long long, const float*, int, int, float,
-                                 float*, cudaStream_t) { return false; }
+                                 float*, uint16_t*, int, int, const float*, int, bool*, cudaStream_t) { return false; }
+inline bool sparse_attn_dec_xmx_bf16(const float*, const uint16_t*, const uint8_t*, const int*, int,
+                                     const int*, const int*, const int*, const float*, int, int, float, float*,
+                                     int, int, int, const float*, int, bool*, cudaStream_t) { return false; }
 #endif
 }
 /// Whether sparse_attn(kKvFp4, kAttnWmma) runs the RDNA WMMA kernel on the current device (accepts q16 and fused fin).

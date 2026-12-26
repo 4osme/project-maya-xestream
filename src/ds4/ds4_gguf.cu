@@ -400,7 +400,7 @@ __global__ void __launch_bounds__(kThreads) q8_quant_kernel(const float* __restr
     q8_quant_block(x, ldx, k, q, d, blockIdx.y, blockIdx.x * kWarps + (threadIdx.x >> 5), threadIdx.x & 31);
 }
 void q8_quant(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, cudaStream_t s) {
-    const dim3 grid((unsigned) ((k / 32 + kWarps - 1) / kWarps), (unsigned) rows);
+    { maya::ds4::xe2::Q8QuantJobsXe2 xj{}; xj.nj = 1; xj.j[0] = {x, ldx, q, d, k, rows}; if (maya::ds4::xe2::q8_quant_jobs_xe2(xj, s)) return; } const dim3 grid((unsigned) ((k / 32 + kWarps - 1) / kWarps), (unsigned) rows);
     pdl_launch(q8_quant_kernel, grid, kThreads, 0, s, x, ldx, k, q, d);
 }
 // (DS4_Q8_BATCH) a mv call's int8 inputs in one launch: job z's rows as q8_quant_kernel rounds them, bit for bit -
@@ -423,7 +423,7 @@ __global__ void __launch_bounds__(kThreads) q8_quant_jobs_kernel(const Q8Jobs J)
     q8_quant_block(a.x, a.ldx, a.k, a.q, a.d, blockIdx.y, blockIdx.x * kWarps + (threadIdx.x >> 5), threadIdx.x & 31);
 }
 void q8_quant_jobs(const Q8Jobs& J, int n, cudaStream_t s) {
-    int bx = 1, by = 1;
+    if (n > 0 && n <= 16) { maya::ds4::xe2::Q8QuantJobsXe2 xj{}; xj.nj = n; for (int i = 0; i < n; ++i) xj.j[i] = {J.j[i].x, J.j[i].ldx, J.j[i].q, J.j[i].d, J.j[i].k, J.j[i].rows}; if (maya::ds4::xe2::q8_quant_jobs_xe2(xj, s)) return; } int bx = 1, by = 1;
     for (int i = 0; i < n; ++i) {
         bx = std::max(bx, (J.j[i].k / 32 + kWarps - 1) / kWarps);
         by = std::max(by, J.j[i].rows);
@@ -1727,7 +1727,7 @@ bool q8_batch_check(int dev, std::string& err) {
         const auto t0 = std::chrono::steady_clock::now();
         cudaError_t q;
         while ((q = recorded ? cudaEventQuery(ev) : cudaStreamQuery(s)) == cudaErrorNotReady &&
-               std::chrono::steady_clock::now() - t0 < std::chrono::seconds(10))
+               std::chrono::steady_clock::now() - t0 < std::chrono::seconds(120))
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         done = q == cudaSuccess;
         if (q == cudaErrorNotReady) where = "no end in 10 s";
@@ -1935,8 +1935,23 @@ void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t
             else
                 pdl_launch(q8_mv_tc_kernel<NC, 1, 2, 32>, dim3((unsigned) ((max_n + 15) / 16), (unsigned) nj), 256,
                            (size_t) q8_tc_smem<1, 2, 32>(), s, J);
-        } else if (vec) pdl_launch(q8_mv_kernel<NC, true>, grid, kThreads, 0, s, J);
-        else pdl_launch(q8_mv_kernel<NC, false>, grid, kThreads, 0, s, J);
+        } else {
+#ifdef MAYA_USE_SYCL
+            if (vec && nj > 0 && nj <= 8) {
+                maya::ds4::xe2::Q8JobsXe2 xj{};
+                xj.nj = nj;
+                int max_c = 1;
+                for (int i = 0; i < nj; ++i) {
+                    const BfJob& b = J.j[i];
+                    xj.j[i] = {(const uint8_t*) b.w, b.ld, b.xq, b.xd, b.y, b.ycs, b.bias, b.alpha, b.k, b.n, b.ncol};
+                    if (b.ncol > max_c) max_c = b.ncol;
+                }
+                if (maya::ds4::xe2::q8_mv_xe2(xj, max_n, max_c, s)) return;
+            }
+#endif
+            if (vec) pdl_launch(q8_mv_kernel<NC, true>, grid, kThreads, 0, s, J);
+            else pdl_launch(q8_mv_kernel<NC, false>, grid, kThreads, 0, s, J);
+        }
     } else {
         // MAYA_DS4_BF16_TC (else DS4_BF16_TC; compute capability 8.0+, CUDA - q8_tc_dev's test): 1 - GEMVs of 3+
         // columns on the tensor cores (bf16_tc_kernel), where they are faster; 2 - every BF16 GEMV, so a column's sums
@@ -2091,9 +2106,15 @@ void rows(const x3::Mat& m, uint16_t* dst, bool bf16, cudaStream_t s) {
     const size_t ld = row_stride(m);
     const size_t total = (size_t) m.n * (size_t) m.k;
     const unsigned blocks = (unsigned) std::min<size_t>((total + 255) / 256, 65535);
-    if (m.fmt == kFmtQ8_0) pdl_launch(q8_rows_kernel, blocks, 256, 0, s, (const uint8_t*) m.raw, ld, m.k, m.n, dst, bf16);
-    else pdl_launch(bf16_rows_kernel, blocks, 256, 0, s, (const uint16_t*) m.raw, ld, m.k, m.n, dst, bf16);
+    if (m.fmt == kFmtQ8_0) {
+        if (!maya::ds4::xe2::q8_rows_xe2((const uint8_t*) m.raw, ld, m.k, m.n, dst, bf16, s))
+            pdl_launch(q8_rows_kernel, blocks, 256, 0, s, (const uint8_t*) m.raw, ld, m.k, m.n, dst, bf16);
+    } else pdl_launch(bf16_rows_kernel, blocks, 256, 0, s, (const uint16_t*) m.raw, ld, m.k, m.n, dst, bf16);
     check("rows");
+}
+bool q8_gemm(const x3::Mat& m, const uint16_t* x16, int ldx, int rows, float* y, int ldy, float beta, cudaStream_t s) {
+    if (m.fmt != kFmtQ8_0 || m.raw == nullptr) return false;
+    return maya::ds4::xe2::q8_gemm_xmx_s8((const uint8_t*) m.raw, row_stride(m), m.k, m.n, x16, ldx, rows, y, ldy, beta, s);
 }
 
 namespace {

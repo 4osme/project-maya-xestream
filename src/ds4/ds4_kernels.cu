@@ -1573,7 +1573,7 @@ __global__ void __launch_bounds__(kThreads) gemv_f32_pair_rows_kernel(const TW* 
 // ---------------------------------------------------------------- the router
 __global__ void __launch_bounds__(512) route_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
                                                     int n, int k, float route_scale, int* idx, float* w,
-                                                    const float* __restrict__ bias_vl, const VlBits vl) {
+                                                    const float* __restrict__ bias_vl, const VlBits vl, const unsigned long long* __restrict__ vram, float prior) {
     pdl_wait();
     pdl_trigger();
     __shared__ float sc[1024], bs[1024];
@@ -1587,7 +1587,7 @@ __global__ void __launch_bounds__(512) route_kernel(const float* __restrict__ lo
         const float l = logits[i];
         const float sp = l > 20.0f ? l : log1pf(expf(l));
         sc[i] = sqrtf(sp);
-        bs[i] = sc[i] + bias[i];
+        bs[i] = sc[i] + bias[i]; if (prior > 0.0f && vram != nullptr && vram[i] != 0ull) bs[i] += prior;
     }
     __syncthreads();
     const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
@@ -7523,11 +7523,11 @@ bool gemv_f32_pair(GateW W0, int n0, float* y0, GateW W1, int n1, float* y1, con
 }
 
 void route(const float* logits, const float* bias, int n, int k, int T, float route_scale, int* idx, float* w,
-           cudaStream_t s, const float* bias_vl, const VlBits* vl) {
+           cudaStream_t s, const float* bias_vl, const VlBits* vl, const unsigned long long* vram, float prior) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the host-routed path's, too - it never runs under graphs, the mark costs nothing)
     static const VlBits none = {};
     pdl_launch(route_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, idx, w, vl != nullptr ? bias_vl : nullptr,
-               vl != nullptr ? *vl : none);
+               vl != nullptr ? *vl : none, vram, prior > 0.0f ? prior : 0.0f);
 }
 
 __global__ void __launch_bounds__(kThreads) swiglu_f16_io_kernel(const uint16_t* __restrict__ g,
@@ -8252,7 +8252,7 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         std::fprintf(stderr, "ds4 sparse_attn: head dim %d (rows %d) not covered\n", d, ckv_fmt);
         return;
     }
-    if (a.gen != 0 && a.tree == 0 && (heads & 15) == 0 && T >= 16 && xe2::sparse_attn_xmx_bf16(q, win, (const uint8_t*) ckv, ckv_fmt == kKvFp4 ? 1 : 0, sel, sel_stride, a.t0, a.win, a.R, a.kcap, a.p0, a.lo, sink, heads, T, scale, out, s)) return; if (ckv_fmt == kKvBf16) {
+    if (a.gen != 0 && a.tree == 0 && (heads & 15) == 0 && T >= 16) { const bool xe2_f = fin != nullptr && fin->dst != nullptr && fin->dst_f16 != 0 && fin->dst_stride == d && fin->w == nullptr && fin->pdst == nullptr && fin->q8 == nullptr && fin->quant == 1 && fin->inverse == 1 && fin->pos_step == 1 && (fin->dst_og == 0 || (heads % fin->dst_og) == 0); if (xe2::sparse_attn_xmx_bf16(q, win, (const uint8_t*) ckv, ckv_fmt == kKvFp4 ? 1 : 0, sel, sel_stride, a.t0, a.win, a.R, a.kcap, a.p0, a.lo, sink, heads, T, scale, out, xe2_f ? fin->dst : nullptr, xe2_f ? fin->rd : 0, xe2_f ? fin->pos : 0, xe2_f ? fin->freqs : nullptr, xe2_f ? fin->dst_og : 0, xe2_f ? fin_done : nullptr, s)) return; } if (a.gen == 0 && a.tree == 0 && ckv_fmt == kKvFp4 && (heads & 15) == 0 && T >= 1 && T <= 5 && xe2::sparse_attn_dec_xmx_bf16(q, win, (const uint8_t*) ckv, sel, sel_stride, a.win0, a.nwin, a.nsel, sink, heads, T, scale, out, (fin != nullptr && fin->w == nullptr && fin->pdst == nullptr && fin->q8 == nullptr && fin->dst == nullptr && fin->inverse == 1 && fin->pos_ptr == nullptr && (fin->quant == 0 || fin->quant == 1)) ? fin->rd : 0, fin != nullptr ? fin->pos : 0, fin != nullptr ? fin->pos_step : 1, fin != nullptr ? fin->freqs : nullptr, (fin != nullptr && fin->w == nullptr && fin->pdst == nullptr && fin->q8 == nullptr && fin->dst == nullptr && fin->inverse == 1 && fin->pos_ptr == nullptr && (fin->quant == 0 || fin->quant == 1)) ? fin->quant : -1, fin_done, s)) return; if (ckv_fmt == kKvBf16) {
         pdl_launch(sparse_attn_kernel<false>, dim3(heads, T), kThreads, 0, s, q, win, (const uint16_t*) ckv, sel, sel_stride, a,
                    sink, heads, d, scale, out, Finish());
         return;

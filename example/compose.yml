@@ -1,0 +1,201 @@
+# Project Maya — Generic Intel Arc Xe2 (Battlemage) Podman Compose Template
+# Supports both explicitly supported Xe2 models via `.env` (`MAYA_ENGINE=qwen4` or `MAYA_ENGINE=ds4`):
+#   - Qwen4-35B-A3B        (maya-qwen4-sycl)
+#   - DeepSeek-V4.1-Flash  (maya-ds4)
+#
+# Quick Start:
+#   cp example/compose.yml ./compose.yml
+#   cp example/example.env ./.env
+#   # Edit `.env` for your GPU(s) (B570 / B580 / Pro B60 / Pro B70 / multi-GPU),
+#   # model choice (`MAYA_ENGINE`), and local paths.
+#   podman compose up -d
+#   podman compose logs -f
+#   podman compose down
+#
+# Endpoints:
+#   WebUI : http://<host>:<MAYA_PORT>/
+#   API   : http://<host>:<MAYA_PORT>/v1
+
+services:
+  maya-xe2:
+    image: ${MAYA_IMAGE:?Set MAYA_IMAGE in .env}
+    container_name: ${MAYA_CONTAINER_NAME:-maya-xe2}
+    restart: unless-stopped
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - keep-groups
+    security_opt:
+      - label=disable
+    ipc: host
+    network_mode: host
+    env_file:
+      - .env
+    environment:
+      PYTHONPATH: "/opt/maya:/opt/maya/tools"
+    volumes:
+      # Mount model directory at the same path inside the container so pack metadata resolves directly.
+      - ${MAYA_MODEL_DIR:?Set MAYA_MODEL_DIR in .env}:${MAYA_MODEL_DIR:?Set MAYA_MODEL_DIR in .env}:ro
+      # Optional: mount a host-built binary over /opt/maya/build/engine (or omit if baked into image).
+      - ${MAYA_BIN:?Set MAYA_BIN in .env}:/opt/maya/build/engine:ro
+      - ./serve:/opt/maya/serve:ro
+      - ./tools:/opt/maya/tools:ro
+      - ${MAYA_SYCL_CACHE_DIR:-/tmp/sycl_cache}:/root/.cache
+      - maya_xe2_data:/root/.maya
+    entrypoint: ["/bin/bash", "-lc"]
+    command:
+      - |
+        if [ -f /opt/intel/oneapi/setvars.sh ]; then
+          source /opt/intel/oneapi/setvars.sh --force >/dev/null 2>&1 || true
+        fi
+        set -e
+        PY_BIN="${MAYA_PYTHON:-}"
+        if [ -z "$PY_BIN" ]; then
+          if [ -x /opt/ds4-venv/bin/python ]; then
+            PY_BIN=/opt/ds4-venv/bin/python
+          else
+            PY_BIN="$(command -v python3)"
+          fi
+        fi
+
+        "$PY_BIN" - << "PY"
+        import json, os, pathlib, sys
+
+        def is_truthy(v, default=False):
+            if v is None:
+                return default
+            return str(v).strip().lower() not in ("", "0", "false", "no", "off", "none")
+
+        def env_str(k, default=""):
+            return os.environ.get(k, default).strip()
+
+        engine = env_str("MAYA_ENGINE", "qwen4").lower()
+        pack = os.environ["MAYA_PACK"]
+        exe = env_str("MAYA_ENGINE_EXE_IN_CONTAINER", "/opt/maya/build/engine")
+        gpus = env_str("MAYA_GPUS", "0")
+        ctx = env_str("MAYA_CONTEXT", "32768")
+        vision_on = is_truthy(os.environ.get("MAYA_VISION", "1"), True)
+        host = env_str("MAYA_BIND", "0.0.0.0")
+        port = int(env_str("MAYA_PORT", "8080"))
+
+        base_env = {
+            "ONEAPI_DEVICE_SELECTOR": env_str("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu"),
+            "SYCL_CACHE_PERSISTENT": env_str("SYCL_CACHE_PERSISTENT", "1"),
+        }
+        if env_str("MAYA_SYCL_MULTI_DEVICE"):
+            base_env["MAYA_SYCL_MULTI_DEVICE"] = env_str("MAYA_SYCL_MULTI_DEVICE")
+
+        if engine == "qwen4":
+            args = [
+                "--pack", pack,
+                "--gpus", gpus,
+                "--max-context", ctx,
+                "--prefill-batch", env_str("QWEN4_PREFILL_BATCH", "2048"),
+                "--kv-quant", env_str("QWEN4_KV_QUANT", "i8"),
+                "--xmx-dot", env_str("QWEN4_XMX_DOT", "subbyte"),
+            ]
+            split = env_str("QWEN4_LAYERS_PER_GPU")
+            if split:
+                args += ["--layers-per-gpu", split]
+            vram_mib = env_str("QWEN4_VRAM_MIB")
+            if vram_mib:
+                args += ["--vram-mib", vram_mib]
+            if is_truthy(os.environ.get("QWEN4_MTP", "1"), True):
+                args += [
+                    "--mtp",
+                    "--mtp-quant", env_str("QWEN4_MTP_QUANT", "w4"),
+                    "--mtp-steps", env_str("QWEN4_MTP_STEPS", "2"),
+                ]
+            else:
+                args.append("--no-mtp")
+            if is_truthy(os.environ.get("QWEN4_PLE_RAM", "0"), False):
+                args.append("--ple-ram")
+            if is_truthy(os.environ.get("QWEN4_ALLOW_RAM_OFFLOAD", "0"), False):
+                args.append("--allow-ram-offload")
+                args += ["--cpu-cold-experts", env_str("QWEN4_CPU_COLD_EXPERTS", "auto")]
+            if not vision_on:
+                args.append("--no-vision")
+
+            if env_str("QWEN4_PLE_THREADS"):
+                base_env["MAYA_PLE_THREADS"] = env_str("QWEN4_PLE_THREADS")
+
+            eff_map = {"xhigh": "max", "high": "high", "low": "low", "off": "none"}
+            effort = eff_map.get(env_str("MAYA_EFFORT", "high").lower(), env_str("MAYA_EFFORT", "high"))
+            tokenizer = pack
+            installer = {"family": "qwen4moe", "quant": pathlib.Path(pack).name}
+
+        elif engine == "ds4":
+            dspark = env_str("DS4_DSPARK", "on").lower()
+            args = [
+                "--pack", pack,
+                "--gpus", gpus,
+                "--tp", env_str("DS4_TP", "1"),
+                "--threads", env_str("DS4_THREADS", "off"),
+                "--max-context", ctx,
+                "--prefill-chunk", env_str("DS4_PREFILL_CHUNK", "2048"),
+                "--window", env_str("DS4_WINDOW", "2048"),
+                "--dspark", dspark,
+                "--suffix-draft", env_str("DS4_SUFFIX_DRAFT", "0"),
+                "--mmap-experts", env_str("DS4_MMAP_EXPERTS", "on"),
+            ]
+            if is_truthy(os.environ.get("DS4_NO_EXPERT_CACHE", "1"), True):
+                args.append("--no-expert-cache")
+            if is_truthy(os.environ.get("DS4_PROFILE_READONLY", "1"), True):
+                args.append("--profile-readonly")
+            if not vision_on:
+                args += ["--vision", "off"]
+            par = env_str("DS4_PARALLEL", "1")
+            if par.isdigit() and int(par) > 1:
+                args += ["--parallel", par]
+
+            # Forward any explicitly set DS4_* tuning variables from .env to the engine.
+            skip_draft = dspark in ("none", "off", "0", "false")
+            for k, v in os.environ.items():
+                if not k.startswith("DS4_") or v == "":
+                    continue
+                if k in (
+                    "DS4_TP", "DS4_THREADS", "DS4_PREFILL_CHUNK", "DS4_WINDOW",
+                    "DS4_DSPARK", "DS4_SUFFIX_DRAFT", "DS4_MMAP_EXPERTS",
+                    "DS4_NO_EXPERT_CACHE", "DS4_PROFILE_READONLY", "DS4_PARALLEL",
+                ):
+                    continue
+                if skip_draft and k in ("DS4_DRAFT_GPU", "DS4_DRAFT_VRAM"):
+                    continue
+                base_env[k] = v
+
+            effort = env_str("MAYA_EFFORT", "high")
+            tokenizer = str(pathlib.Path(pack) / "tokenizer")
+            installer = {"family": "deepseek", "quant": pathlib.Path(pack).parent.name}
+
+        else:
+            sys.exit(f"Unsupported MAYA_ENGINE={engine!r} (expected 'qwen4' or 'ds4')")
+
+        cfg = {
+            "exe": exe,
+            "tokenizer": tokenizer,
+            "model_name": env_str("MAYA_MODEL_NAME", f"maya-{engine}"),
+            "args": args,
+            "env": base_env,
+            "host": host,
+            "port": port,
+            "reasoning_effort": effort,
+            "sampling": {
+                "temperature": float(env_str("MAYA_TEMPERATURE", "0.2")),
+                "top_p": float(env_str("MAYA_TOP_P", "0.95")),
+                "top_k": int(env_str("MAYA_TOP_K", "40")),
+            },
+            "backend": "intel",
+            "installer": installer,
+        }
+        pathlib.Path("/tmp/maya-xe2.json").write_text(
+            json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        PY
+        exec "$PY_BIN" -u /opt/maya/serve/server.py \
+          --engine maya \
+          --config /tmp/maya-xe2.json \
+          --host "${MAYA_BIND:-0.0.0.0}" \
+          --port "${MAYA_PORT:-8080}"
+
+volumes:
+  maya_xe2_data:

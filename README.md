@@ -212,3 +212,22 @@ python3 serve/qwen4_sycl_server.py \
   --binary /opt/maya/build/maya-qwen4-sycl \
   --extra-args "--gpus 0 --ple-ram --mtp --mtp-quant w4 --mtp-steps 2"
 ```
+
+---
+
+## Generic Intel Arc Xe2 Compose & Environment Guide (`Qwen4-35B-A3B` / `DeepSeek-V4.1-Flash`)
+
+This fork explicitly supports **Qwen4-35B-A3B (`maya-qwen4-sycl`)** and **DeepSeek-V4.1-Flash (`maya-ds4`)** on Intel Arc Xe2 (Battlemage: B570 / B580 / Pro B60 / Pro B70 / multi-GPU). Model- and GPU-agnostic templates and the complete Xe2 SYCL environment variable reference live under `example/`:
+
+- Unified Podman Compose template (`MAYA_ENGINE=qwen4` or `ds4`): [example/compose.yml](./example/compose.yml)
+- Configuration guide & `.env` template: [example/example.env](./example/example.env)
+- Hardware tuning notes & Xe2 SYCL environment variable reference: [example/README.md](./example/README.md)
+
+---
+
+## Acknowledgements
+
+- **[mw00/project-maya](https://github.com/mw00/project-maya)** upstream for the multi-GPU inference engine and DeepSeek-V4.1 / Qwen4 foundations.
+- **[kusuriya-labs/shelf](https://github.com/kusuriya-labs/shelf)** for the EXL3-INT8 (`mul24`) quantization and inference design concept behind the Xe2 EXL3-INT8 backend.
+- **[15yen/xolotl-ds41-rtx5090-opt](https://github.com/15yen/xolotl-ds41-rtx5090-opt)** for the asymmetric DSpark VRAM budgeting (`DS4_DRAFT_VRAM`), VRAM routing-prior (`DS4_ROUTE_PRIOR`), and DeepSeek-V4.1-Flash RAM-offload optimization insights.
+- **[exllamav3](https://github.com/turboderp-org/exllamav3)** and **[ISTA-DASLab](https://github.com/IST-DASLab)** for the EXL3 / QTIP trellis quantization foundations.
