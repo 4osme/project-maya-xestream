@@ -338,10 +338,22 @@ class LoopGuard:
 # one reply: three files read, three commands run) are legitimate: dropping "the repeats" would cut a call in half and
 # hand the client broken JSON.  So a loop whose repeated tokens touch a tool call is never cut and never closes the
 # thinking; a loop inside one call's own text (a line written again and again) only gets the short repetition
-# penalty, once a call.  Outside tool calls nothing changes.
+# penalty, once a call (unless the single call keeps looping past TOOL_BODY_STOP_TOKENS, or a single reply floods
+# runaway repeated / consecutive tool invocations inside a multi-call block such as DeepSeek's <｜DSML｜ calls>).
+# Outside tool calls nothing changes.
 _TOOL_OPEN = re.compile(r"<tool_call>|<｜DSML｜\s*(?:tool_)?calls[^>]*>")
 _TOOL_CLOSE = re.compile(r"</tool_call>|</｜DSML｜\s*(?:tool_)?calls\s*>")
+_INVOKE_OPEN = re.compile(r'<｜DSML｜\s*invoke\s+name="([^"]+)"[^>]*>|<tool_call>\s*([A-Za-z0-9_.:-]+)')
+_INVOKE_CLOSE = re.compile(r"</｜DSML｜\s*invoke\s*>|</tool_call>")
 _TAIL = 48              # the text kept to find a marker split across tokens
+TOOL_CALL_PENALTY_DUP = 6    # identical invocations in one reply -> short repetition penalty (at invoke end)
+TOOL_CALL_STOP_DUP = 10      # identical invocations in one reply -> clean STOP (at invoke end)
+TOOL_CALL_STOP_DUP_DISTINCT = 2  # >=2 distinct calls each duplicated in one reply (e.g. [A,B,C,D,A,B,...]) -> STOP
+TOOL_CALL_PENALTY_RUN = 16   # consecutive invokes of the same tool in one reply -> short repetition penalty
+TOOL_CALL_STOP_RUN = 24      # consecutive invokes of the same tool in one reply -> clean STOP (at invoke end)
+TOOL_CALL_STOP_TOTAL = 40    # total invokes in one reply -> clean STOP (at invoke end)
+TOOL_BODY_STOP_TOKENS = 4096 # persistent periodic loop inside one giant tool call after penalty expires -> STOP
+_INVOKE_BODY_CAP = 4096      # max chars captured per invocation for exact-duplicate detection
 
 
 class ToolSafeGuard(LoopGuard):
@@ -360,6 +372,17 @@ class ToolSafeGuard(LoopGuard):
         self.call_n = 0                         # the tokens written in the tool call now
         self.since_tool = 1 << 60               # the tokens written since the last one in a tool call
         self.tail = ""
+        # Per-reply completed-invocation flood tracker (catches runaway <｜DSML｜ invoke> / <tool_call> loops)
+        self._inv_tail = ""
+        self._inv_active = False
+        self._inv_name = ""
+        self._inv_buf = ""
+        self._inv_total = 0
+        self._inv_last_name = ""
+        self._inv_same_run = 0
+        self._inv_counts: Counter = Counter()
+        self._inv_dup_penalised = False
+        self._inv_run_penalised = False
 
     def _follow(self, text: str) -> bool:
         """Read token text for the markers; True when it is in a tool call (or ends one)."""
@@ -376,6 +399,65 @@ class ToolSafeGuard(LoopGuard):
         self.tail = buf[-_TAIL:]
         return was or self.in_tool
 
+    def _follow_invokes(self, text: str, written: int) -> Action | None:
+        """Track completed tool invocations (</｜DSML｜ invoke> or </tool_call>) within one reply and return
+        a PENALTY or clean STOP at the invoke boundary if the model floods repeated/consecutive tool calls."""
+        buf = self._inv_tail + (text or "")
+        act: Action | None = None
+        while True:
+            if not self._inv_active:
+                m = _INVOKE_OPEN.search(buf)
+                if m is None:
+                    self._inv_tail = buf[-_TAIL:]
+                    break
+                self._inv_active = True
+                self._inv_name = (m.group(1) or m.group(2) or "").strip()
+                self._inv_buf = ""
+                buf = buf[m.end():]
+            else:
+                m = _INVOKE_CLOSE.search(buf)
+                if m is None:
+                    keep = max(0, len(buf) - _TAIL)
+                    if keep and len(self._inv_buf) < _INVOKE_BODY_CAP:
+                        self._inv_buf += buf[:keep][:_INVOKE_BODY_CAP - len(self._inv_buf)]
+                    self._inv_tail = buf[keep:]
+                    break
+                if len(self._inv_buf) < _INVOKE_BODY_CAP:
+                    self._inv_buf += buf[:m.start()][:_INVOKE_BODY_CAP - len(self._inv_buf)]
+                name = self._inv_name
+                key = (name, " ".join(self._inv_buf.split()))
+                self._inv_active = False
+                self._inv_name = ""
+                self._inv_buf = ""
+                buf = buf[m.end():]
+
+                self._inv_total += 1
+                self._inv_counts[key] += 1
+                if name and name == self._inv_last_name:
+                    self._inv_same_run += 1
+                else:
+                    self._inv_last_name = name
+                    self._inv_same_run = 1
+                    self._inv_run_penalised = False
+
+                dup = self._inv_counts[key]
+                dup_distinct = sum(1 for c in self._inv_counts.values() if c >= 2)
+                if dup >= TOOL_CALL_STOP_DUP:
+                    act = Action(STOP, 64, float(dup), 0, "tool call", written)
+                elif dup_distinct >= TOOL_CALL_STOP_DUP_DISTINCT:
+                    act = Action(STOP, 64, float(dup_distinct), 0, "tool call", written)
+                elif self._inv_same_run >= TOOL_CALL_STOP_RUN:
+                    act = Action(STOP, 64, float(self._inv_same_run), 0, "tool call", written)
+                elif self._inv_total >= TOOL_CALL_STOP_TOTAL:
+                    act = Action(STOP, 64, float(self._inv_total), 0, "tool call", written)
+                elif dup >= TOOL_CALL_PENALTY_DUP and not self._inv_dup_penalised:
+                    self._inv_dup_penalised = True
+                    act = Action(PENALTY, 64, float(dup), 0, "tool call", written)
+                elif self._inv_same_run >= TOOL_CALL_PENALTY_RUN and not self._inv_run_penalised:
+                    self._inv_run_penalised = True
+                    act = Action(PENALTY, 64, float(self._inv_same_run), 0, "tool call", written)
+        return act
+
     def push(self, t: int, written: int | None = None) -> Action | None:
         if self.piece is None:
             return super().push(t, written)
@@ -383,8 +465,16 @@ class ToolSafeGuard(LoopGuard):
         inside = self._follow(text)
         self.since_tool = 0 if inside else self.since_tool + 1
         self.call_n += self.in_tool
+        w_at = written if written is not None else self.det.n + 1
+        inv_act = self._follow_invokes(text, w_at)
         thinking = self.in_think                 # (before push: its think_end token ends it first)
         act = super().push(t, written)
+        if inv_act is not None:
+            if act is not None:
+                self.events.pop()
+                self.hits[act.where] -= 1
+            self.events.append(inv_act)
+            return inv_act
         if act is None and self.storm is not None and thinking and not inside:
             # (the thinking's words, for a fragment storm: the token's pieces, and at its end the word it ends in)
             hit = self.storm.flush() if t == self.think_end else self.storm.feed(text)
@@ -396,8 +486,14 @@ class ToolSafeGuard(LoopGuard):
             return act                          # (no loop, or one wholly outside the tool calls: as ever)
         self.events.pop()                       # a loop that touches a tool call: not counted, nothing dropped
         self.hits[act.where] -= 1
-        if not self.in_tool or self.tool_penalised or self.call_n < act.period + act.drop:
+        if not self.in_tool or self.call_n < act.period + act.drop:
             return None                         # (a loop of whole calls, or one this call began with: nothing)
+        if self.tool_penalised:
+            if self.call_n >= TOOL_BODY_STOP_TOKENS and w_at >= self.until:
+                act = act._replace(kind=STOP, drop=0, where="tool call")
+                self.events.append(act)
+                return act
+            return None
         self.tool_penalised = True              # (inside one call's text: only the penalty, the tokens stay)
         act = act._replace(kind=PENALTY, drop=0, where="tool call")
         self.events.append(act)
@@ -609,21 +705,40 @@ def _cycle(calls: list[tuple]) -> tuple[int, int]:
     return 0, 0
 
 
+def _dedup_round(r: list[tuple]) -> list[tuple]:
+    """Order-preserving deduplication of one assistant round by (name, arguments): a duplicated batch
+    [A, B, C, D, A, B, C, D] keeps the same ordered signature [A, B, C, D] as [A, B, C, D], while a
+    reordered batch [D, C, B, A] still produces a different signature."""
+    seen: set[tuple] = set()
+    out: list[tuple] = []
+    for c in r:
+        k = c[:2]
+        if k not in seen:
+            seen.add(k)
+            out.append(c)
+    return out
+
+
 def _batch(rounds: list[list[tuple]]) -> list[tuple[tuple, int]]:
     """Repeated multi-call batches across consecutive assistant turns: for the trailing run of rounds that share
-    the last round's (name, arguments) sequence (width >= 2), return ((name, arguments), streak) for each call
-    position whose result stayed stuck across at least TOOL_REPS consecutive rounds at the tail (exact result for
-    `sleep` polls, gist otherwise)."""
-    if len(rounds) < TOOL_REPS or len(rounds[-1]) < 2:
+    the last round's ordered unique (name, arguments) sequence (width >= 2), return ((name, arguments), streak) for
+    each call position whose result stayed stuck across at least TOOL_REPS consecutive rounds at the tail (exact
+    result for `sleep` polls, gist otherwise)."""
+    if len(rounds) < TOOL_REPS:
         return []
-    last = rounds[-1]
+    last = _dedup_round(rounds[-1])
+    if len(last) < 2:
+        return []
     sig = [c[:2] for c in last]
-    run = 1
-    while run < len(rounds) and [c[:2] for c in rounds[-1 - run]] == sig:
-        run += 1
-    if run < TOOL_REPS:
+    matched = [last]
+    while len(matched) < len(rounds):
+        prev = _dedup_round(rounds[-1 - len(matched)])
+        if [c[:2] for c in prev] != sig:
+            break
+        matched.append(prev)
+    if len(matched) < TOOL_REPS:
         return []
-    matched = rounds[-run:]
+    matched.reverse()
     idx = 2 if any("sleep" in c[1] for c in last) else 3
     stuck = []
     for j, ref in enumerate(last):

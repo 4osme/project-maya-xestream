@@ -361,6 +361,57 @@ class ToolCalls(unittest.TestCase):
             g.push(t)
         self.assertFalse(g.in_tool)
 
+    def test_dsml_runaway_duplicate_invokes_stop_cleanly(self):
+        one = ('<｜DSML｜ invoke name="shell"><｜DSML｜ parameter name="command" string="true">git status'
+               "</｜DSML｜ parameter></｜DSML｜ invoke>\n")
+        text = "Checking.\n<｜DSML｜ calls>\n" + one * 20 + "</｜DSML｜ calls>"
+        acts, kept = self.feed(self.guard(), text)
+        self.assertTrue(any(a.kind == LG.PENALTY and a.drop == 0 for a in acts), acts)
+        self.assertEqual(acts[-1].kind, LG.STOP)
+        self.assertEqual(acts[-1].drop, 0)
+        self.assertTrue(kept.endswith("</｜DSML｜ invoke>"))
+        self.assertEqual(kept.count("</｜DSML｜ invoke>"), LG.TOOL_CALL_STOP_DUP)
+
+    def test_dsml_runaway_varying_shell_invokes_stop_cleanly(self):
+        invokes = "".join(
+            f'<｜DSML｜ invoke name="shell"><｜DSML｜ parameter name="command" string="true">'
+            f"sed -n '{i * 100 + 1},{(i + 1) * 100}p' src/main.cpp</｜DSML｜ parameter></｜DSML｜ invoke>\n"
+            for i in range(40)
+        )
+        text = "Inspecting.\n<｜DSML｜ calls>\n" + invokes + "</｜DSML｜ calls>"
+        acts, kept = self.feed(self.guard(), text)
+        self.assertEqual([a.kind for a in acts], [LG.PENALTY, LG.STOP])
+        self.assertTrue(all(a.drop == 0 for a in acts))
+        self.assertTrue(kept.endswith("</｜DSML｜ invoke>"))
+        self.assertEqual(kept.count("</｜DSML｜ invoke>"), LG.TOOL_CALL_STOP_RUN)
+
+    def test_dsml_moderate_parallel_batch_stays_untouched(self):
+        invokes = "".join(
+            f'<｜DSML｜ invoke name="read"><｜DSML｜ parameter name="path" string="true">'
+            f"src/file_{i}.cpp</｜DSML｜ parameter></｜DSML｜ invoke>\n"
+            for i in range(8)
+        )
+        text = "Reading.\n<｜DSML｜ calls>\n" + invokes + "</｜DSML｜ calls>"
+        acts, kept = self.feed(self.guard(), text)
+        self.assertEqual(acts, [])
+        self.assertEqual(kept, text)
+
+    def test_dsml_duplicated_four_call_batch_stops_cleanly(self):
+        # Reproduces seq-294: 4 distinct shell commands repeated twice in one reply ([A,B,C,D,A,B,C,D])
+        four = [
+            f'<｜DSML｜ invoke name="shell"><｜DSML｜ parameter name="command" string="true">'
+            f"grep -rn pattern_{i} src/</｜DSML｜ parameter></｜DSML｜ invoke>\n"
+            for i in range(4)
+        ]
+        text = "Inspecting.\n<｜DSML｜ calls>\n" + "".join(four + four) + "</｜DSML｜ calls>"
+        acts, kept = self.feed(self.guard(), text)
+        self.assertEqual(len(acts), 1)
+        self.assertEqual(acts[0].kind, LG.STOP)
+        self.assertEqual(acts[0].drop, 0)
+        self.assertTrue(kept.endswith("</｜DSML｜ invoke>"))
+        # Stops as soon as the 2nd distinct command repeats (6 invokes instead of 8+)
+        self.assertEqual(kept.count("</｜DSML｜ invoke>"), 6)
+
 
 class Settings(unittest.TestCase):
     def test_on_by_default_and_the_ways_to_turn_it_off(self):
@@ -949,6 +1000,42 @@ class MultiToolBatch(unittest.TestCase):
         svc.prepare(msgs, tools, dict(kw), 100)
         self.assertEqual(seen[-1][-1], {"role": "user", "content": LG.tool_note(LG.ToolRepeat("bash", 3))})
         self.assertEqual(svc.metrics()["loop_guard"]["tool_repeats"], 1)
+
+    def test_duplicated_batch_preserves_streak_and_blocks_all_four(self):
+        # 5 rounds of [A,B,C,D] followed by a duplicated round [A,B,C,D,A,B,C,D] must NOT reset streak!
+        five = self.repro_rounds(4, 5)
+        dup_round = five[-1] + five[-1]
+        msgs = self.batch_messages(five + [dup_round])
+        rep = LG.tool_repeat(msgs)
+        self.assertEqual(rep, LG.ToolRepeat("bash", 6))
+        blk = LG.tool_blocked(msgs)
+        self.assertEqual(len(blk), 4)
+        self.assertTrue(all(v == LG.ToolRepeat("bash", 6) for v in blk.values()))
+
+    def test_server_blocks_repeated_multi_tool_batch_and_steers_away(self):
+        from serve.frontend import openai_to_messages
+        four_cmds = [f"check-{i}" for i in range(4)]
+        batch_4 = "".join(call_text(c) for c in four_cmds)
+        batch_8 = batch_4 + batch_4
+        other = "ls -la device/samsung/e1q"
+        eng = ScriptEngine(Tok(), batch_4, batch_8, call_text(other))
+        svc = Server().service(eng)
+        msgs = self.batch_messages(self.repro_rounds(4, 5))
+        _, tools, kw = openai_to_messages({"messages": [], "tools": [
+            {"type": "function", "function": {"name": "bash", "parameters": {}}}]})
+        ids, thinking, max_new = svc.prepare(msgs, tools, kw, 2000)
+        self.assertIsNotNone(kw.get("_blocked"))
+        events, done = [], None
+        for kind, x in svc.run(ids, thinking, tools, max_new, {"_blocked": kw.get("_blocked")}, threading.Event()):
+            if kind == "event":
+                events.append(x)
+            elif kind == "done":
+                done = x
+        calls = [e.call.arguments["command"] for e in events if e.kind == "tool_call"]
+        self.assertEqual(calls, [other])
+        self.assertEqual(done["finish"], "stop")
+        self.assertEqual(svc.metrics()["loop_guard"]["tool_blocked"], 2)
+        self.assertEqual(len(eng.prompts), 3)
 
 
 class ToolBlock(unittest.TestCase):

@@ -27586,7 +27586,7 @@ struct Model::Impl {
             const bool vl = l.gate_bias_vl != nullptr && vl_bits(p0 + r0, nr, vb);
             route(c.glog + (size_t) r0 * 1024, l.gate_bias, l.n_exp, l.k_exp, nr, g.route_scale,
                   c.ridx + (size_t) r0 * kPicks, c.rw + (size_t) r0 * kPicks, s, l.gate_bias_vl, vl ? &vb : nullptr);
-        }
+        } if (const char* cd = std::getenv("DS4_CAL_DUMP_DIR"); cd != nullptr && cd[0] != '\0' && mi == 0 && !l.mtp) { CK(cudaStreamSynchronize(s)); std::vector<uint16_t> hx((size_t)T*(size_t)D); std::vector<int> hr((size_t)T*(size_t)kPicks), hp((size_t)T*(size_t)l.k_exp); CK(cudaMemcpy(hx.data(), c.x16, hx.size()*2, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(hr.data(), c.ridx, hr.size()*4, cudaMemcpyDeviceToHost)); for (int ti=0;ti<T;++ti) for (int ki=0;ki<l.k_exp;++ki) hp[(size_t)ti*l.k_exp+ki]=hr[(size_t)ti*kPicks+ki]; std::lock_guard<std::mutex> lk(dump_mu); char pb[512]; std::snprintf(pb,sizeof(pb),"%s/x_l%02d.f16",cd,l.il); if (std::FILE* fx=std::fopen(pb,"ab")){std::fwrite(hx.data(),2,hx.size(),fx);std::fclose(fx);} std::snprintf(pb,sizeof(pb),"%s/ridx_l%02d.i32",cd,l.il); if (std::FILE* fr=std::fopen(pb,"ab")){std::fwrite(hp.data(),4,hp.size(),fr);std::fclose(fr);} }
         if (hpp && !side && !hp_ensure(*stage, d, c.C, err)) return false;
         if (l.n_exp <= 512) {
             VsPack512 vp{};
@@ -28215,7 +28215,7 @@ struct Model::Impl {
                     EgBatch b;
                     static const bool profile = std::getenv("DS4_EG_PROFILE") != nullptr;
                     const double t0 = now_ms();
-                    p->eg_issue(run.p0[(size_t) start], total, li, scratch.data(), b, false, false, true);
+                    p->eg_issue(run.p0[(size_t) start], total, li, scratch.data(), b, false, false, false);
                     const double t1 = now_ms();
                     p->eg_io.submit_zones(b, zone);
                     const double t2 = now_ms();
@@ -28689,7 +28689,7 @@ struct Model::Impl {
             if (eg_pf != nullptr) eg_pf->finish_chunk(k);
             c.eg_read_seq[sl].store(run.seq[(size_t) k], std::memory_order_release);
         };
-        const bool eg_late0 = !egs.empty() && eg_late_on() && eg_pf == nullptr && pk.eg_layers <= 8;
+        const bool eg_late0 = !egs.empty() && eg_late_on() && pk.eg_layers <= 8;
         std::future<void> eg_next;
         if (!egs.empty() && eg_src == di) {
             eg_next = std::async(std::launch::async, [read_eg, eg_late0, nk, this] {
@@ -31818,7 +31818,7 @@ struct Model::Impl {
                                       std::max(0, std::atoi(std::getenv("DS4_EG_ZONE_KB"))) : 0;
         static const int eg_prefetch_chunks = std::getenv("DS4_ENGRAM_PREFETCH_CHUNKS") ?
                                               std::max(-1, std::atoi(std::getenv("DS4_ENGRAM_PREFETCH_CHUNKS"))) : -1;
-        if (eg_prefetch_on && devs.size() == 1 && eg_cache.capacity() > 0) {
+        if (eg_prefetch_on && (devs.size() == 1 || !lm) && eg_cache.capacity() > 0) {
             std::vector<std::pair<int, int>> units;
             size_t lookups = 0;
             const size_t cols = (size_t) (pk.eg_ngram - 1) * pk.eg_heads;

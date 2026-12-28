@@ -38,7 +38,7 @@ Because Xe2 cards span **10 GB (B570)**, **12 GB (B580)**, **24 GB (Pro B60)**, 
   - If your card has tight VRAM (10–24 GB), start with `DS4_DSPARK=none` or cap drafter experts via `DS4_DRAFT_VRAM` (e.g. `80,56,44` uses ~3.8 GB VRAM instead of ~7.4 GB when paired with a 43-layer `expert-profile.bin`).
 - **Multi-GPU (e.g. secondary GPU + high-bandwidth streaming GPU)**:
   - Set `MAYA_GPUS` and `DS4_SPLIT` (sum = `40`) so early layers stay 100% resident on the secondary GPU while the high-bandwidth / PCIe Gen5 GPU handles streaming layers and `DS4_DRAFT_GPU`.
-  - Use `DS4_ROUTE_PRIOR=0` for 100% unbiased exact routing, or `DS4_ROUTE_PRIOR=0.3` for higher VRAM hit rate without prose repetition.
+  - Keep `DS4_ROUTE_PRIOR=0` for 100% unbiased exact routing (values like `0.3` severely distort expert selection on partial-VRAM setups and can cause grammar degradation or tool-call loops).
 - **Narrow PCIe or AVX-512 Host CPU**:
   - If PCIe bandwidth is narrow (e.g. Gen4 x4) or the host has AVX-512, try `DS4_THREADS=on` with `DS4_SYNC_CPU_N=1..2` to offload the lightest streamed experts to the CPU in parallel.
 - **Text-only (no Vision downloaded)**:
@@ -99,5 +99,13 @@ Because Xe2 cards span **10 GB (B570)**, **12 GB (B580)**, **24 GB (Pro B60)**, 
 | `DS4_PROMPT_FAST` | `0` | Enable fused `fo` FP16 epilogue inside `sparse_attn_xmx_bf16` during Prefill (reduces FP32 `c.o` DRAM traffic). |
 | `DS4_DRAFT_GPU` | auto | GPU ordinal holding DSpark/MTP drafter blocks. |
 | `DS4_DRAFT_VRAM` | uncapped | Comma-separated per-block VRAM expert caps for MTP 0..2 (e.g. `80,56,44` to fit DSpark alongside RAM-pinned main experts). |
-| `DS4_ROUTE_PRIOR` | `0` | Routing prior favoring VRAM-resident experts during `DS4_SYNC=1` decode (`0` = unbiased exact routing; `0.3` = balanced speed; Prefill always stays unbiased). |
+| `DS4_ROUTE_PRIOR` | `0` | Routing prior favoring VRAM-resident experts during `DS4_SYNC=1` decode (`0` = unbiased exact routing, strongly recommended; values >= `0.1` degrade reasoning/grammar and can induce loops when most experts are offloaded; Prefill always stays unbiased). |
 | `DS4_HC_INV_REUSE`, `DS4_EG_RANDOM`, `DS4_FIN_FOLD`, `DS4_KV_ONE`, `DS4_DECODE_TRIM`, `DS4_ROUTE_FUSE` | — | Upstream `maya-ds4` decode fusion / fast-path flags (set `1` / `15` / `2` as shown in `example.env`). |
+| `DS4_EG_LATE` | `1` | Overlap each Engram table's reads with the layers before its Engram layer instead of waiting for all tables at chunk start. |
+| `DS4_ENGRAM_PREFETCH` | `0` | Prefetch Engram rows ahead of consumption into the row cache (supported on single-GPU and multi-GPU chunk-major prefill). Keep `0` by default: direct late reads + `DS4_ENGRAM_THREADS=64` + cache are faster than prefetch for both FP8 and Q6_K Engram in cold 16K benchmarks. |
+| `DS4_ENGRAM_PREFETCH_CHUNKS` | `-1` | Prefetch window in chunks (`-1` auto: whole prompt when it fits the cache budget, else bounded; `0` whole prompt). |
+| `DS4_PROMPT_EG_AHEAD` | `1` | Read ahead the next chunk's Engram rows for multi-chunk prompts. |
+| `DS4_ENGRAM_THREADS` | `64` | Engram reader threads (Linux queue depth for random row reads; scale with NVMe queue depth). |
+| `DS4_ENGRAM_CACHE_MB` | `512` | Engram row-cache budget in MB (`0` disables). |
+| `DS4_EG_DEDUP`, `DS4_EG_ZONE_KB`, `DS4_EG_SORT_MODE` | `1`, `1`, auto | Sort/deduplicate Engram reads by file offset; `EG_ZONE_KB` groups nearby rows into one `pread` (keep small, e.g. `1`–`4` KiB, to avoid over-reading sparse tables). |
+| `DS4_IO_QD` | `64` | Windows IOCP queue depth for streamed reads (on Linux the Engram reader threads provide the queue depth). |

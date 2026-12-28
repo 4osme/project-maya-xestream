@@ -5532,22 +5532,25 @@ class Service:
         info = getattr(self.engine, "info", None)
         return isinstance(info, dict) and info.get("engine_kind") == "qwen4moe"
 
+    def _block_call_end(self) -> str:
+        if getattr(self.template, "deepseek", False):
+            from serve.ds41_encoding import dsml_token, tool_calls_block_name
+            # The parser rewrites DSML into CALL_END internally; the prompt and generated token IDs still use
+            # the original DSML. Slice after the outer block, not an invoke or a legacy tag inside an argument.
+            return f"</{dsml_token}{tool_calls_block_name}>"
+        if getattr(self.template, "hy4", False):   # (Hy4-flash: the end of its wrapper, after the last call's own)
+            return "</tool_calls%s>" % self.template.hy4_tag
+        if getattr(self.template, "nemochonk", False):
+            return "</s>"
+        return CALL_END
+
     def _block_suffixes(self, blocked, tools, kwargs):
         """{(name, args): (ToolRepeat, ids, thinks)}: for each blocked call (loop_guard.tool_blocked) the prompt that
         follows the model's completed tool-call block when the server answers it itself - its turn close, the tool
         result loop_guard.block_result, a user message loop_guard.block_note and the next assistant turn's opening
         (`thinks`: that opening is an open thinking block, which run() starts with loop_guard.block_steer).  None for
         a template with no supported call boundary or one that does not render a turn as a prefix of the next."""
-        call_end = CALL_END
-        if getattr(self.template, "deepseek", False):
-            from serve.ds41_encoding import dsml_token, tool_calls_block_name
-            # The parser rewrites DSML into CALL_END internally; the prompt and generated token IDs still use
-            # the original DSML. Slice after the outer block, not an invoke or a legacy tag inside an argument.
-            call_end = f"</{dsml_token}{tool_calls_block_name}>"
-        elif getattr(self.template, "hy4", False):   # (Hy4-flash: the end of its wrapper, after the last call's own)
-            call_end = "</tool_calls%s>" % self.template.hy4_tag
-        elif getattr(self.template, "nemochonk", False):
-            call_end = "</s>"
+        call_end = self._block_call_end()
         out = {}
         for key, rep in blocked.items():
             call = {"id": "call_loop_guard", "type": "function",
@@ -5567,7 +5570,40 @@ class Service:
                 return None
             out[key] = (rep, self.tok.encode(p[p.rindex(call_end) + len(call_end):] + f[len(p):], parse_special=True),
                         self._opens_thinking(f))
+        out["_block_ctx"] = (tools, dict(kwargs))
         return out
+
+    def _block_batch_suffix(self, hits, blocked, ctx):
+        """(rep, suffix_ids, thinks) for a multi-call batch whose every call is in `blocked`: renders one
+        loop_guard.block_result per call in `hits`, followed by loop_guard.block_note and the next assistant opening."""
+        if not ctx:
+            return None
+        tools, kwargs = ctx
+        call_end = self._block_call_end()
+        calls_msg, tail = [], []
+        best_rep = None
+        for i, (key, _) in enumerate(hits):
+            rep = blocked[key][0]
+            if best_rep is None or rep.times > best_rep.times:
+                best_rep = rep
+            cid = f"call_loop_guard_{i}"
+            calls_msg.append({"id": cid, "type": "function",
+                              "function": {"name": key[0], "arguments": json.loads(key[1])}})
+            tail.append({"role": "tool", "tool_call_id": cid, "content": loop_guard.block_result(rep)})
+        tail.append({"role": "user", "content": loop_guard.block_note(best_rep)})
+        head = [{"role": "user", "content": "."}, {"role": "assistant", "content": "", "tool_calls": calls_msg}]
+        try:
+            p = self.template.render(head, tools=tools, **{**kwargs, "add_generation_prompt": False})
+            f = self.template.render(head + tail, tools=tools, **kwargs)
+        except Exception as e:
+            print(f"[maya] loop guard: cannot block batch of {len(hits)} calls with this template ({e})", flush=True)
+            return None
+        if kwargs.get("enable_thinking") is False and f.endswith("<think>"):
+            f += "</think>"
+        if not f.startswith(p) or call_end not in p:
+            return None
+        return (best_rep, self.tok.encode(p[p.rindex(call_end) + len(call_end):] + f[len(p):], parse_special=True),
+                self._opens_thinking(f))
 
     def _keep_suffix(self, tools, kwargs, note=loop_guard.KEEP_NOTE):
         """(ids, thinks): the prompt that follows the model's own last words when it would end its turn short in a
@@ -5940,6 +5976,7 @@ class Service:
         # it takes (only max_tokens ends it, as any answer)
         blocked = dict((sampling or {}).get("_blocked") or {})
         keep = blocked.pop("_keep", None)           # (ids, thinks, seen): the answer may not end the turn short
+        block_ctx = blocked.pop("_block_ctx", None) # (tools, kwargs): for rendering a multi-call blocked batch suffix
         think_resume = (sampling or {}).get("_think_resume")   # (ids, thinks): a quoted marker inside the thinking
         think_restarts = 0                          # times the thinking was resumed in this answer
         said = []                                   # this engine call's text for the user (stops_short)
@@ -6184,14 +6221,47 @@ class Service:
                         yield "event", ev
                     pending.clear()
 
-                def blocked_call():
-                    """The key of the blocked call that alone ends what this engine call wrote, else None."""
+                def blocked_calls():
+                    """[(key, ev), ...] when every completed tool call in this turn is in `blocked`, else None."""
                     calls = [ev for ev in pending if ev.kind == "tool_call"]
-                    if sent_call or len(calls) != 1 or not calls[0].complete or \
+                    if sent_call or not calls or any(not ev.complete for ev in calls) or \
                             any(ev.kind == "content" and ev.text.strip() for ev in pending):
                         return None
-                    key = (calls[0].call.name, loop_guard.args_key(calls[0].call.arguments))
-                    return key if key in blocked else None
+                    out = []
+                    for ev in calls:
+                        key = (ev.call.name, loop_guard.args_key(ev.call.arguments))
+                        if key not in blocked:
+                            return None
+                        out.append((key, ev))
+                    return out
+
+                def apply_blocked(hits, close_missing=False):
+                    nonlocal sampling, parser, detok, held, in_think, called
+                    if len(hits) == 1:
+                        key = hits[0][0]
+                        rep, suffix, thinks = blocked[key]
+                    else:
+                        res = self._block_batch_suffix(hits, blocked, block_ctx)
+                        if res is None:
+                            return False
+                        rep, suffix, thinks = res
+                        key = hits[0][0]
+                    close_ids = []
+                    if close_missing:
+                        call_end = self._block_call_end()
+                        tail_txt = self.tok.decode(seg["ids"][-32:]) if seg["ids"] else ""
+                        if call_end not in tail_txt:
+                            close_ids = self.tok.encode("\n" + call_end, parse_special=True)
+                    pending.clear()             # the calls never go out
+                    called = False
+                    tries[key] = tries.get(key, 0) + 1
+                    self._tool_blocked(rep, tries[key])
+                    steer = self.tok.encode(loop_guard.block_steer(rep, key[1], tries[key])) if thinks else []
+                    seg["next"] = list(seg["prompt"]) + seg["ids"] + close_ids + suffix + steer
+                    sampling = loop_guard.block_sampling(sampling, tries[key])
+                    parser, detok, held, said[:], reason_said[:] = new_parser(), Detokenizer(self.tok), "", [], []
+                    in_think = bool(thinking) and self.think_end_id is not None and not getattr(self.template, "nemochonk", False)
+                    return True
 
                 guard_on = self._loop_guard_on(sampling)
                 salad_on = guard_on and self._qwen4moe_guard()   # (an answer that came apart: answer_salad)
@@ -6212,6 +6282,9 @@ class Service:
                             continue
                         if t is LOOP_STOP:              # the loop guard ended the answer (a loop that persisted)
                             finish = "stop"
+                            hits = blocked_calls() if blocked else None
+                            if hits and apply_blocked(hits, close_missing=True):
+                                continue
                             if held:
                                 for ev in parser.feed(held):
                                     answered = answered or ev.kind != "reasoning"
@@ -6325,8 +6398,8 @@ class Service:
                             parser.call_opened or CALL_START in held + text or parser.in_code_after(held + text))
                         if t in self.stop_ids and not quoted:
                             finish = "stop"
-                            key = blocked_call() if blocked else None
-                            if key is None and keep is not None and not called and kept < loop_guard.KEEP_MAX and \
+                            hits = blocked_calls() if blocked else None
+                            if hits is None and keep is not None and not called and kept < loop_guard.KEEP_MAX and \
                                     (not answered or loop_guard.stops_short("".join(said), keep[2])):
                                 # it would end the turn in a conversation that repeats itself: with nothing at all,
                                 # or with nothing new (talk about its loop, what it said before), it goes on - the
@@ -6349,21 +6422,8 @@ class Service:
                                     new_parser(thinks), Detokenizer(self.tok), "", [], []
                                 in_think = thinks and bool(thinking) and self.think_end_id is not None
                                 continue
-                            if key is None:
+                            if hits is None or not apply_blocked(hits):
                                 break
-                            rep, suffix, thinks = blocked[key]
-                            pending.clear()             # the call never goes out
-                            called = False
-                            tries[key] = tries.get(key, 0) + 1
-                            self._tool_blocked(rep, tries[key])
-                            # the server answers it: the call's result and a note in the prompt, and the model's next
-                            # thinking starts a step away from it (never the end: it goes on until it does something
-                            # else; from the 2nd time a little hotter)
-                            steer = self.tok.encode(loop_guard.block_steer(rep, key[1], tries[key])) if thinks else []
-                            seg["next"] = list(seg["prompt"]) + seg["ids"] + suffix + steer
-                            sampling = loop_guard.block_sampling(sampling, tries[key])
-                            parser, detok, held, said[:], reason_said[:] = new_parser(), Detokenizer(self.tok), "", [], []
-                            in_think = bool(thinking) and self.think_end_id is not None and not getattr(self.template, "nemochonk", False)
                             continue
                         seg["ids"].append(t)
                         if parser.state == "reasoning":
