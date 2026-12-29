@@ -1364,6 +1364,29 @@ void spec_decoder::begin(const float * row) {
     consume(row, (int64_t) s_.live->size());
 }
 
+void spec_decoder::begin_from_pending(int32_t pending_tok, int64_t n_gen_so_far, bool think_open,
+                                      std::chrono::steady_clock::time_point t0,
+                                      const std::vector<int32_t> & written) {
+    t0_         = t0;
+    n_gen_      = n_gen_so_far;
+    think_open_ = think_open;
+    pending_    = pending_tok;
+    last_tok_   = pending_tok;
+    done_       = false;
+    if (eff_window_ > 1) {
+        hist_.assign(s_.prompt, s_.prompt + s_.n_prompt);
+        for (int32_t tok : written) {
+            hist_.push_back(tok);
+            if (lookup_) {
+                lookup_->wrote(tok);
+            }
+            for (drafter * d : s_.more) {
+                d->wrote(tok);
+            }
+        }
+    }
+}
+
 // The first append's positions, when the prompt ended at a picture: its tokens go where the plan puts the text after
 // the picture (mtmd's p0 + max(nx, ny)), not one past the last row's t. After it the sequence's own last position is
 // the answer's, so every later append passes nullptr again - also the carry a rollback gives back (it is replayed at

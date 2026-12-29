@@ -403,8 +403,13 @@ class spec_decoder {
 
     // The request's first step, on the prompt's last row (n_vocab logits, checked finite by the caller).
     void begin(const float * row);
+    // Resume speculative decoding mid-request when a single pending token has already been sampled and emitted
+    // (used for dynamic single-user MTP <-> multi-user batched decode handoff in --parallel > 1).
+    void begin_from_pending(int32_t pending_tok, int64_t n_gen_so_far, bool think_open,
+                            std::chrono::steady_clock::time_point t0, const std::vector<int32_t> & written);
 
-    bool done() const { return done_; }
+    bool    done() const { return done_; }
+    int32_t pending_token() const { return pending_; }
 
     // One round, in two halves so that a caller can run several requests' appends side by side: prepare() says
     // what to append to the sequence and which rows it wants; finish() takes them (n_vocab floats a row: one for

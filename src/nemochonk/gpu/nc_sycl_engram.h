@@ -23,6 +23,9 @@ struct EngramConfig {
     float alpha0 = 0.80f;
     float tau = 0.05f;
     bool shuffled = false;
+    bool prefill_only = false;
+    float stream_mask[3] = {0.0f, 0.0f, 1.0f};
+    bool stream_mask_set = false;
 };
 
 struct EngramStats {
@@ -40,6 +43,9 @@ class EngramGraft {
     ~EngramGraft();
     EngramGraft(const EngramGraft &) = delete;
     EngramGraft & operator=(const EngramGraft &) = delete;
+
+    // Select active sequence for per-sequence causal UTF-8 token history (multi-user safe).
+    void select_seq(uint64_t seq_key);
 
     // Reset or truncate causal UTF-8 token history (on conversation reset / speculative rollback).
     void reset();

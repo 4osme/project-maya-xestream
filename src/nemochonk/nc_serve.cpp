@@ -773,6 +773,11 @@ struct channel {
         return true;
     }
 
+    bool has_pending() {
+        std::lock_guard<std::mutex> lk(m);
+        return !q.empty();
+    }
+
     void done(int64_t index) {
         std::lock_guard<std::mutex> lk(m);
         dones = std::max(dones, index);
@@ -949,10 +954,9 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
                        token_safe(engine_version()).c_str(), token_safe(opt.arch).c_str(),
                        (long long) context_of(be, opt), token_safe(opt.kv).c_str(), std::max(1, bi.n_threads),
                        token_safe(bi.name).c_str()));
-    const bool        par_no_draft = opt.parallel > 1;
-    const std::string spec_str     = par_no_draft ? std::string("none") : token_safe(opt.spec);
-    const bool        mtp_on       = !par_no_draft && opt.mtp;
-    const bool        lookup_on    = !par_no_draft && opt.draft.lookup;
+    const std::string spec_str     = token_safe(opt.spec);
+    const bool        mtp_on       = opt.mtp;
+    const bool        lookup_on    = opt.draft.lookup;
     const backend_memory bm = be.memory();
     const double gib = (double) (1ull << 30);
     std::string l = strf("INFO experts=%llu expert_slots=%llu ram_slots=%llu",
@@ -1386,6 +1390,10 @@ struct serve_session::impl {
         int32_t          pending = -1;      // the token written, not yet appended (the batched step)
         bool             fresh   = false;   // logits holds the row to pick from
         uint64_t         used    = 0;       // when this slot was last used
+        std::vector<int32_t>          written_toks;  // all tokens written so far (for dynamic solo-MTP handoff)
+        std::unique_ptr<spec_decoder> dec;           // active only when this slot is the sole decoding user
+        std::vector<int32_t>          dec_live;      // live token mirror while dec is active
+        draft_stats                   dec_st;        // accumulated speculative stats across solo phases
     };
     int                                 n_par = 1;  // conversations at once (1: the path above)
     std::vector<std::unique_ptr<mslot>> slots;
@@ -2300,9 +2308,28 @@ struct serve_session::impl {
                   (long long) rid, (long long) n_ids));
     }
 
+    // Settle a slot's active solo speculative decoder before handing it back to batched multi-user execution.
+    void settle_slot_dec(mslot & s) {
+        if (!s.dec) {
+            return;
+        }
+        s.dec->settle();
+        s.n_gen   = s.dec->generated();
+        s.pending = s.dec->pending_token();
+        s.dec_st.add(s.dec->stats());
+        s.dec.reset();
+        s.dec_live.clear();
+    }
+
     // A conversation's request is over: its log line, the DONE (and ERR, in the same flush), its id free again
     void slot_end(mslot & s) {
         const int64_t rid = s.rid;
+        if (s.dec) {
+            s.dec->abandon();
+            s.dec_st.add(s.dec->stats());
+            s.dec.reset();
+            s.dec_live.clear();
+        }
         if (s.ph == mslot::ph::decode) {
             s.decode_ms = ms_between(s.t_dec, clk::now());
         }
@@ -2319,6 +2346,18 @@ struct serve_session::impl {
         } else if (s.stopped_by != halt::none && s.finish == "cancel") {
             fin += strf(" (%s)", halt_name(s.stopped_by));
         }
+        const bool drafted = s.dec_st.offered_all() > 0;
+        if (drafted) {
+            fin += strf("; drafts %llu of %llu kept (mtp %llu/%llu, lookup %llu/%llu), %llu appends, "
+                        "draft %sms verify %sms",
+                        (unsigned long long) s.dec_st.kept_all(), (unsigned long long) s.dec_st.offered_all(),
+                        (unsigned long long) s.dec_st.kept[(int) draft_source::mtp],
+                        (unsigned long long) s.dec_st.offered[(int) draft_source::mtp],
+                        (unsigned long long) s.dec_st.kept[(int) draft_source::lookup],
+                        (unsigned long long) s.dec_st.offered[(int) draft_source::lookup],
+                        (unsigned long long) s.dec_st.appends, num(s.dec_st.draft_ms, 1).c_str(),
+                        num(s.dec_st.verify_ms, 1).c_str());
+        }
         say(strf("nemochonk serve: prompt %lld tokens (%lld reused) in %s ms, %s tok/s; decode %lld tokens in %s ms, "
                  "%s tok/s; %s", (long long) s.n, (long long) s.reused, num(s.prompt_ms, 1).c_str(),
                  num(s.prompt_ms > 0.0 ? (double) s.read * 1000.0 / s.prompt_ms : 0.0, 1).c_str(),
@@ -2329,9 +2368,12 @@ struct serve_session::impl {
         if (!s.err.empty()) {
             say("maya-nemochonk: error: " + one_line(s.err));
             tail = strf("ERR %lld %s\n", (long long) rid, one_line(s.err).c_str());
+        } else if (drafted) {
+            tail = s.dec_st.dp_line(strf("%lld ", (long long) rid)) + "\n";
         }
-        tail += strf("DONE %lld %lld %lld %s %s %s 0 0 %lld %llu %llu\n", (long long) rid, (long long) s.n_gen,
+        tail += strf("DONE %lld %lld %lld %s %s %s %llu %llu %lld %llu %llu\n", (long long) rid, (long long) s.n_gen,
                      (long long) s.n, num(s.prompt_ms, 1).c_str(), num(s.decode_ms, 1).c_str(), s.finish.c_str(),
+                     (unsigned long long) s.dec_st.kept_all(), (unsigned long long) s.dec_st.offered_all(),
                      (long long) s.reused, (unsigned long long) (c1.expert_hits - s.c0.expert_hits),
                      (unsigned long long) (c1.expert_lookups - s.c0.expert_lookups));
         // the rid is free before its DONE is written (5.2): a control line the client sends after it read the DONE
@@ -2343,6 +2385,8 @@ struct serve_session::impl {
         s.prepared  = false;
         s.pending   = -1;
         s.fresh     = false;
+        s.written_toks.clear();
+        s.dec_st = draft_stats();
         s.err.clear();
         s.finish     = "cancel";
         s.stopped_by = halt::none;
@@ -2353,6 +2397,11 @@ struct serve_session::impl {
     void slot_error(mslot & s, const std::string & what) {
         if (s.rid < 0) {
             return;
+        }
+        if (s.dec) {
+            s.dec->abandon();
+            s.dec.reset();
+            s.dec_live.clear();
         }
         if (s.ph != mslot::ph::decode) {
             s.prompt_ms = ms_between(s.t0, clk::now());
@@ -2488,6 +2537,7 @@ struct serve_session::impl {
             s.smp->logprobs(s.logits.data(), tok, s.lp);
         }
         s.smp->accept(tok);
+        s.written_toks.push_back(tok);
         if (s.st_on) {
             s.st_written.push_back(tok);
         }
@@ -2528,8 +2578,121 @@ struct serve_session::impl {
         s.pending = tok;
     }
 
-    // A turn: a prompt chunk each, the held tokens in one batched step, then a token each
+    // A turn: solo-user speculative decoding (MTP+lookup) when only one conversation is decoding and no other
+    // request is active/queued; otherwise seamlessly settles any solo decoder and runs prompt chunks + batched decode.
     void multi_round() {
+        int     n_prompt = 0;
+        int     n_decode = 0;
+        mslot * solo     = nullptr;
+        for (auto & sp : slots) {
+            mslot & s = *sp;
+            if (s.rid < 0) {
+                continue;
+            }
+            if (s.ph == mslot::ph::prompt) {
+                ++n_prompt;
+            } else if (s.ph == mslot::ph::decode) {
+                ++n_decode;
+                solo = &s;
+            }
+        }
+        const bool solo_draft_ok = (n_prompt == 0 && n_decode == 1 && solo != nullptr &&
+                                    !ch->has_pending() && !solo->fresh && solo->pending >= 0 &&
+                                    solo->r.draft.on() && (opt.draft.mtp || opt.draft.lookup));
+        if (solo_draft_ok) {
+            run_step(*solo, [&] {
+                mslot & s = *solo;
+                if (!s.dec) {
+                    s.dec_live = s.cv->live();
+                    decode_setup ds;
+                    ds.be           = &be;
+                    ds.seq          = s.cv->seq();
+                    ds.live         = &s.dec_live;
+                    ds.smp          = s.smp.get();
+                    ds.end_mask     = s.end_mask.data();
+                    ds.prompt       = s.r.ids.data();
+                    ds.n_prompt     = s.r.ids.size();
+                    ds.max_new      = s.r.max_new;
+                    ds.think_budget = s.r.think_budget;
+                    ds.think_end    = s.r.think_end;
+                    ds.think_also   = s.r.think_also;
+                    ds.want_lp      = s.want_lp;
+                    ds.cvec         = s.cvec_on;
+                    ds.ablate       = s.ablate_on;
+                    ds.draft        = s.r.draft;
+                    ds.policy       = &dpol;
+                    ds.tag          = strf("%lld ", (long long) s.rid);
+                    ds.first_pos    = (s.dec_live.size() == s.r.ids.size()) ? s.plan.next_pos : -1;
+                    ds.stat_every   = opt.stat_every;
+                    ds.emit         = [this](const std::string & x) { emit(x); };
+                    ds.halted       = [this, sp = &s]() {
+                        sp->stopped_by = halted_rid(sp->rid);
+                        return sp->stopped_by != halt::none || out_broken ? 1 : 0;
+                    };
+                    ds.wrap         = [this, sp = &s]() { return ch->wrap_of(sp->rid); };
+                    if (s.st_on) {
+                        ds.shape = [this, sp = &s](const float * row) -> const float * {
+                            if (!sp->st_on) {
+                                return row;
+                            }
+                            sp->logits.assign(row, row + n_vocab);
+                            starts_mask(*sp);
+                            return sp->logits.data();
+                        };
+                    }
+                    ds.wrote = [sp = &s](int32_t tok) {
+                        sp->written_toks.push_back(tok);
+                        if (sp->st_on) {
+                            sp->st_written.push_back(tok);
+                        }
+                        if (tok == sp->r.think_end || (sp->r.think_also >= 0 && tok == sp->r.think_also)) {
+                            sp->think_open = false;
+                        }
+                    };
+                    ds.stat_extra = [this, sp = &s]() {
+                        backend_counters prev_c = sp->c0;
+                        int64_t          prev_g = 0;
+                        return tier_stat(prev_c, prev_g, sp->n_gen, sp->c0) + kv_stat();
+                    };
+                    ds.sync_every = opt.snapshot_written;
+                    ds.held       = [sp = &s](const std::vector<int32_t> & now) {
+                        for (size_t i = sp->cv->live().size(); i < now.size(); ++i) {
+                            sp->cv->written(now[i]);
+                        }
+                    };
+                    s.dec.reset(new spec_decoder(ds));
+                    s.dec->begin_from_pending(s.pending, s.n_gen, s.think_open, s.t_dec, s.written_toks);
+                }
+                s.dec->round();
+                s.n_gen   = s.dec->generated();
+                s.pending = s.dec->pending_token();
+                if (s.dec->done()) {
+                    s.dec->settle();
+                    s.dec_st.add(s.dec->stats());
+                    if (s.dec->halt_code() == 0) {
+                        s.finish = s.dec->finish_word();
+                    }
+                    s.dec.reset();
+                    s.dec_live.clear();
+                    slot_end(s);
+                }
+            });
+            bool any = false;
+            for (auto & sp : slots) {
+                any = any || sp->rid >= 0;
+            }
+            if (!any) {
+                wd_req.store(-1);
+            }
+            return;
+        }
+        // Multiple active/queued requests: settle any solo speculative decoder cleanly back to pending token.
+        for (auto & sp : slots) {
+            mslot & s = *sp;
+            if (s.rid >= 0 && s.dec) {
+                run_step(s, [&] { settle_slot_dec(s); });
+            }
+        }
         for (auto & sp : slots) {
             mslot & s = *sp;
             if (s.rid >= 0 && s.ph == mslot::ph::prompt) {
@@ -2732,6 +2895,10 @@ struct serve_session::impl {
         s.snap_at.clear();
         s.pending = -1;
         s.fresh   = false;
+        s.written_toks.clear();
+        s.dec.reset();
+        s.dec_live.clear();
+        s.dec_st = draft_stats();
         s.ph      = mslot::ph::prompt;
         s.used    = ++use_clock;
     }

@@ -80,6 +80,34 @@ inline void dequant_q6_k_row(const uint8_t * b, float * y) {
     }
 }
 
+inline uint64_t splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+// Returns true iff s ends on a complete UTF-8 codepoint (not mid-multibyte character).
+inline bool utf8_ends_complete(const std::string & s) {
+    const size_t n = s.size();
+    if (n == 0) return false;
+    size_t i = n;
+    while (i > 0 && (static_cast<uint8_t>(s[i - 1]) & 0xC0u) == 0x80u) {
+        --i;
+        if (n - i > 3) return false;
+    }
+    if (i == 0) return false;
+    const uint8_t lead = static_cast<uint8_t>(s[i - 1]);
+    const size_t have = n - (i - 1);
+    size_t need = 1;
+    if ((lead & 0x80u) == 0x00u) need = 1;
+    else if ((lead & 0xE0u) == 0xC0u) need = 2;
+    else if ((lead & 0xF0u) == 0xE0u) need = 3;
+    else if ((lead & 0xF8u) == 0xF0u) need = 4;
+    else return false;
+    return have == need;
+}
+
 struct RowCache {
     std::vector<uint8_t> data;
     std::vector<uint64_t> keys;
@@ -146,6 +174,9 @@ struct EngramGraft::Impl {
     uint32_t pad_id = 2;
     float r2 = 0.0f;
     float v_rms_scale = 1.0f;
+    bool m4_sparse = false;
+    float smask[3] = {0.0f, 0.0f, 1.0f};
+    bool logged_rms = false;
 
     std::array<uint64_t, kCols> primes{};
     std::array<uint64_t, kCols> offs{};
@@ -158,7 +189,14 @@ struct EngramGraft::Impl {
     std::unordered_map<std::string_view, uint32_t> ds4_str2id;
     size_t max_ds4_tok_len = 1;
 
-    std::vector<uint32_t> history;
+    uint64_t cur_seq_key = 0;
+    std::unordered_map<uint64_t, std::vector<uint32_t>> histories;
+    std::vector<uint32_t> & active_history() { return histories[cur_seq_key]; }
+    const std::vector<uint32_t> & active_history() const {
+        static const std::vector<uint32_t> empty;
+        auto it = histories.find(cur_seq_key);
+        return (it != histories.end()) ? it->second : empty;
+    }
     RowCache cache;
     uint64_t cache_hits = 0;
     uint64_t cache_misses = 0;
@@ -191,6 +229,7 @@ struct EngramGraft::Impl {
     int8_t * wk_q_dev = nullptr;
     float * wv_sc_dev = nullptr;
     int8_t * wv_q_dev = nullptr;
+    float * wg_dev = nullptr;
     int64_t * gpu_stats_dev = nullptr;
 
     size_t scratch_rows = 0;
@@ -207,8 +246,14 @@ struct EngramGraft::Impl {
 
         char magic[8]{};
         f.read(magic, 8);
-        if (std::memcmp(magic, "NCENG001", 8) != 0) {
-            throw std::runtime_error("nc_engram: invalid magic (expected NCENG001)");
+        if (std::memcmp(magic, "NCENG001", 8) == 0) {
+            m4_sparse = false;
+            smask[0] = 1.0f; smask[1] = 1.0f; smask[2] = 1.0f;
+        } else if (std::memcmp(magic, "NCENG002", 8) == 0) {
+            m4_sparse = true;
+            smask[0] = 0.0f; smask[1] = 0.0f; smask[2] = 1.0f;
+        } else {
+            throw std::runtime_error("nc_engram: invalid magic (expected NCENG001 or NCENG002)");
         }
         uint32_t hdr_u32[8]{};
         float hdr_f32[2]{};
@@ -265,12 +310,27 @@ struct EngramGraft::Impl {
         f.read(reinterpret_cast<char *>(wk_q.data()), n_w);
         f.read(reinterpret_cast<char *>(wv_sc.data()), h_dim * sizeof(float));
         f.read(reinterpret_cast<char *>(wv_q.data()), n_w);
+        std::vector<float> wg_host;
+        if (m4_sparse) {
+            wg_host.resize(h_dim);
+            f.read(reinterpret_cast<char *>(wg_host.data()), h_dim * sizeof(float));
+            f.read(reinterpret_cast<char *>(smask), 3 * sizeof(float));
+        }
         if (!f) throw std::runtime_error("nc_engram: truncated graft file");
+        if (cfg.stream_mask_set) {
+            smask[0] = cfg.stream_mask[0];
+            smask[1] = cfg.stream_mask[1];
+            smask[2] = cfg.stream_mask[2];
+        }
 
         wk_sc_dev = sycl::malloc_device<float>(h_dim, q);
         wk_q_dev = sycl::malloc_device<int8_t>(n_w, q);
         wv_sc_dev = sycl::malloc_device<float>(h_dim, q);
         wv_q_dev = sycl::malloc_device<int8_t>(n_w, q);
+        if (m4_sparse) {
+            wg_dev = sycl::malloc_device<float>(h_dim, q);
+            q.memcpy(wg_dev, wg_host.data(), h_dim * sizeof(float));
+        }
         gpu_stats_dev = sycl::malloc_device<int64_t>(4, q);
         q.memcpy(wk_sc_dev, wk_sc.data(), h_dim * sizeof(float));
         q.memcpy(wk_q_dev, wk_q.data(), n_w);
@@ -331,8 +391,11 @@ struct EngramGraft::Impl {
         });
 
         std::fprintf(stderr,
-                     "maya-nemochonk: [engram] loaded %s (E=%u, R^2=%.4f, alpha0=%.2f, tau=%.3f, table=%s rows=%llu O_DIRECT=%d%s)\n",
-                     cfg.graft_path.c_str(), h_dim, r2, cfg.alpha0, cfg.tau,
+                     "maya-nemochonk: [engram] loaded %s (%s, E=%u, alpha0=%.2f, tau=%.3f, smask=%.0f,%.0f,%.0f, "
+                     "prefill_only=%d, table=%s rows=%llu O_DIRECT=%d%s)\n",
+                     cfg.graft_path.c_str(), m4_sparse ? "NCENG002 M4-Sparse" : "NCENG001 Ridge",
+                     h_dim, cfg.alpha0, cfg.tau, smask[0], smask[1], smask[2],
+                     cfg.prefill_only ? 1 : 0,
                      cfg.table_path.c_str(), static_cast<unsigned long long>(table_rows),
                      use_direct ? 1 : 0, cfg.shuffled ? " SHUFFLED" : "");
     }
@@ -436,6 +499,7 @@ struct EngramGraft::Impl {
             if (wk_q_dev) sycl::free(wk_q_dev, *q_ptr);
             if (wv_sc_dev) sycl::free(wv_sc_dev, *q_ptr);
             if (wv_q_dev) sycl::free(wv_q_dev, *q_ptr);
+            if (wg_dev) sycl::free(wg_dev, *q_ptr);
             if (gpu_stats_dev) sycl::free(gpu_stats_dev, *q_ptr);
             if (e_host_pinned) sycl::free(e_host_pinned, *q_ptr);
             if (e_dev) sycl::free(e_dev, *q_ptr);
@@ -464,18 +528,35 @@ struct EngramGraft::Impl {
         v_dev = sycl::malloc_device<float>(rows * h_dim, q);
     }
 
-    void suffix_bridge(size_t end_idx, std::vector<uint32_t> & out_ctoks) const {
+    void suffix_bridge(const std::vector<uint32_t> & hist, size_t end_idx, std::vector<uint32_t> & out_ctoks) const {
         out_ctoks.clear();
-        const size_t start = (end_idx > kSuffixWindow) ? (end_idx - kSuffixWindow) : 0;
+        size_t start = (end_idx > kSuffixWindow) ? (end_idx - kSuffixWindow) : 0;
+        // Stop suffix window at control/special tokens (zero-length in nc_blob, e.g. [INST]/[/INST]/[THINK]/[/THINK])
+        for (size_t i = end_idx; i > start; --i) {
+            const uint32_t tid = hist[i - 1];
+            if (tid >= nc_vocab || nc_offs[tid + 1] == nc_offs[tid]) {
+                start = i;
+                break;
+            }
+        }
+        if (start >= end_idx) return;
         std::string utf8;
         utf8.reserve(96);
         for (size_t i = start; i < end_idx; ++i) {
-            const uint32_t tid = history[i];
-            if (tid < nc_vocab) {
-                const uint32_t o0 = nc_offs[tid];
-                const uint32_t o1 = nc_offs[tid + 1];
-                if (o1 > o0) utf8.append(nc_blob.data() + o0, o1 - o0);
-            }
+            const uint32_t tid = hist[i];
+            const uint32_t o0 = nc_offs[tid];
+            const uint32_t o1 = nc_offs[tid + 1];
+            if (o1 > o0) utf8.append(nc_blob.data() + o0, o1 - o0);
+        }
+        // Strip leading UTF-8 continuation bytes if window started mid-character
+        size_t lead_skip = 0;
+        while (lead_skip < utf8.size() && (static_cast<uint8_t>(utf8[lead_skip]) & 0xC0u) == 0x80u) {
+            ++lead_skip;
+        }
+        if (lead_skip > 0) utf8.erase(0, lead_skip);
+        // Skip incomplete UTF-8 multibyte character boundaries (NemoSand v0.2 fix)
+        if (m4_sparse && !utf8_ends_complete(utf8)) {
+            return;
         }
         size_t p = 0;
         while (p < utf8.size()) {
@@ -505,34 +586,37 @@ struct EngramGraft::Impl {
         ctoks.reserve(16);
         std::vector<PendingRead> misses;
         misses.reserve(rows * kCols);
+        auto & hist = active_history();
 
         for (size_t r = 0; r < rows; ++r) {
-            history.push_back(tokens[r]);
-            suffix_bridge(history.size(), ctoks);
+            hist.push_back(tokens[r]);
+            if (cfg.alpha0 == 0.0f || (cfg.prefill_only && rows <= 16 && hist.size() > rows)) {
+                continue;
+            }
+            suffix_bridge(hist, hist.size(), ctoks);
             float * dst6144 = e_host + r * kEngramDim;
-            if (ctoks.size() < 2) {
+            if (ctoks.empty()) {
                 std::memset(dst6144, 0, kEngramDim * sizeof(float));
                 continue;
             }
             const size_t last = ctoks.size() - 1;
-            int64_t prod[4];
+            uint64_t prod[4];
             for (int s = 0; s < 4; ++s) {
-                const int64_t tk = (last >= static_cast<size_t>(s))
-                                       ? static_cast<int64_t>(ctoks[last - s])
-                                       : static_cast<int64_t>(pad_id);
-                prod[s] = static_cast<int64_t>(static_cast<uint64_t>(tk) * mults[s]);
+                const uint64_t tk = (last >= static_cast<size_t>(s))
+                                        ? static_cast<uint64_t>(ctoks[last - s])
+                                        : static_cast<uint64_t>(pad_id);
+                prod[s] = tk * mults[s];
             }
-            int64_t rolling = prod[0];
-            if (cfg.shuffled) {
-                rolling ^= static_cast<int64_t>(0x9e3779b97f4a7c15ULL);
-            }
+            uint64_t rolling = prod[0];
             for (int n = 1; n < 4; ++n) {
                 rolling ^= prod[n];
                 for (int h = 0; h < 8; ++h) {
                     const int c = (n - 1) * 8 + h;
-                    int64_t rem = rolling % static_cast<int64_t>(primes[c]);
-                    if (rem < 0) rem += static_cast<int64_t>(primes[c]);
-                    const uint64_t row_id = static_cast<uint64_t>(rem) + offs[c];
+                    uint64_t bucket_idx = rolling % primes[c];
+                    if (cfg.shuffled) {
+                        bucket_idx = splitmix64(bucket_idx + 0x9e3779b97f4a7c15ULL * (static_cast<uint64_t>(c) + 1ULL)) % primes[c];
+                    }
+                    const uint64_t row_id = bucket_idx + offs[c];
                     if (row_id >= table_rows) {
                         std::memset(dst6144 + c * kHeadDim, 0, kHeadDim * sizeof(float));
                         continue;
@@ -596,6 +680,25 @@ struct EngramGraft::Impl {
     void apply_prefetched(sycl::queue & q, size_t rows, float * streams_dev, int S, int E) {
         if (rows == 0 || static_cast<uint32_t>(E) != h_dim) return;
         wait_prefetch();
+        if (cfg.alpha0 == 0.0f || (cfg.prefill_only && rows <= 16 && active_history().size() > rows)) {
+            return;
+        }
+        if (!logged_rms && S == 3) {
+            logged_rms = true;
+            std::vector<float> tmp(static_cast<size_t>(S) * static_cast<size_t>(E));
+            q.memcpy(tmp.data(), streams_dev, tmp.size() * sizeof(float)).wait();
+            double rms[3] = {0.0, 0.0, 0.0};
+            for (int s = 0; s < 3; ++s) {
+                double acc = 0.0;
+                for (int i = 0; i < E; ++i) {
+                    const double v = tmp[static_cast<size_t>(s) * E + i];
+                    acc += v * v;
+                }
+                rms[s] = std::sqrt(acc / static_cast<double>(E));
+            }
+            std::fprintf(stderr, "maya-nemochonk: [engram] L1 mHC stream RMS=[%.4f, %.4f, %.4f] (injecting smask=%.0f,%.0f,%.0f)\n",
+                         rms[0], rms[1], rms[2], smask[0], smask[1], smask[2]);
+        }
 
         q.memcpy(e_dev, e_host_pinned, rows * kEngramDim * sizeof(float));
 
@@ -686,10 +789,16 @@ struct EngramGraft::Impl {
                 });
         });
 
-        // 3. NemoSand M4-Sparse sentinel gate across NemoChonk's S-stream hyper-connections
+        // 3. NemoSand M4-Sparse sentinel gate (NCENG002: Stream-2 trunk-only, RMSNorm + w_gate + signed-sqrt sigmoid)
+        //    or legacy NCENG001 cosine gate across NemoChonk's S-stream hyper-connections.
         const float tau = cfg.tau;
         const float alpha0 = cfg.alpha0;
         const float inv_s = 1.0f / static_cast<float>(S);
+        const float inv_h = 1.0f / static_cast<float>(H);
+        const float inv_sqrt_h = 1.0f / std::sqrt(static_cast<float>(H));
+        const bool use_m4 = m4_sparse;
+        const float sm0 = smask[0], sm1 = smask[1], sm2 = smask[2];
+        const float * wg_ptr = wg_dev;
         int64_t * st_dev = gpu_stats_dev;
         q.submit([&](sycl::handler & h) {
             h.parallel_for(
@@ -701,24 +810,46 @@ struct EngramGraft::Impl {
                     float * sr_base = streams_dev + r * static_cast<size_t>(S) * static_cast<size_t>(H);
                     const float * kr = k_ptr + r * static_cast<size_t>(H);
                     const float * vr = v_ptr + r * static_cast<size_t>(H);
+                    const float se = es_ptr[r];
 
                     float sh = 0.0f, sk = 0.0f, sd = 0.0f;
+                    const int trunk_s = (S >= 3 && sm2 > 0.0f && sm0 == 0.0f && sm1 == 0.0f) ? 2 : 0;
                     for (int i = static_cast<int>(tid); i < H; i += 256) {
                         float hv = 0.0f;
-                        for (int s = 0; s < S; ++s) hv += sr_base[static_cast<size_t>(s) * H + i];
-                        hv *= inv_s;
+                        if (use_m4) {
+                            hv = sr_base[static_cast<size_t>(trunk_s) * H + i];
+                        } else {
+                            for (int s = 0; s < S; ++s) hv += sr_base[static_cast<size_t>(s) * H + i];
+                            hv *= inv_s;
+                        }
                         const float kv = kr[i];
                         sh += hv * hv;
                         sk += kv * kv;
-                        sd += hv * kv;
+                        sd += use_m4 ? (hv * kv * wg_ptr[i]) : (hv * kv);
                     }
                     sh = sycl::reduce_over_group(g, sh, sycl::plus<float>());
                     sk = sycl::reduce_over_group(g, sk, sycl::plus<float>());
                     sd = sycl::reduce_over_group(g, sd, sycl::plus<float>());
 
-                    const float denom = sycl::sqrt(sh * sk) + 1e-8f;
-                    const float cos_sim = (sk > 1e-10f) ? (sd / denom) : 0.0f;
-                    const float gate = (cos_sim > tau) ? ((cos_sim - tau) * alpha0) : 0.0f;
+                    float stat_raw = 0.0f;
+                    float gate = 0.0f;
+                    if (se > 0.0f && sk > 1e-10f) {
+                        if (use_m4) {
+                            const float rms_x = sycl::rsqrt(sh * inv_h + 1e-6f);
+                            const float rms_k = sycl::rsqrt(sk * inv_h + 1e-6f);
+                            const float dot = sd * (rms_x * rms_k) * inv_sqrt_h;
+                            const float mag = sycl::sqrt(sycl::fmax(sycl::fabs(dot), 1e-6f));
+                            const float smag = (dot < 0.0f) ? -mag : mag;
+                            const float g_raw = 1.0f / (1.0f + sycl::exp(-smag));
+                            stat_raw = g_raw;
+                            gate = (g_raw > tau) ? ((g_raw - tau) * alpha0) : 0.0f;
+                        } else {
+                            const float denom = sycl::sqrt(sh * sk) + 1e-8f;
+                            const float cos_sim = sd / denom;
+                            stat_raw = cos_sim;
+                            gate = (cos_sim > tau) ? ((cos_sim - tau) * alpha0) : 0.0f;
+                        }
+                    }
 
                     if (tid == 0) {
                         auto atomic_add_i64 = [](int64_t * ptr, int64_t val) {
@@ -730,14 +861,17 @@ struct EngramGraft::Impl {
                         };
                         atomic_add_i64(&st_dev[0], 1);
                         if (gate > 0.0f) atomic_add_i64(&st_dev[1], 1);
-                        atomic_add_i64(&st_dev[2], static_cast<int64_t>(cos_sim * 1000000.0f));
+                        atomic_add_i64(&st_dev[2], static_cast<int64_t>(stat_raw * 1000000.0f));
                         atomic_add_i64(&st_dev[3], static_cast<int64_t>(gate * 1000000.0f));
                     }
                     if (gate > 0.0f) {
-                        for (int i = static_cast<int>(tid); i < H; i += 256) {
-                            const float dv = gate * vr[i];
-                            for (int s = 0; s < S; ++s) {
-                                sr_base[static_cast<size_t>(s) * H + i] += dv;
+                        const float sm[3] = {sm0, sm1, sm2};
+                        for (int s = 0; s < S; ++s) {
+                            const float w_s = (s < 3) ? sm[s] : 1.0f;
+                            if (w_s == 0.0f) continue;
+                            const float g_s = gate * w_s;
+                            for (int i = static_cast<int>(tid); i < H; i += 256) {
+                                sr_base[static_cast<size_t>(s) * H + i] += g_s * vr[i];
                             }
                         }
                     }
@@ -766,15 +900,21 @@ EngramGraft::EngramGraft(sycl::queue & q, const EngramConfig & cfg)
 
 EngramGraft::~EngramGraft() = default;
 
+void EngramGraft::select_seq(uint64_t seq_key) {
+    impl_->wait_prefetch();
+    impl_->cur_seq_key = seq_key;
+}
+
 void EngramGraft::reset() {
     impl_->wait_prefetch();
-    impl_->history.clear();
+    impl_->active_history().clear();
 }
 
 void EngramGraft::rollback(size_t new_pos) {
     impl_->wait_prefetch();
-    if (new_pos < impl_->history.size()) {
-        impl_->history.resize(new_pos);
+    auto & hist = impl_->active_history();
+    if (new_pos < hist.size()) {
+        hist.resize(new_pos);
     }
 }
 

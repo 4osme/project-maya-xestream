@@ -20153,10 +20153,32 @@ class cuda_backend final : public backend {
         add_f_bytes(m.output_norm, global_bytes);
         add_f_bytes(m.hc_head_read, global_bytes);
         const uint64_t gdp_state_bytes = (uint64_t) (3 * (int64_t) hp.gdp_channels() + G_ * Vh_ * K_) * sizeof(float) * n_seq_max_;
+        if (const char * gc_env = env_get_compat("MAYA_KV_GROW_CHUNK", "MAYA_NC_KV_GROW_CHUNK", nullptr)) {
+            const int64_t v = std::atoll(gc_env);
+            if (v > 0 && v < (int64_t) n_ctx_) {
+                kv_grow_chunk_ = std::min<int64_t>((int64_t) n_ctx_, std::max<int64_t>(1024, ((v + 1023) / 1024) * 1024));
+            }
+        }
+        if (const char * gr_env = env_get_compat("MAYA_KV_GROW_RING", "MAYA_NC_KV_GROW_RING", nullptr)) {
+            const int64_t v = std::atoll(gr_env);
+            if (v >= 4096) {
+                kv_grow_ring_ = std::min<int64_t>((int64_t) n_ctx_, ((v + 1023) / 1024) * 1024);
+            }
+        }
+        if (kv_grow_ring_ > (int64_t) n_ctx_) { kv_grow_ring_ = (int64_t) n_ctx_; }
+        if (const char * gm_env = env_get_compat("MAYA_KV_GROW_MARGIN_MIB", "MAYA_NC_KV_GROW_MARGIN_MIB", nullptr)) {
+            const int64_t v = std::atoll(gm_env);
+            if (v > 0) { kv_grow_margin_mb_ = v; }
+        }
+        const int64_t  kv_init_rows    = (kv_grow_chunk_ > 0 && kv_grow_chunk_ < (int64_t) n_ctx_)
+                                             ? kv_grow_chunk_ : (int64_t) n_ctx_;
         const uint64_t kv_full_k_b     = kv_buf_bytes_for(n_ctx_, D_);
         const uint64_t kv_full_v_b     = kv_buf_bytes_for(n_ctx_, Vd_);
         const uint64_t kv_full_i_b     = idx_buf_bytes_for(n_ctx_);
-        const uint64_t kv_full_layer_b = (kv_full_k_b + kv_full_v_b + kv_full_i_b) * (uint64_t) n_seq_max_;
+        const uint64_t kv_init_k_b     = kv_buf_bytes_for(kv_init_rows, D_);
+        const uint64_t kv_init_v_b     = kv_buf_bytes_for(kv_init_rows, Vd_);
+        const uint64_t kv_init_i_b     = idx_buf_bytes_for(kv_init_rows);
+        const uint64_t kv_full_layer_b = (kv_init_k_b + kv_init_v_b + kv_init_i_b) * (uint64_t) n_seq_max_;
         uint64_t       kv_state_bytes  = kv_full_layer_b;
         uint32_t       n_sparse_trunk  = 0;
         std::vector<uint64_t> layer_cost(n_layer_), layer_mand_cost(n_layer_);
@@ -20579,7 +20601,17 @@ class cuda_backend final : public backend {
         // when it fits cleanly), placing the full linear K/V history in pinned mapped RAM.
         // In auto mode, activates when mandatory weights+KV do not fit OR when CPU offload is active and
         // trading KV VRAM buys a substantial share of VRAM expert slots (never on unified-memory APUs).
-        {
+        // When dynamic KV growth (MAYA_KV_GROW_CHUNK) is active and --kv-streaming was not forced ON,
+        // sequences start at kv_init_rows in VRAM and overflow to VRAM-ring + pinned RAM on demand.
+        if (kv_grow_chunk_ > 0 && kv_stream_req <= 0) {
+            const uint64_t n_kv_layers = (uint64_t) n_sparse_trunk + (mtp_ ? 1ull : 0ull);
+            std::fprintf(stderr,
+                         "nemochonk: dynamic KV growth ON (chunk=%lld, max=%lld, overflow-ring=%lld): "
+                         "initial KV VRAM %.2f GiB for %u slot(s)\n",
+                         (long long) kv_grow_chunk_, (long long) n_ctx_, (long long) kv_grow_ring_,
+                         (double) (kv_state_bytes * n_kv_layers) / (double) (1ull << 30),
+                         (unsigned) n_seq_max_);
+        } else {
             const uint64_t n_kv_layers = (uint64_t) n_sparse_trunk + (mtp_ ? 1ull : 0ull);
             std::vector<mixed_device_desc> pre_devs(devs_.size());
             for (size_t di = 0; di < devs_.size(); ++di) {
@@ -25719,8 +25751,10 @@ class cuda_backend final : public backend {
             if (ar_p2p_vmm_) { desc += "-vmm"; }
             desc += ar_f16_ ? "-f16)" : "-f32)";
             if (mtp_) { desc += " +MTP"; }
-            if (kv_auto_ || kv_stream_on_) {
-                desc += " [kv: " + kv_str_ + (kv_stream_on_ ? ("/stream " + std::to_string(kv_res_) + ", idx=" + (kv_idx_host_ ? "ram" : "vram")) : "") + "]";
+            if (kv_auto_ || kv_stream_on_ || kv_grow_chunk_ > 0) {
+                desc += " [kv: " + kv_str_ +
+                        (kv_grow_chunk_ > 0 ? ("/grow " + std::to_string(kv_grow_chunk_)) : "") +
+                        (kv_stream_on_ ? ("/stream " + std::to_string(kv_res_) + ", idx=" + (kv_idx_host_ ? "ram" : "vram")) : "") + "]";
             }
 #if defined(MAYA_USE_SYCL)
             desc += " [" + ::maya::sycl_compat::nc::gemm_product_line() + "]";
@@ -25750,8 +25784,10 @@ class cuda_backend final : public backend {
             }
             desc += "]";
             if (mtp_) { desc += " +MTP"; }
-            if (kv_auto_ || kv_stream_on_) {
-                desc += " [kv: " + kv_str_ + (kv_stream_on_ ? ("/stream " + std::to_string(kv_res_) + ", idx=" + (kv_idx_host_ ? "ram" : "vram")) : "") + "]";
+            if (kv_auto_ || kv_stream_on_ || kv_grow_chunk_ > 0) {
+                desc += " [kv: " + kv_str_ +
+                        (kv_grow_chunk_ > 0 ? ("/grow " + std::to_string(kv_grow_chunk_)) : "") +
+                        (kv_stream_on_ ? ("/stream " + std::to_string(kv_res_) + ", idx=" + (kv_idx_host_ ? "ram" : "vram")) : "") + "]";
             }
             info_.description = desc;
         } else {
@@ -25813,8 +25849,11 @@ class cuda_backend final : public backend {
             desc += " [" + ::maya::sycl_compat::nc::gemm_product_line() + "]";
             if (!devs_.empty() && devs_[0].ws.sycl_xmx_ok) { desc += " [xmx]"; }
 #endif
-            if (kv_auto_ || kv_stream_on_) {
+            if (kv_auto_ || kv_stream_on_ || kv_grow_chunk_ > 0) {
                 std::string ktag = " [kv: " + kv_str_;
+                if (kv_grow_chunk_ > 0) {
+                    ktag += "/grow " + std::to_string(kv_grow_chunk_);
+                }
                 if (kv_stream_on_) {
                     ktag += "/stream " + std::to_string(kv_res_) + ", idx=" + (kv_idx_host_ ? "ram" : "vram");
                 }
@@ -26241,20 +26280,20 @@ class cuda_backend final : public backend {
             const uint64_t rb_kv = (uint64_t) (kv_row_bytes(s->kv_mode, D_) + kv_row_bytes(s->kv_mode, Vd_));
             r.sequences += mem_.state_per_seq;
             seq_vram    += mem_.state_per_seq;
-            auto add_kv = [&](int64_t n) {
+            auto add_kv = [&](const SeqGpu::KvSt & kv, int64_t n) {
                 r.sequences += (uint64_t) n * (rb_kv + rb_i);
-                if (kv_stream_on_) {
-                    const uint64_t nv = (uint64_t) std::min<int64_t>(n, kv_res_);
-                    seq_vram += nv * rb_kv + (kv_idx_host_ ? 0ull : (uint64_t) n * rb_i);
-                    seq_ram  += (uint64_t) n * rb_kv + (kv_idx_host_ ? (uint64_t) n * rb_i : 0ull);
+                if (kv.stream) {
+                    const uint64_t nv = (uint64_t) std::min<int64_t>(n, kv.res);
+                    seq_vram += nv * rb_kv + (kv.idx_host ? 0ull : (uint64_t) n * rb_i);
+                    seq_ram  += (uint64_t) n * rb_kv + (kv.idx_host ? (uint64_t) n * rb_i : 0ull);
                 } else {
                     seq_vram += (uint64_t) n * (rb_kv + rb_i);
                 }
             };
-            for (auto & kv : s->kv) { add_kv(kv.n); }
+            for (auto & kv : s->kv) { add_kv(kv, kv.n); }
             if (mtp_) {
                 const int64_t mn = std::max<int64_t>(0, s->len - 1);
-                add_kv(mn);
+                add_kv(tp_ ? s->mtp_kv_tp[0] : s->mtp_kv, mn);
             }
         }
         r.restore_points = 0;
@@ -26271,9 +26310,11 @@ class cuda_backend final : public backend {
         int cur_dev = -1;
         (void) cudaGetDevice(&cur_dev);
         const int64_t report_ctx = (ctx > 0) ? ctx : (int64_t) n_ctx_;
-        const uint64_t kv_full_kv_b = kv_buf_bytes_for((int64_t) n_ctx_, D_) + kv_buf_bytes_for((int64_t) n_ctx_, Vd_);
+        const int64_t init_rows  = (kv_grow_chunk_ > 0 && kv_grow_chunk_ < (int64_t) n_ctx_)
+                                       ? kv_grow_chunk_ : (int64_t) n_ctx_;
+        const uint64_t kv_full_kv_b = kv_buf_bytes_for(init_rows, D_) + kv_buf_bytes_for(init_rows, Vd_);
         const uint64_t kv_res_kv_b  = kv_stream_on_ ? (kv_buf_bytes_for(kv_res_, D_) + kv_buf_bytes_for(kv_res_, Vd_)) : kv_full_kv_b;
-        const uint64_t kv_idx_b     = idx_buf_bytes_for((int64_t) n_ctx_);
+        const uint64_t kv_idx_b     = idx_buf_bytes_for(init_rows);
         const uint64_t kv_layer_b     = kv_res_kv_b + (kv_idx_host_ ? 0ull : kv_idx_b);
         const uint64_t kv_ram_layer_b = (kv_stream_on_ ? kv_full_kv_b : 0ull) + (kv_idx_host_ ? kv_idx_b : 0ull);
         for (size_t di = 0; di < devs_.size(); ++di) {
@@ -26528,6 +26569,7 @@ class cuda_backend final : public backend {
         for (auto & kv : s.kv) { kv.n = 0; }
         s.mtp_kv.n = 0;
         for (auto & kv : s.mtp_kv_tp) { kv.n = 0; }
+        shrink_seq_kv_to_init(s);
         s.mtp_pend_toks.clear();
         s.mtp_pend_from_pos0 = false;
         if (tp_) {
@@ -26550,6 +26592,7 @@ class cuda_backend final : public backend {
         const SeqGpu & a = *seqs_[(size_t) src];
         SeqGpu & b = *seqs_[(size_t) dst];
         if (&a == &b) { return; }
+        ensure_seq_kv_cap(b, a.len);
         b.len = a.len;
         b.kv_mode = a.kv_mode;
         for (size_t i = 0; i < a.gdp.size(); ++i) {
@@ -26566,22 +26609,50 @@ class cuda_backend final : public backend {
             kb.n = n_rows;
             if (n_rows <= 0) { return; }
             cudaSetDevice(devs_[(size_t) ka.di].runtime);
-            if (kv_stream_on_) {
-                const int64_t nv = std::min<int64_t>(n_rows, kv_res_);
-                NCCK(cudaMemcpy(kb.k, ka.k, (size_t) nv * rb_k, cudaMemcpyDeviceToDevice));
-                NCCK(cudaMemcpy(kb.v, ka.v, (size_t) nv * rb_v, cudaMemcpyDeviceToDevice));
+            const size_t nkb = (size_t) n_rows * rb_k;
+            const size_t nvb = (size_t) n_rows * rb_v;
+            const size_t nib = (size_t) n_rows * rb_i;
+            if (ka.stream || kb.stream) {
                 NCCK(cudaDeviceSynchronize());
-                std::memcpy(kb.h_k, ka.h_k, (size_t) n_rows * rb_k);
-                std::memcpy(kb.h_v, ka.h_v, (size_t) n_rows * rb_v);
-                if (kv_idx_host_) {
-                    std::memcpy(kb.h_idx_k, ka.h_idx_k, (size_t) n_rows * rb_i);
+                if (ka.stream && kb.stream) {
+                    std::memcpy(kb.h_k, ka.h_k, nkb);
+                    std::memcpy(kb.h_v, ka.h_v, nvb);
+                } else if (!ka.stream && kb.stream) {
+                    NCCK(cudaMemcpy(kb.h_k, ka.k, nkb, cudaMemcpyDeviceToHost));
+                    NCCK(cudaMemcpy(kb.h_v, ka.v, nvb, cudaMemcpyDeviceToHost));
                 } else {
-                    NCCK(cudaMemcpy(kb.idx_k, ka.idx_k, (size_t) n_rows * rb_i, cudaMemcpyDeviceToDevice));
+                    NCCK(cudaMemcpy(kb.k, ka.h_k, nkb, cudaMemcpyHostToDevice));
+                    NCCK(cudaMemcpy(kb.v, ka.h_v, nvb, cudaMemcpyHostToDevice));
+                }
+                if (kb.stream && kb.res > 0) {
+                    const int64_t ring_lo = (n_rows > kb.res) ? (n_rows - kb.res) : 0;
+                    const int64_t count   = n_rows - ring_lo;
+                    const int64_t slot0   = ring_lo % kb.res;
+                    const int64_t n1      = std::min<int64_t>(count, kb.res - slot0);
+                    const int64_t n2      = count - n1;
+                    NCCK(cudaMemcpy(kb.k + (size_t) slot0 * rb_k, kb.h_k + (size_t) ring_lo * rb_k,
+                                    (size_t) n1 * rb_k, cudaMemcpyHostToDevice));
+                    NCCK(cudaMemcpy(kb.v + (size_t) slot0 * rb_v, kb.h_v + (size_t) ring_lo * rb_v,
+                                    (size_t) n1 * rb_v, cudaMemcpyHostToDevice));
+                    if (n2 > 0) {
+                        NCCK(cudaMemcpy(kb.k, kb.h_k + (size_t) (ring_lo + n1) * rb_k,
+                                        (size_t) n2 * rb_k, cudaMemcpyHostToDevice));
+                        NCCK(cudaMemcpy(kb.v, kb.h_v + (size_t) (ring_lo + n1) * rb_v,
+                                        (size_t) n2 * rb_v, cudaMemcpyHostToDevice));
+                    }
                 }
             } else {
-                NCCK(cudaMemcpy(kb.k, ka.k, (size_t) n_rows * rb_k, cudaMemcpyDeviceToDevice));
-                NCCK(cudaMemcpy(kb.v, ka.v, (size_t) n_rows * rb_v, cudaMemcpyDeviceToDevice));
-                NCCK(cudaMemcpy(kb.idx_k, ka.idx_k, (size_t) n_rows * rb_i, cudaMemcpyDeviceToDevice));
+                NCCK(cudaMemcpy(kb.k, ka.k, nkb, cudaMemcpyDeviceToDevice));
+                NCCK(cudaMemcpy(kb.v, ka.v, nvb, cudaMemcpyDeviceToDevice));
+            }
+            if (ka.idx_host && kb.idx_host) {
+                std::memcpy(kb.h_idx_k, ka.h_idx_k, nib);
+            } else if (!ka.idx_host && kb.idx_host) {
+                NCCK(cudaMemcpy(kb.h_idx_k, ka.idx_k, nib, cudaMemcpyDeviceToHost));
+            } else if (ka.idx_host && !kb.idx_host) {
+                NCCK(cudaMemcpy(kb.idx_k, ka.h_idx_k, nib, cudaMemcpyHostToDevice));
+            } else {
+                NCCK(cudaMemcpy(kb.idx_k, ka.idx_k, nib, cudaMemcpyDeviceToDevice));
             }
         };
         for (size_t i = 0; i < a.kv.size(); ++i) {
@@ -26915,6 +26986,7 @@ class cuda_backend final : public backend {
         if (last < 0 || (uint32_t) last >= info_.n_vocab) {
             throw error("draft: token " + std::to_string(last) + " is outside the vocabulary");
         }
+        ensure_seq_kv_cap(st, st.len + (int64_t) n_max + 2);
         const int64_t n_keep = std::max<int64_t>(0, st.len - 1);
         int32_t tok = last;
         if (tp_) {
@@ -27042,6 +27114,7 @@ class cuda_backend final : public backend {
         if (last < 0 || (uint32_t) last >= info_.n_vocab) {
             throw error("draft_row: token " + std::to_string(last) + " is outside the vocabulary");
         }
+        ensure_seq_kv_cap(st, st.len + (int64_t) kVerifyWindow);
         if (tp_) {
             if (first) {
                 flush_mtp_tp(st);
@@ -27097,6 +27170,7 @@ class cuda_backend final : public backend {
         if (last < 0 || (uint32_t) last >= info_.n_vocab) {
             throw error("draft_nucleus: token " + std::to_string(last) + " is outside the vocabulary");
         }
+        ensure_seq_kv_cap(st, st.len + (int64_t) kVerifyWindow);
         if (tp_) {
             if (first && !st.mtp_pend_toks.empty() && !st.mtp_pend_from_pos0 &&
                 (int) st.mtp_pend_toks.size() + 1 <= kVerifyWindow) {
@@ -27209,12 +27283,20 @@ class cuda_backend final : public backend {
     struct SeqGpu {
         int64_t len = 0;
         int     kv_mode = 1;  // active K/V format for this sequence (0 f32, 1 f16, 2 q8)
+        int64_t kv_cap = 0;
+        bool    kv_stream = false;
+        int64_t kv_res = 0;
+        bool    kv_idx_host = false;
         struct GdpSt { int di = 0; float * conv_hist = nullptr; float * s = nullptr; size_t conv_bytes = 0, s_bytes = 0; };
         struct KvSt {
             int di = 0;
             uint8_t * k = nullptr, * v = nullptr, * idx_k = nullptr;
             uint8_t * h_k = nullptr, * h_v = nullptr, * hd_k = nullptr, * hd_v = nullptr, * h_idx_k = nullptr;
             int64_t n = 0;
+            int64_t cap = 0;
+            bool    stream = false;
+            int64_t res = 0;
+            bool    idx_host = false;
         };
         std::vector<GdpSt> gdp;
         std::vector<KvSt> kv;
@@ -27352,6 +27434,9 @@ class cuda_backend final : public backend {
     bool kv_stream_on_ = false;
     int64_t kv_res_ = 0;
     bool kv_idx_host_ = false;
+    int64_t kv_grow_chunk_ = 0;
+    int64_t kv_grow_ring_ = 32768;
+    int64_t kv_grow_margin_mb_ = 0;
     uint64_t kv_ram_planned_bytes_ = 0;
     std::string kv_str_;
     std::vector<DevCtx> devs_;
@@ -28235,6 +28320,16 @@ class cuda_backend final : public backend {
         if (const char * a = std::getenv("MAYA_NC_ENGRAM_ALPHA"); a && *a) cfg.alpha0 = std::strtof(a, nullptr);
         if (const char * t = std::getenv("MAYA_NC_ENGRAM_TAU");   t && *t) cfg.tau    = std::strtof(t, nullptr);
         cfg.shuffled = (env_flag("MAYA_NC_ENGRAM_SHUFFLED") == 1);
+        cfg.prefill_only = (env_flag("MAYA_NC_ENGRAM_PREFILL_ONLY") == 1);
+        if (const char * sm = std::getenv("MAYA_NC_ENGRAM_SMASK"); sm && *sm) {
+            float m0 = 0.0f, m1 = 0.0f, m2 = 1.0f;
+            if (std::sscanf(sm, "%f,%f,%f", &m0, &m1, &m2) == 3) {
+                cfg.stream_mask[0] = m0;
+                cfg.stream_mask[1] = m1;
+                cfg.stream_mask[2] = m2;
+                cfg.stream_mask_set = true;
+            }
+        }
         cudaSetDevice(devs_[0].runtime);
         sycl::queue & sq0 = ::maya::sycl_compat::queue_of(devs_[0].stream);
         engram_ = std::make_unique<nc_sycl_engram::EngramGraft>(sq0, cfg);
@@ -28548,23 +28643,23 @@ class cuda_backend final : public backend {
     }
 
     void restore_kv_ring_slots(SeqGpu::KvSt & kv, int64_t keep_len, int64_t old_len, int mode, cudaStream_t stream = 0) {
-        if (!kv_stream_on_ || kv_res_ <= 0 || keep_len >= old_len || keep_len <= 0) { return; }
-        const int64_t old_lo = (old_len > kv_res_) ? (old_len - kv_res_) : 0;
-        const int64_t new_lo = (keep_len > kv_res_) ? (keep_len - kv_res_) : 0;
+        if (!kv.stream || kv.res <= 0 || keep_len >= old_len || keep_len <= 0) { return; }
+        const int64_t old_lo = (old_len > kv.res) ? (old_len - kv.res) : 0;
+        const int64_t new_lo = (keep_len > kv.res) ? (keep_len - kv.res) : 0;
         const int64_t r_end  = std::min<int64_t>(keep_len, old_lo);
         if (new_lo >= r_end) { return; }
         const int blocks = (int) std::min<int64_t>(r_end - new_lo, 4096);
         const size_t rb_k = kv_row_bytes(mode, D_);
         const size_t rb_v = kv_row_bytes(mode, Vd_);
-        kv_restore_ring_kernel<<<blocks, 256, 0, stream>>>(kv.k, kv.hd_k, new_lo, r_end, kv_res_, rb_k);
-        kv_restore_ring_kernel<<<blocks, 256, 0, stream>>>(kv.v, kv.hd_v, new_lo, r_end, kv_res_, rb_v);
+        kv_restore_ring_kernel<<<blocks, 256, 0, stream>>>(kv.k, kv.hd_k, new_lo, r_end, kv.res, rb_k);
+        kv_restore_ring_kernel<<<blocks, 256, 0, stream>>>(kv.v, kv.hd_v, new_lo, r_end, kv.res, rb_v);
         NCCK(cudaGetLastError());
     }
 
     void truncate_kv_st(SeqGpu::KvSt & kv, int64_t new_n, int mode, cudaStream_t stream = 0) {
         if (new_n < 0) { new_n = 0; }
         const int64_t old_n = kv.n;
-        if (kv_stream_on_ && new_n < old_n) {
+        if (kv.stream && new_n < old_n) {
             restore_kv_ring_slots(kv, new_n, old_n, mode, stream);
         }
         kv.n = new_n;
@@ -28583,14 +28678,14 @@ class cuda_backend final : public backend {
             uint8_t * d_tmp = nullptr;
             NCCK(cudaMalloc(&d_tmp, (size_t) tmp_rows * rb_q8));
             try {
-                const uint8_t * src_base = kv_stream_on_ ? hd_buf : vram_buf;
+                const uint8_t * src_base = kv.stream ? hd_buf : vram_buf;
                 for (int64_t r0 = 0; r0 < n_rows; r0 += kChunk) {
                     const int cnt = (int) std::min<int64_t>(kChunk, n_rows - r0);
                     const __half * src_h = reinterpret_cast<const __half *>(src_base) + (size_t) r0 * (size_t) dim;
                     kv_convert_f16_to_q8_kernel<<<dim3((unsigned) (dim >> 5), (unsigned) cnt, 1u), 32, 0, st>>>(
                         src_h, d_tmp, (int) dim, cnt);
                     NCCK(cudaGetLastError());
-                    if (kv_stream_on_) {
+                    if (kv.stream) {
                         NCCK(cudaMemcpyAsync(h_buf + (size_t) r0 * rb_q8, d_tmp, (size_t) cnt * rb_q8,
                                              cudaMemcpyDeviceToHost, st));
                     } else {
@@ -28598,11 +28693,11 @@ class cuda_backend final : public backend {
                                              cudaMemcpyDeviceToDevice, st));
                     }
                 }
-                if (kv_stream_on_) {
-                    const int64_t ring_lo = (n_rows > kv_res_) ? (n_rows - kv_res_) : 0;
+                if (kv.stream) {
+                    const int64_t ring_lo = (n_rows > kv.res) ? (n_rows - kv.res) : 0;
                     if (ring_lo < n_rows) {
                         const int blocks = (int) std::min<int64_t>(n_rows - ring_lo, 4096);
-                        kv_restore_ring_kernel<<<blocks, 256, 0, st>>>(vram_buf, hd_buf, ring_lo, n_rows, kv_res_, rb_q8);
+                        kv_restore_ring_kernel<<<blocks, 256, 0, st>>>(vram_buf, hd_buf, ring_lo, n_rows, kv.res, rb_q8);
                         NCCK(cudaGetLastError());
                     }
                 }
@@ -28644,45 +28739,346 @@ class cuda_backend final : public backend {
         }
     }
 
-    void alloc_seq(SeqGpu & s) {
-        s.kv_mode = kv_auto_ ? 1 : kv_mode_;
-        s.gdp.resize((size_t) gdp_count_ * (size_t) tp_n_);
-        s.kv.resize((size_t) sparse_count_ * (size_t) tp_n_);
-        const int64_t vram_rows = kv_stream_on_ ? kv_res_ : n_ctx_;
-        const size_t kb = (size_t) kv_buf_bytes_for(vram_rows, D_);
-        const size_t vb = (size_t) kv_buf_bytes_for(vram_rows, Vd_);
-        const size_t ib = (size_t) idx_buf_bytes_for(n_ctx_);
-        const size_t hkb = kv_stream_on_ ? (size_t) kv_buf_bytes_for(n_ctx_, D_) : 0u;
-        const size_t hvb = kv_stream_on_ ? (size_t) kv_buf_bytes_for(n_ctx_, Vd_) : 0u;
-        auto alloc_kv_one = [&](SeqGpu::KvSt & kv, int di) {
-            kv.di = di;
-            kv.n = 0;
-            cudaSetDevice(devs_[(size_t) di].runtime);
-            NCCK(cudaMalloc(&kv.k, kb ? kb : 1u));
-            NCCK(cudaMalloc(&kv.v, vb ? vb : 1u));
+    static constexpr unsigned int kv_host_alloc_flags() {
+#if defined(MAYA_USE_HIP)
+        return cudaHostAllocMapped | cudaHostAllocPortable | hipHostMallocCoherent;
+#else
+        return cudaHostAllocMapped | cudaHostAllocPortable;
+#endif
+    }
+
+    void free_kv_bufs(SeqGpu::KvSt & kv) {
+        cudaSetDevice(devs_[(size_t) kv.di].runtime);
+        if (kv.k) { cudaFree(kv.k); kv.k = nullptr; }
+        if (kv.v) { cudaFree(kv.v); kv.v = nullptr; }
+        if (kv.h_k) { cudaFreeHost(kv.h_k); kv.h_k = nullptr; kv.hd_k = nullptr; }
+        if (kv.h_v) { cudaFreeHost(kv.h_v); kv.h_v = nullptr; kv.hd_v = nullptr; }
+        if (kv.h_idx_k) {
+            cudaFreeHost(kv.h_idx_k);
+            kv.h_idx_k = nullptr;
+            kv.idx_k = nullptr;
+        } else if (kv.idx_k) {
+            cudaFree(kv.idx_k);
+            kv.idx_k = nullptr;
+        }
+        kv.cap = 0;
+        kv.stream = false;
+        kv.res = 0;
+        kv.idx_host = false;
+    }
+
+    void alloc_kv_bufs(SeqGpu::KvSt & kv, int di, int64_t cap, bool stream, int64_t res, bool idx_host, bool zero_init) {
+        kv.di       = di;
+        kv.cap      = cap;
+        kv.stream   = stream;
+        kv.res      = stream ? res : 0;
+        kv.idx_host = idx_host;
+        const int64_t vram_rows = stream ? res : cap;
+        const size_t  kb  = (size_t) kv_buf_bytes_for(vram_rows, D_);
+        const size_t  vb  = (size_t) kv_buf_bytes_for(vram_rows, Vd_);
+        const size_t  ib  = (size_t) idx_buf_bytes_for(cap);
+        const size_t  hkb = stream ? (size_t) kv_buf_bytes_for(cap, D_) : 0u;
+        const size_t  hvb = stream ? (size_t) kv_buf_bytes_for(cap, Vd_) : 0u;
+        const unsigned int hf = kv_host_alloc_flags();
+        cudaSetDevice(devs_[(size_t) di].runtime);
+        NCCK(cudaMalloc(&kv.k, kb ? kb : 1u));
+        NCCK(cudaMalloc(&kv.v, vb ? vb : 1u));
+        if (zero_init) {
             if (kb) { NCCK(cudaMemset(kv.k, 0, kb)); }
             if (vb) { NCCK(cudaMemset(kv.v, 0, vb)); }
-#if defined(MAYA_USE_HIP)
-            const unsigned int kv_host_flags = cudaHostAllocMapped | cudaHostAllocPortable | hipHostMallocCoherent;
-#else
-            const unsigned int kv_host_flags = cudaHostAllocMapped | cudaHostAllocPortable;
-#endif
-            if (kv_stream_on_) {
-                NCCK(cudaHostAlloc(&kv.h_k, hkb ? hkb : 1u, kv_host_flags));
-                NCCK(cudaHostAlloc(&kv.h_v, hvb ? hvb : 1u, kv_host_flags));
-                NCCK(cudaHostGetDevicePointer(&kv.hd_k, kv.h_k, 0));
-                NCCK(cudaHostGetDevicePointer(&kv.hd_v, kv.h_v, 0));
+        }
+        if (stream) {
+            NCCK(cudaHostAlloc(&kv.h_k, hkb ? hkb : 1u, hf));
+            NCCK(cudaHostAlloc(&kv.h_v, hvb ? hvb : 1u, hf));
+            NCCK(cudaHostGetDevicePointer(&kv.hd_k, kv.h_k, 0));
+            NCCK(cudaHostGetDevicePointer(&kv.hd_v, kv.h_v, 0));
+            if (zero_init) {
                 if (hkb) { std::memset(kv.h_k, 0, hkb); }
                 if (hvb) { std::memset(kv.h_v, 0, hvb); }
             }
-            if (kv_idx_host_) {
-                NCCK(cudaHostAlloc(&kv.h_idx_k, ib ? ib : 1u, kv_host_flags));
-                NCCK(cudaHostGetDevicePointer(&kv.idx_k, kv.h_idx_k, 0));
-                if (ib) { std::memset(kv.h_idx_k, 0, ib); }
-            } else {
-                NCCK(cudaMalloc(&kv.idx_k, ib ? ib : 1u));
-                if (ib) { NCCK(cudaMemset(kv.idx_k, 0, ib)); }
+        }
+        if (idx_host) {
+            NCCK(cudaHostAlloc(&kv.h_idx_k, ib ? ib : 1u, hf));
+            NCCK(cudaHostGetDevicePointer(&kv.idx_k, kv.h_idx_k, 0));
+            if (zero_init && ib) { std::memset(kv.h_idx_k, 0, ib); }
+        } else {
+            NCCK(cudaMalloc(&kv.idx_k, ib ? ib : 1u));
+            if (zero_init && ib) { NCCK(cudaMemset(kv.idx_k, 0, ib)); }
+        }
+    }
+
+    void collect_seq_kvs(SeqGpu & s, std::vector<SeqGpu::KvSt *> & out) {
+        out.clear();
+        for (auto & kv : s.kv) { out.push_back(&kv); }
+        if (mtp_) {
+            if (!s.mtp_kv_tp.empty()) {
+                for (auto & kv : s.mtp_kv_tp) { out.push_back(&kv); }
+            } else if (s.mtp_kv.k || s.mtp_kv.h_k) {
+                out.push_back(&s.mtp_kv);
             }
+        }
+    }
+
+    void populate_kv_ring_from_host(SeqGpu::KvSt & kv, int64_t n_rows, size_t rb_k, size_t rb_v) {
+        if (!kv.stream || kv.res <= 0 || n_rows <= 0) { return; }
+        const int64_t ring_lo = (n_rows > kv.res) ? (n_rows - kv.res) : 0;
+        const int64_t count   = n_rows - ring_lo;
+        const int64_t slot0   = ring_lo % kv.res;
+        const int64_t n1      = std::min<int64_t>(count, kv.res - slot0);
+        const int64_t n2      = count - n1;
+        NCCK(cudaMemcpy(kv.k + (size_t) slot0 * rb_k, kv.h_k + (size_t) ring_lo * rb_k,
+                        (size_t) n1 * rb_k, cudaMemcpyHostToDevice));
+        NCCK(cudaMemcpy(kv.v + (size_t) slot0 * rb_v, kv.h_v + (size_t) ring_lo * rb_v,
+                        (size_t) n1 * rb_v, cudaMemcpyHostToDevice));
+        if (n2 > 0) {
+            NCCK(cudaMemcpy(kv.k, kv.h_k + (size_t) (ring_lo + n1) * rb_k,
+                            (size_t) n2 * rb_k, cudaMemcpyHostToDevice));
+            NCCK(cudaMemcpy(kv.v, kv.h_v + (size_t) (ring_lo + n1) * rb_v,
+                            (size_t) n2 * rb_v, cudaMemcpyHostToDevice));
+        }
+    }
+
+    void ensure_seq_kv_cap(SeqGpu & s, int64_t need_rows) {
+        if (need_rows <= s.kv_cap) { return; }
+        const int64_t clamped = std::min<int64_t>(need_rows, (int64_t) n_ctx_);
+        if (clamped <= s.kv_cap) { return; }
+        const int64_t chunk = (kv_grow_chunk_ > 0) ? kv_grow_chunk_ : (int64_t) n_ctx_;
+        int64_t new_cap = ((clamped + chunk - 1) / chunk) * chunk;
+        if (new_cap > (int64_t) n_ctx_) { new_cap = (int64_t) n_ctx_; }
+
+        drain_mixed_helper_if_needed();
+        for (size_t di = 0; di < devs_.size(); ++di) {
+            cudaSetDevice(devs_[di].runtime);
+            NCCK(cudaDeviceSynchronize());
+        }
+
+        std::vector<SeqGpu::KvSt *> kvs;
+        collect_seq_kvs(s, kvs);
+        std::vector<uint64_t> cnt_dev(devs_.size(), 0);
+        for (auto * pkv : kvs) { ++cnt_dev[(size_t) pkv->di]; }
+
+        std::vector<uint64_t> free_dev(devs_.size(), 0);
+        std::vector<uint64_t> margin_dev(devs_.size(), 0);
+        for (size_t di = 0; di < devs_.size(); ++di) {
+            if (cnt_dev[di] == 0) { continue; }
+            cudaSetDevice(devs_[di].runtime);
+            size_t fr = 0, tot = 0;
+            if (cudaMemGetInfo(&fr, &tot) == cudaSuccess) {
+                free_dev[di] = (uint64_t) fr;
+            } else {
+                (void) cudaGetLastError();
+            }
+            margin_dev[di] = (kv_grow_margin_mb_ > 0)
+                                 ? ((uint64_t) kv_grow_margin_mb_ << 20)
+                                 : (di == 0 ? (768ull << 20) : (512ull << 20));
+        }
+
+        const uint64_t old_kv_vram_1 = kv_buf_bytes_for(s.kv_stream ? s.kv_res : s.kv_cap, D_) +
+                                       kv_buf_bytes_for(s.kv_stream ? s.kv_res : s.kv_cap, Vd_);
+        const uint64_t old_idx_vram_1 = s.kv_idx_host ? 0ull : idx_buf_bytes_for(s.kv_cap);
+        const uint64_t new_kv_full_1  = kv_buf_bytes_for(new_cap, D_) + kv_buf_bytes_for(new_cap, Vd_);
+        const uint64_t new_idx_1      = idx_buf_bytes_for(new_cap);
+
+        auto fits_plan = [&](bool plan_stream, int64_t plan_res, bool plan_idx_host) -> bool {
+            const uint64_t new_kv_v = plan_stream
+                                          ? (kv_buf_bytes_for(plan_res, D_) + kv_buf_bytes_for(plan_res, Vd_))
+                                          : new_kv_full_1;
+            const uint64_t new_ix_v = plan_idx_host ? 0ull : new_idx_1;
+            const bool     reuse_ring = (s.kv_stream && plan_stream && s.kv_res == plan_res);
+            const uint64_t overlap_1  = (reuse_ring ? 0ull : new_kv_v) + new_ix_v;
+            for (size_t di = 0; di < devs_.size(); ++di) {
+                if (cnt_dev[di] == 0) { continue; }
+                const int64_t net_delta =
+                    (int64_t) cnt_dev[di] * ((int64_t) (new_kv_v + new_ix_v) - (int64_t) (old_kv_vram_1 + old_idx_vram_1));
+                const uint64_t need_b = (uint64_t) std::max<int64_t>(0, net_delta) + overlap_1;
+                if (free_dev[di] <= margin_dev[di] + need_b) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        bool    target_stream   = s.kv_stream;
+        int64_t target_res      = s.kv_res;
+        bool    target_idx_host = s.kv_idx_host;
+
+        if (!s.kv_stream && fits_plan(false, 0, false)) {
+            target_stream   = false;
+            target_res      = 0;
+            target_idx_host = false;
+        } else {
+            target_stream = true;
+            const int64_t pref_ring = s.kv_stream ? s.kv_res : std::min<int64_t>(new_cap, kv_grow_ring_);
+            const int64_t safe_ring = s.kv_stream ? s.kv_res : std::min<int64_t>(pref_ring, std::max<int64_t>(4096, s.kv_cap));
+            if (!s.kv_idx_host && fits_plan(true, pref_ring, false)) {
+                target_res      = pref_ring;
+                target_idx_host = false;
+            } else if (!s.kv_idx_host && safe_ring < pref_ring && fits_plan(true, safe_ring, false)) {
+                target_res      = safe_ring;
+                target_idx_host = false;
+            } else {
+                target_idx_host = true;
+                target_res      = fits_plan(true, pref_ring, true) ? pref_ring : safe_ring;
+            }
+        }
+
+        const size_t rb_k = kv_row_bytes(s.kv_mode, D_);
+        const size_t rb_v = kv_row_bytes(s.kv_mode, Vd_);
+        const size_t rb_i = kv_row_bytes(idx_kv_mode(), Id_);
+        const unsigned int hf = kv_host_alloc_flags();
+        const size_t new_kb   = (size_t) kv_buf_bytes_for(target_stream ? target_res : new_cap, D_);
+        const size_t new_vb   = (size_t) kv_buf_bytes_for(target_stream ? target_res : new_cap, Vd_);
+        const size_t new_ib   = (size_t) idx_buf_bytes_for(new_cap);
+        const size_t new_hkb  = target_stream ? (size_t) kv_buf_bytes_for(new_cap, D_) : 0u;
+        const size_t new_hvb  = target_stream ? (size_t) kv_buf_bytes_for(new_cap, Vd_) : 0u;
+
+        for (auto * pkv : kvs) {
+            SeqGpu::KvSt & kv = *pkv;
+            const int64_t old_n = kv.n;
+            cudaSetDevice(devs_[(size_t) kv.di].runtime);
+
+            if (!target_stream) {
+                uint8_t * nk = nullptr, * nv = nullptr, * ni = nullptr;
+                NCCK(cudaMalloc(&nk, new_kb ? new_kb : 1u));
+                NCCK(cudaMalloc(&nv, new_vb ? new_vb : 1u));
+                NCCK(cudaMalloc(&ni, new_ib ? new_ib : 1u));
+                if (old_n > 0) {
+                    NCCK(cudaMemcpy(nk, kv.k, (size_t) old_n * rb_k, cudaMemcpyDeviceToDevice));
+                    NCCK(cudaMemcpy(nv, kv.v, (size_t) old_n * rb_v, cudaMemcpyDeviceToDevice));
+                    NCCK(cudaMemcpy(ni, kv.idx_k, (size_t) old_n * rb_i, cudaMemcpyDeviceToDevice));
+                    NCCK(cudaDeviceSynchronize());
+                }
+                cudaFree(kv.k);
+                cudaFree(kv.v);
+                cudaFree(kv.idx_k);
+                kv.k = nk; kv.v = nv; kv.idx_k = ni;
+                kv.cap = new_cap;
+                kv.stream = false;
+                kv.res = 0;
+                kv.idx_host = false;
+            } else {
+                // 1) Grow or allocate pinned mapped host K/V
+                uint8_t * nhk = nullptr, * nhv = nullptr, * nhdk = nullptr, * nhdv = nullptr;
+                NCCK(cudaHostAlloc(&nhk, new_hkb ? new_hkb : 1u, hf));
+                NCCK(cudaHostAlloc(&nhv, new_hvb ? new_hvb : 1u, hf));
+                NCCK(cudaHostGetDevicePointer(&nhdk, nhk, 0));
+                NCCK(cudaHostGetDevicePointer(&nhdv, nhv, 0));
+                if (old_n > 0) {
+                    if (kv.stream) {
+                        std::memcpy(nhk, kv.h_k, (size_t) old_n * rb_k);
+                        std::memcpy(nhv, kv.h_v, (size_t) old_n * rb_v);
+                    } else {
+                        NCCK(cudaMemcpy(nhk, kv.k, (size_t) old_n * rb_k, cudaMemcpyDeviceToHost));
+                        NCCK(cudaMemcpy(nhv, kv.v, (size_t) old_n * rb_v, cudaMemcpyDeviceToHost));
+                    }
+                }
+                if (kv.h_k) { cudaFreeHost(kv.h_k); }
+                if (kv.h_v) { cudaFreeHost(kv.h_v); }
+                kv.h_k = nhk; kv.h_v = nhv; kv.hd_k = nhdk; kv.hd_v = nhdv;
+
+                // 2) Reallocate VRAM ring K/V if transitioning from VRAM or changing ring size
+                const bool need_ring_realloc = (!kv.stream || kv.res != target_res);
+                kv.stream = true;
+                kv.res    = target_res;
+                if (need_ring_realloc) {
+                    if (kv.k) { cudaFree(kv.k); kv.k = nullptr; }
+                    if (kv.v) { cudaFree(kv.v); kv.v = nullptr; }
+                    NCCK(cudaMalloc(&kv.k, new_kb ? new_kb : 1u));
+                    NCCK(cudaMalloc(&kv.v, new_vb ? new_vb : 1u));
+                    populate_kv_ring_from_host(kv, old_n, rb_k, rb_v);
+                }
+
+                // 3) Grow or migrate idx_k (keep in VRAM when target_idx_host == false!)
+                if (target_idx_host) {
+                    uint8_t * nhi = nullptr, * nhdi = nullptr;
+                    NCCK(cudaHostAlloc(&nhi, new_ib ? new_ib : 1u, hf));
+                    NCCK(cudaHostGetDevicePointer(&nhdi, nhi, 0));
+                    if (old_n > 0) {
+                        if (kv.idx_host) {
+                            std::memcpy(nhi, kv.h_idx_k, (size_t) old_n * rb_i);
+                        } else {
+                            NCCK(cudaMemcpy(nhi, kv.idx_k, (size_t) old_n * rb_i, cudaMemcpyDeviceToHost));
+                        }
+                    }
+                    if (kv.h_idx_k) { cudaFreeHost(kv.h_idx_k); }
+                    else if (kv.idx_k) { cudaFree(kv.idx_k); }
+                    kv.h_idx_k  = nhi;
+                    kv.idx_k    = nhdi;
+                    kv.idx_host = true;
+                } else {
+                    uint8_t * ni = nullptr;
+                    NCCK(cudaMalloc(&ni, new_ib ? new_ib : 1u));
+                    if (old_n > 0) {
+                        NCCK(cudaMemcpy(ni, kv.idx_k, (size_t) old_n * rb_i, cudaMemcpyDeviceToDevice));
+                        NCCK(cudaDeviceSynchronize());
+                    }
+                    cudaFree(kv.idx_k);
+                    kv.idx_k    = ni;
+                    kv.h_idx_k  = nullptr;
+                    kv.idx_host = false;
+                }
+                kv.cap = new_cap;
+            }
+        }
+
+        const int64_t old_cap = s.kv_cap;
+        const bool promoted   = (!s.kv_stream && target_stream) || (!s.kv_idx_host && target_idx_host);
+        s.kv_cap      = new_cap;
+        s.kv_stream   = target_stream;
+        s.kv_res      = target_res;
+        s.kv_idx_host = target_idx_host;
+        std::fprintf(stderr,
+                     "nemochonk: dynamic KV %s %lld -> %lld rows (%s%s, idx=%s)\n",
+                     promoted ? "OVERFLOW" : "grow",
+                     (long long) old_cap, (long long) new_cap,
+                     target_stream ? "vram-ring+pinned-ram" : "vram",
+                     target_stream ? strf_(" ring=%lld", (long long) target_res).c_str() : "",
+                     target_idx_host ? "ram" : "vram");
+    }
+
+    void shrink_seq_kv_to_init(SeqGpu & s) {
+        if (kv_grow_chunk_ <= 0) { return; }
+        const int64_t init_cap = std::min<int64_t>((int64_t) n_ctx_, kv_grow_chunk_);
+        const bool    init_st  = kv_stream_on_;
+        const int64_t init_res = kv_stream_on_ ? std::min<int64_t>(kv_res_, init_cap) : 0;
+        const bool    init_ih  = kv_idx_host_;
+        if (s.kv_cap == init_cap && s.kv_stream == init_st && s.kv_res == init_res && s.kv_idx_host == init_ih) {
+            return;
+        }
+        drain_mixed_helper_if_needed();
+        for (size_t di = 0; di < devs_.size(); ++di) {
+            cudaSetDevice(devs_[di].runtime);
+            NCCK(cudaDeviceSynchronize());
+        }
+        const int64_t old_cap = s.kv_cap;
+        std::vector<SeqGpu::KvSt *> kvs;
+        collect_seq_kvs(s, kvs);
+        for (auto * pkv : kvs) {
+            const int di = pkv->di;
+            free_kv_bufs(*pkv);
+            pkv->n = 0;
+            alloc_kv_bufs(*pkv, di, init_cap, init_st, init_res, init_ih, /*zero_init=*/false);
+        }
+        s.kv_cap      = init_cap;
+        s.kv_stream   = init_st;
+        s.kv_res      = init_res;
+        s.kv_idx_host = init_ih;
+        std::fprintf(stderr, "nemochonk: dynamic KV shrink %lld -> %lld rows (%s)\n",
+                     (long long) old_cap, (long long) init_cap, init_st ? "stream" : "vram");
+    }
+
+    void alloc_seq(SeqGpu & s) {
+        s.kv_mode = kv_auto_ ? 1 : kv_mode_;
+        s.kv_cap  = (kv_grow_chunk_ > 0 && kv_grow_chunk_ < (int64_t) n_ctx_)
+                        ? kv_grow_chunk_ : (int64_t) n_ctx_;
+        s.kv_stream   = kv_stream_on_;
+        s.kv_res      = kv_stream_on_ ? std::min<int64_t>(kv_res_, s.kv_cap) : 0;
+        s.kv_idx_host = kv_idx_host_;
+        s.gdp.resize((size_t) gdp_count_ * (size_t) tp_n_);
+        s.kv.resize((size_t) sparse_count_ * (size_t) tp_n_);
+        auto alloc_kv_one = [&](SeqGpu::KvSt & kv, int di) {
+            kv.n = 0;
+            alloc_kv_bufs(kv, di, s.kv_cap, s.kv_stream, s.kv_res, s.kv_idx_host, /*zero_init=*/true);
         };
         if (tp_) {
             for (uint32_t il = 0; il < n_layer_; ++il) {
@@ -29042,7 +29438,7 @@ class cuda_backend final : public backend {
                 truncate_kv_st(st.mtp_kv, mn, st.kv_mode, 0);
             }
         }
-        if (kv_stream_on_) {
+        if (st.kv_stream) {
             for (size_t di = 0; di < devs_.size(); ++di) {
                 cudaSetDevice(devs_[di].runtime);
                 NCCK(cudaStreamSynchronize(0));
@@ -29098,7 +29494,7 @@ class cuda_backend final : public backend {
                 if (kb > 0) {
                     const size_t p = out.size();
                     out.resize(p + kb);
-                    if (kv_stream_on_) {
+                    if (kv.stream) {
                         std::memcpy(out.data() + p, kv.h_k, kb);
                     } else {
                         NCCK(cudaMemcpy(out.data() + p, kv.k, kb, cudaMemcpyDeviceToHost));
@@ -29108,7 +29504,7 @@ class cuda_backend final : public backend {
                 if (vb > 0) {
                     const size_t p = out.size();
                     out.resize(p + vb);
-                    if (kv_stream_on_) {
+                    if (kv.stream) {
                         std::memcpy(out.data() + p, kv.h_v, vb);
                     } else {
                         NCCK(cudaMemcpy(out.data() + p, kv.v, vb, cudaMemcpyDeviceToHost));
@@ -29118,7 +29514,7 @@ class cuda_backend final : public backend {
                 if (ib > 0) {
                     const size_t p = out.size();
                     out.resize(p + ib);
-                    if (kv_idx_host_) {
+                    if (kv.idx_host) {
                         std::memcpy(out.data() + p, kv.h_idx_k, ib);
                     } else {
                         NCCK(cudaMemcpy(out.data() + p, kv.idx_k, ib, cudaMemcpyDeviceToHost));
@@ -29172,31 +29568,15 @@ class cuda_backend final : public backend {
             const size_t kb = (size_t) n_rows * rb_k;
             const size_t vb = (size_t) n_rows * rb_v;
             const size_t ib = (size_t) n_rows * rb_i;
-            if (kv_stream_on_) {
+            if (kv.stream) {
                 std::memcpy(kv.h_k, src_k, kb);
                 std::memcpy(kv.h_v, src_v, vb);
-                if (kv_res_ > 0) {
-                    const int64_t ring_lo = (n_rows > kv_res_) ? (n_rows - kv_res_) : 0;
-                    const int64_t count   = n_rows - ring_lo;
-                    const int64_t slot0   = ring_lo % kv_res_;
-                    const int64_t n1      = std::min<int64_t>(count, kv_res_ - slot0);
-                    const int64_t n2      = count - n1;
-                    NCCK(cudaMemcpy(kv.k + (size_t) slot0 * rb_k, kv.h_k + (size_t) ring_lo * rb_k,
-                                    (size_t) n1 * rb_k, cudaMemcpyHostToDevice));
-                    NCCK(cudaMemcpy(kv.v + (size_t) slot0 * rb_v, kv.h_v + (size_t) ring_lo * rb_v,
-                                    (size_t) n1 * rb_v, cudaMemcpyHostToDevice));
-                    if (n2 > 0) {
-                        NCCK(cudaMemcpy(kv.k, kv.h_k + (size_t) (ring_lo + n1) * rb_k,
-                                        (size_t) n2 * rb_k, cudaMemcpyHostToDevice));
-                        NCCK(cudaMemcpy(kv.v, kv.h_v + (size_t) (ring_lo + n1) * rb_v,
-                                        (size_t) n2 * rb_v, cudaMemcpyHostToDevice));
-                    }
-                }
+                populate_kv_ring_from_host(kv, n_rows, rb_k, rb_v);
             } else {
                 NCCK(cudaMemcpy(kv.k, src_k, kb, cudaMemcpyHostToDevice));
                 NCCK(cudaMemcpy(kv.v, src_v, vb, cudaMemcpyHostToDevice));
             }
-            if (kv_idx_host_) {
+            if (kv.idx_host) {
                 std::memcpy(kv.h_idx_k, src_i, ib);
             } else {
                 NCCK(cudaMemcpy(kv.idx_k, src_i, ib, cudaMemcpyHostToDevice));
@@ -29261,12 +29641,8 @@ class cuda_backend final : public backend {
         const size_t rb_k = kv_row_bytes(saved_kv_mode, D_);
         const size_t rb_v = kv_row_bytes(saved_kv_mode, Vd_);
         const size_t rb_i = kv_row_bytes(saved_idx_mode, Id_);
-        const int64_t vram_rows = kv_stream_on_ ? kv_res_ : n_ctx_;
-        const int64_t ring_cnt  = kv_stream_on_ ? std::min<int64_t>((int64_t) len, kv_res_) : (int64_t) len;
-        if ((uint64_t) ring_cnt * (uint64_t) rb_k > kv_buf_bytes_for(vram_rows, D_) ||
-            (uint64_t) ring_cnt * (uint64_t) rb_v > kv_buf_bytes_for(vram_rows, Vd_) ||
-            (kv_stream_on_ && (len * (uint64_t) rb_k > kv_buf_bytes_for(n_ctx_, D_) ||
-                               len * (uint64_t) rb_v > kv_buf_bytes_for(n_ctx_, Vd_))) ||
+        if (len * (uint64_t) rb_k > kv_buf_bytes_for(n_ctx_, D_) ||
+            len * (uint64_t) rb_v > kv_buf_bytes_for(n_ctx_, Vd_) ||
             len * (uint64_t) rb_i > idx_buf_bytes_for(n_ctx_)) {
             throw error("sequence state: KV size exceeds allocated context capacity");
         }
@@ -29320,7 +29696,8 @@ class cuda_backend final : public backend {
         }
         if (off != n) { throw error("sequence state: trailing bytes"); }
 
-        // Phase 2: all bytes validated; synchronize devices before updating buffers.
+        // Phase 2: all bytes validated; grow KV capacity if needed and synchronize devices before updating buffers.
+        ensure_seq_kv_cap(st, (int64_t) len);
         for (size_t di = 0; di < devs_.size(); ++di) {
             cudaSetDevice(devs_[di].runtime);
             NCCK(cudaDeviceSynchronize());
@@ -35615,9 +35992,9 @@ class cuda_backend final : public backend {
         const int       mode     = kv_mode;
         const int       idx_mode = idx_kv_mode();
         const int64_t * d_p      = use_d_pos0 ? w.d_pos0 : nullptr;
-        const uint8_t * k_ram    = kv_stream_on_ ? kv.hd_k : nullptr;
-        const uint8_t * v_ram    = kv_stream_on_ ? kv.hd_v : nullptr;
-        const int64_t   kv_res   = kv_stream_on_ ? kv_res_ : 0;
+        const uint8_t * k_ram    = kv.stream ? kv.hd_k : nullptr;
+        const uint8_t * v_ram    = kv.stream ? kv.hd_v : nullptr;
+        const int64_t   kv_res   = kv.stream ? kv.res : 0;
         const int       qdim_loc = H_loc * (int) D_;
         const int       adim_loc = H_loc * (int) Vd_;
         const int       iqdim    = (int) (Ih_ * Id_);
@@ -35747,7 +36124,7 @@ class cuda_backend final : public backend {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
                 static const bool no_mqa_wmma    = (env_flag("MAYA_NC_NO_MQA_WMMA") == 1);
                 static const bool sparse_splitk  = (env_flag("MAYA_NC_SPARSE_MQA_SPLITK") != 0);
-                const bool kv_in_vram = (!kv_stream_on_ || pos0 + (int64_t) T <= kv_res_);
+                const bool kv_in_vram = (!kv.stream || pos0 + (int64_t) T <= kv.res);
                 if (!no_mqa_wmma && w.has_wmma && !do_sel && !use_d_pos0 && T > kVerifyWindow &&
                     tb * H_loc >= 32 && (mode == 1 || mode == 2) && kv_in_vram) {
                     const int n_q_tot = tb * H_loc;
@@ -35791,7 +36168,7 @@ class cuda_backend final : public backend {
                 static const bool no_hip_wmma_mqa = (env_flag("MAYA_NC_NO_HIP_WMMA_MQA") == 1);
                 if (!no_hip_wmma_mqa && w.has_wmma && !use_d_pos0 && T > kVerifyWindow &&
                     mode == 1 && H_loc >= 1 && H_loc <= 16 && tb >= 4) {
-                    const int64_t ring_lo = kv_stream_on_ ? std::max<int64_t>(0, pos0 + (int64_t) T - kv_res) : 0;
+                    const int64_t ring_lo = kv.stream ? std::max<int64_t>(0, pos0 + (int64_t) T - kv_res) : 0;
                     attn_mqa_256_wmma_f16_kernel<<<dim3(1u, (unsigned) tb, 1u), 128, 0, st>>>(
                         w.qkv + (size_t) t0 * (size_t) qdim_loc, kv.k, kv.v,
                         w.attn_out + (size_t) t0 * (size_t) adim_loc,
@@ -35800,7 +36177,7 @@ class cuda_backend final : public backend {
                     NCCK(cudaGetLastError());
                 } else
 #elif defined(MAYA_USE_SYCL)
-                const bool kv_in_vram = (!kv_stream_on_ || pos0 + (int64_t) T <= kv_res_);
+                const bool kv_in_vram = (!kv.stream || pos0 + (int64_t) T <= kv.res);
                 if (!use_d_pos0 && T > kVerifyWindow && mode == 1 && H_loc >= 1 && H_loc <= 16 &&
                     tb >= 8 && kv_in_vram) {
                     sycl::queue & sq = ::maya::sycl_compat::queue_of(st);
@@ -35923,9 +36300,9 @@ class cuda_backend final : public backend {
         const int mode = kv_mode;
         const int idx_mode = idx_kv_mode();
         const int64_t * d_p = use_d_pos0 ? w.d_pos0 : nullptr;
-        uint8_t * k_ram_w = kv_stream_on_ ? kv.hd_k : nullptr;
-        uint8_t * v_ram_w = kv_stream_on_ ? kv.hd_v : nullptr;
-        const int64_t kv_res = kv_stream_on_ ? kv_res_ : 0;
+        uint8_t * k_ram_w = kv.stream ? kv.hd_k : nullptr;
+        uint8_t * v_ram_w = kv.stream ? kv.hd_v : nullptr;
+        const int64_t kv_res = kv.stream ? kv.res : 0;
         kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), (unsigned) T, 1), 32, 0, st>>>(
             kv.k, w.k, (int) D_, mode, pos0, d_p, k_ram_w, kv_res, T);
         kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) T, 1), 32, 0, st>>>(
@@ -35945,7 +36322,7 @@ class cuda_backend final : public backend {
             if (!no_hip_wmma_mqa && w.has_wmma && H_ == 16) {
                 static const bool no_mqa_q2 = (env_flag("MAYA_NC_NO_HIP_MQA_Q2") == 1);
                 if (!no_mqa_q2 && sel_ptr == nullptr && B_in >= 32 &&
-                    (!kv_stream_on_ || pos0 + (int64_t) T <= kv_res_)) {
+                    (!kv.stream || pos0 + (int64_t) T <= kv.res)) {
                     attn_mqa_256_wmma_f16_q2_kernel<<<dim3(1u, (unsigned) grid_for(B_in, 2), 1u), 128, 0, st>>>(
                         q_ptr, kv.k, kv.v, o_ptr, p0_in, B_in, attn_scale_);
                     return;
@@ -37276,9 +37653,9 @@ class cuda_backend final : public backend {
         const int mode = kv_mode;
         const int idx_mode = idx_kv_mode();
         const int64_t * d_p = use_d_pos0 ? w.d_pos0 : nullptr;
-        uint8_t * k_ram_w = kv_stream_on_ ? kv.hd_k : nullptr;
-        uint8_t * v_ram_w = kv_stream_on_ ? kv.hd_v : nullptr;
-        const int64_t kv_res = kv_stream_on_ ? kv_res_ : 0;
+        uint8_t * k_ram_w = kv.stream ? kv.hd_k : nullptr;
+        uint8_t * v_ram_w = kv.stream ? kv.hd_v : nullptr;
+        const int64_t kv_res = kv.stream ? kv.res : 0;
         kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), (unsigned) T, 1), 32, 0, st>>>(
             kv.k, w.k, (int) D_, mode, pos0, d_p, k_ram_w, kv_res, T);
         kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) T, 1), 32, 0, st>>>(
@@ -38608,6 +38985,7 @@ class cuda_backend final : public backend {
         maybe_init_engram();
         const bool use_engram_tp = (engram_ != nullptr && tokens != nullptr && !capturing);
         if (use_engram_tp) {
+            engram_->select_seq((uint64_t) (uintptr_t) &st);
             if (pos0 == 0) engram_->reset();
             else engram_->rollback((size_t) pos0);
             engram_->prefetch_async(tokens, (size_t) T);
@@ -39527,6 +39905,7 @@ class cuda_backend final : public backend {
         const ablate_capture_mode cap_mode = capturing ? ablate_capture_get_mode() : ablate_capture_mode::writes;
         const bool do_ablate = ablate && !capturing && ablate_set_;
         if (mtp_) { flush_mtp_tp(st); }
+        ensure_seq_kv_cap(st, st.len + (int64_t) T + (mtp_ ? (int64_t) kVerifyWindow : 0));
         maybe_switch_kv_auto(st, T);
         const int64_t pos0 = st.len;
         if (mtp_) {
@@ -40113,6 +40492,7 @@ class cuda_backend final : public backend {
         if (mtp_) {
             flush_mtp_pipe(st);
         }
+        ensure_seq_kv_cap(st, st.len + (int64_t) T + (mtp_ ? (int64_t) kVerifyWindow : 0));
         maybe_switch_kv_auto(st, T);
         if (use_pipe_graph || use_layer_graph) {
             // Drain any asynchronous legacy stream-0 work (prefill, MTP catch-up, restore) before non-blocking graph launch.
@@ -40932,6 +41312,7 @@ class cuda_backend final : public backend {
                 maybe_init_engram();
                 const bool use_engram_nt = (engram_ != nullptr && tokens != nullptr && !capturing);
                 if (use_engram_nt) {
+                    engram_->select_seq((uint64_t) (uintptr_t) &st);
                     if (pos0 == 0) engram_->reset();
                     else engram_->rollback((size_t) pos0);
                     engram_->prefetch_async(tokens, (size_t) T);
