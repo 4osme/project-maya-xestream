@@ -2176,6 +2176,9 @@ bool iq_gpu_is_iq_or_k(uint32_t type) {
 }
 
 bool iq_gpu_expert_supported(uint32_t type) {
+#if defined(MAYA_USE_SYCL)
+    if (is_exl3_type(type)) { return true; }
+#endif
     return type == T_MXFP4 || iq_gpu_is_iq_or_k(type);
 }
 

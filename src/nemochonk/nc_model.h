@@ -128,6 +128,10 @@ struct layer_tensors {
     const gguf_tensor * ffn_routed_norm = nullptr;
     const gguf_tensor * ffn_up_exps = nullptr;
     const gguf_tensor * ffn_down_exps = nullptr;
+    const gguf_tensor * ffn_up_exps_su = nullptr;
+    const gguf_tensor * ffn_up_exps_svh = nullptr;
+    const gguf_tensor * ffn_down_exps_su = nullptr;
+    const gguf_tensor * ffn_down_exps_svh = nullptr;
     const gguf_tensor * ffn_up_shexp = nullptr;
     const gguf_tensor * ffn_down_shexp = nullptr;
 };

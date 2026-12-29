@@ -50,11 +50,31 @@ enum ggml_type_id : uint32_t {
     T_IQ4_XS = 23, T_I8 = 24, T_I16 = 25, T_I32 = 26, T_I64 = 27, T_F64 = 28, T_IQ1_M = 29, T_BF16 = 30,
     T_TQ1_0 = 34, T_TQ2_0 = 35, T_MXFP4 = 39, T_NVFP4 = 40, T_Q1_0 = 41, T_Q2_0 = 42, T_F8_E4M3 = 43,
     T_COUNT = 44,
-    // Engine-internal tensor type ids for FITQ 1.0 views and load-time dense INT8 (outside ggml's 0..T_COUNT-1 range).
+    // Engine-internal tensor type ids for FITQ 1.0 views, load-time dense INT8, and EXL3-INT8 (mul24).
     T_FITQ       = 0x120,
     T_FITQ_TABLE = 0x121,
     T_I8G128     = 0x122,
+    T_EXL3_K3    = 0x133,  // EXL3-INT8 (mul24) 1.5 bpw (k2=3, 16x16 tile = 48 B)
+    T_EXL3_K4    = 0x134,  // EXL3-INT8 (mul24) 2.0 bpw (k2=4, 16x16 tile = 64 B)
+    T_EXL3_K5    = 0x135,  // EXL3-INT8 (mul24) 2.5 bpw (k2=5, 16x16 tile = 80 B)
+    T_EXL3_K6    = 0x136,  // EXL3-INT8 (mul24) 3.0 bpw (k2=6, 16x16 tile = 96 B)
+    T_EXL3_K8    = 0x138,  // EXL3-INT8 (mul24) 4.0 bpw (k2=8, 16x16 tile = 128 B)
 };
+
+inline bool is_exl3_type(uint32_t t) {
+    return t == T_EXL3_K3 || t == T_EXL3_K4 || t == T_EXL3_K5 || t == T_EXL3_K6 || t == T_EXL3_K8;
+}
+
+inline int exl3_k2(uint32_t t) {
+    switch (t) {
+        case T_EXL3_K3: return 3;
+        case T_EXL3_K4: return 4;
+        case T_EXL3_K5: return 5;
+        case T_EXL3_K6: return 6;
+        case T_EXL3_K8: return 8;
+        default: return 0;
+    }
+}
 
 struct type_info {
     const char * name;

@@ -64,7 +64,7 @@ const gguf_tensor & need_in(const gguf_model_file & f, const std::string & name,
     const gguf_tensor * t = f.tensor(name);
     if (!t) { throw error("missing tensor: " + name); }
     expect_shape(*t, ne, "tensor");
-    if (!quant_can_dequantize(t->type)) {
+    if (!quant_can_dequantize(t->type) && !is_exl3_type(t->type)) {
         throw error("tensor " + name + " has unsupported type " + std::to_string(t->type) + " (" +
                     type_name(t->type) + ")");
     }
@@ -75,7 +75,7 @@ const gguf_tensor * opt_in(const gguf_model_file & f, const std::string & name, 
     const gguf_tensor * t = f.tensor(name);
     if (!t) { return nullptr; }
     expect_shape(*t, ne, "tensor");
-    if (!quant_can_dequantize(t->type)) {
+    if (!quant_can_dequantize(t->type) && !is_exl3_type(t->type)) {
         throw error("tensor " + name + " has unsupported type " + std::to_string(t->type) + " (" +
                     type_name(t->type) + ")");
     }
@@ -377,6 +377,14 @@ void load_sparse_and_ffn(const gguf_model_file & f, const hparams & hp, uint32_t
             l.ffn_routed_norm = &need_in(f, p + "ffn_routed_norm.weight", {L});
             l.ffn_up_exps = &need_in(f, p + "ffn_up_exps.weight", {L, F, hp.n_expert});
             l.ffn_down_exps = &need_in(f, p + "ffn_down_exps.weight", {F, L, hp.n_expert});
+            if (is_exl3_type(l.ffn_up_exps->type)) {
+                l.ffn_up_exps_su = &need_in(f, p + "ffn_up_exps.su", {L, hp.n_expert});
+                l.ffn_up_exps_svh = &need_in(f, p + "ffn_up_exps.svh", {F, hp.n_expert});
+            }
+            if (is_exl3_type(l.ffn_down_exps->type)) {
+                l.ffn_down_exps_su = &need_in(f, p + "ffn_down_exps.su", {F, hp.n_expert});
+                l.ffn_down_exps_svh = &need_in(f, p + "ffn_down_exps.svh", {L, hp.n_expert});
+            }
             l.ffn_up_shexp = &need_in(f, p + "ffn_up_shexp.weight", {E, F});
             l.ffn_down_shexp = &need_in(f, p + "ffn_down_shexp.weight", {F, E});
             check_float_vector(*l.ffn_pre_exp_norm, "tensor");

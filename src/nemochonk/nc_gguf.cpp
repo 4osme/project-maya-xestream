@@ -238,6 +238,19 @@ const char * gv_name(gv t) {
 }
 
 const type_info * get_type_info(uint32_t type) {
+    static const type_info k_exl3_k3 = {"exl3_k3", 256, 48};
+    static const type_info k_exl3_k4 = {"exl3_k4", 256, 64};
+    static const type_info k_exl3_k5 = {"exl3_k5", 256, 80};
+    static const type_info k_exl3_k6 = {"exl3_k6", 256, 96};
+    static const type_info k_exl3_k8 = {"exl3_k8", 256, 128};
+    switch (type) {
+        case T_EXL3_K3: return &k_exl3_k3;
+        case T_EXL3_K4: return &k_exl3_k4;
+        case T_EXL3_K5: return &k_exl3_k5;
+        case T_EXL3_K6: return &k_exl3_k6;
+        case T_EXL3_K8: return &k_exl3_k8;
+        default: break;
+    }
     if (type >= T_COUNT || k_types[type].name == nullptr) {
         return nullptr;
     }
