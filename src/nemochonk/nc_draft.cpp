@@ -922,8 +922,9 @@ float draft_policy::plan_mtp_min_p(float fallback_min_p) const {
     const double v        = std::max(1.0 / row_ms(1), mtp_tps());
     const double avg_v_ms = std::max(0.0, (row_ms(4) - row_ms(1)) / 3.0);
     const double dc       = draft_step_ms() + avg_v_ms;
-    const double p        = v * dc * 1.25;
-    return (float) std::clamp(p, 0.35, 0.55);
+    const double scale    = (draft_step_ms() < 0.25 * row_ms(1)) ? 1.0 : 1.25;
+    const double p        = v * dc * scale;
+    return (float) std::clamp(p, 0.15, 0.55);
 }
 
 int draft_policy::trim_mtp(const float * step_p, int n_avail, int n_min) const {
@@ -1027,7 +1028,9 @@ void draft_policy::observe_mtp(const float * step_p, int offered, int accepted, 
     const double total = repeatable_
                              ? (mtp_draft_ms(steps_run) + row_ms(offered + 1))
                              : (std::max(0.0, draft_ms) + std::max(0.0, verify_ms));
-    if (total > 0.0 && std::isfinite(total)) {
+    const double cap_ms = (!repeatable_ && cost_n_[band_][1] >= 2.0) ? (row_ms(1) * 6.0) : 1e9;
+    const bool jit_outlier = (!repeatable_ && (draft_ms > 80.0 || total > cap_ms));
+    if (total > 0.0 && std::isfinite(total) && !jit_outlier) {
         const double a = std::max(kPolMtpAlpha, 1.0 / (mtp_n_ + 1.0));
         mtp_tok_ema_   = mtp_n_ > 0.0 ? (1.0 - a) * mtp_tok_ema_ + a * got : got;
         mtp_ms_ema_    = mtp_n_ > 0.0 ? (1.0 - a) * mtp_ms_ema_ + a * total : total;
@@ -1499,11 +1502,15 @@ const spec_decoder::plan & spec_decoder::prepare() {
                 const bool is_repeatable = (pol_ != nullptr && pol_->repeatable());
                 qm.progressive_conf = dp_.progressive_conf && !dp_.min_p_explicit && !is_repeatable;
                 if (use_pol) {
-                    const int k_cap = pol_->plan_mtp_ask(n, dp_.n_min);
+                    const char * min_k_env = std::getenv("MAYA_NC_MTP_MIN_K");
+                    const int eff_n_min = (min_k_env && *min_k_env)
+                        ? std::clamp(std::max<int>(dp_.n_min, std::atoi(min_k_env)), 0, n)
+                        : dp_.n_min;
+                    const int k_cap = pol_->plan_mtp_ask(n, eff_n_min);
                     // Combine platform ceiling k_cap with local burst momentum n_cur_ so hard tokens stay at 1-2
                     // drafts (low draft_ms) while predictable bursts ramp up to k_cap (up to verify_window - 1).
-                    qm.n_max  = k_cap > 0 ? std::min<int32_t>(k_cap, std::max(n_cur_, dp_.n_min)) : 0;
-                    qm.n_free = std::min(dp_.n_min, qm.n_max);
+                    qm.n_max  = k_cap > 0 ? std::min<int32_t>(k_cap, std::max<int32_t>(n_cur_, eff_n_min)) : 0;
+                    qm.n_free = std::min<int32_t>(eff_n_min, qm.n_max);
                     if (!dp_.min_p_explicit && dp_.min_p == 0.5f) {
                         qm.p_min = pol_->plan_mtp_min_p(dp_.min_p);
                     }
@@ -1518,7 +1525,7 @@ const spec_decoder::plan & spec_decoder::prepare() {
                     cut(prop_, false);
                     if (use_pol && !prop_.tokens.empty()) {
                         const int keep_k = pol_->trim_mtp(prop_.step_p.data(), (int) prop_.tokens.size(),
-                                                          std::min(dp_.n_min, (int) prop_.tokens.size()));
+                                                          std::min<int>(qm.n_free, (int) prop_.tokens.size()));
                         prop_.resize_to((size_t) std::max(0, keep_k), n_vocab_);
                     }
                     if (!prop_.tokens.empty()) {

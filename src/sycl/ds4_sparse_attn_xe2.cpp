@@ -2128,4 +2128,213 @@ void graph_end_xe2(uint64_t k0, uint64_t k1, uint64_t k2, cudaStream_t s) {
     }
 }
 
+namespace {
+
+// Pack 8 consecutive Q8_0 blocks (256 weights = 68 uint32_t = 272B) into one Q4_0_XE2 super-chunk
+// (36 uint32_t = 144B):
+//   [0..3]  : 8 fp16 scales (d_q4 = max_abs(blk) / 7.0f)
+//   [4..35] : 8 blocks x 4 uint32_t (lo nibbles = w[0..15] + 8, hi nibbles = w[16..31] + 8)
+// Used ONLY for DSpark draft-side lm_head (1.89x less VRAM read than Q8_0; target verify stays exact Q8_0).
+void launch_pack_q8_to_q4_xe2(sycl::queue& q, const uint8_t* w_q8, size_t ld_q8, int k, int n,
+                              uint8_t* w_q4, size_t ld_q4) {
+    const int n_chunks = k >> 8;
+    constexpr int kWgRow = 16;
+    const int n_row_wg = (n + kWgRow - 1) / kWgRow;
+
+    // One-time startup packing kernel: standard SYCL SIMT avoids ESIMD non-pow2 unaligned byte-view IGC issues,
+    // and tiling rows by 16 keeps group_count_0 (vocab / 16 <= 10K) well within Level Zero's 65535 group limit.
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(n_row_wg) * kWgRow,
+                                             static_cast<size_t>(n_chunks)),
+                              sycl::range<2>(kWgRow, 1)),
+            [=](sycl::nd_item<2> it) {
+                const int row = static_cast<int>(it.get_global_id(0));
+                const int ch = static_cast<int>(it.get_global_id(1));
+                if (row >= n || ch >= n_chunks) return;
+
+                const uint8_t* src_ch = w_q8 + static_cast<size_t>(row) * ld_q8 + static_cast<size_t>(ch) * 272u;
+                uint8_t* dst_ch = w_q4 + static_cast<size_t>(row) * ld_q4 + static_cast<size_t>(ch) * 144u;
+                sycl::half* dst_d = reinterpret_cast<sycl::half*>(dst_ch);
+                uint8_t* dst_q = dst_ch + 16u;
+
+                for (int b = 0; b < 8; ++b) {
+                    const uint8_t* bp = src_ch + static_cast<size_t>(b) * 34u;
+                    uint16_t dh_bits = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8);
+                    sycl::half dh_h;
+                    __builtin_memcpy(&dh_h, &dh_bits, sizeof(dh_h));
+                    const float sc8 = static_cast<float>(dh_h);
+
+                    float vf[32];
+                    float am = 0.0f;
+                    for (int i = 0; i < 32; ++i) {
+                        const float v = static_cast<float>(static_cast<int8_t>(bp[2 + i])) * sc8;
+                        vf[i] = v;
+                        const float av = sycl::fabs(v);
+                        if (av > am) am = av;
+                    }
+                    uint8_t* qb = dst_q + static_cast<size_t>(b) * 16u;
+                    if (am > 0.0f) {
+                        dst_d[b] = static_cast<sycl::half>(am * (1.0f / 7.0f));
+                        const float inv = 7.0f / am;
+                        for (int i = 0; i < 16; ++i) {
+                            int q0 = static_cast<int>(sycl::rint(vf[i] * inv));
+                            int q1 = static_cast<int>(sycl::rint(vf[16 + i] * inv));
+                            q0 = q0 < -8 ? -8 : (q0 > 7 ? 7 : q0);
+                            q1 = q1 < -8 ? -8 : (q1 > 7 ? 7 : q1);
+                            qb[i] = static_cast<uint8_t>(((q0 + 8) & 0x0f) | (((q1 + 8) & 0x0f) << 4));
+                        }
+                    } else {
+                        dst_d[b] = static_cast<sycl::half>(0.0f);
+                        for (int i = 0; i < 16; ++i) qb[i] = 0x88u;
+                    }
+                }
+            });
+    });
+}
+
+template <int NC>
+void launch_q4_head_mv_xe2_ks1(sycl::queue& q, const uint8_t* w_q4, size_t ld_q4, int k, int n,
+                               const int8_t* xq, const float* xd, int nc_in, float* y, size_t y_cs) {
+    constexpr int kWgSize = 16;
+    const int n_wg = (n + kWgSize - 1) / kWgSize;
+    const int nb = k >> 5;
+    const int n_chunks = nb >> 3;
+    const size_t ld4_u32 = ld_q4 >> 2;
+    const uint32_t* w_u32 = reinterpret_cast<const uint32_t*>(w_q4);
+
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(
+            sycl::nd_range<1>(static_cast<size_t>(n_wg) * kWgSize, kWgSize),
+            [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+                const int row = static_cast<int>(it.get_global_id(0));
+                if (row >= n) return;
+                const int nc = (nc_in < NC) ? nc_in : NC;
+                const uint32_t* row_w = w_u32 + static_cast<size_t>(row) * ld4_u32;
+
+                es::simd<float, 8> acc_v[NC];
+                #pragma unroll
+                for (int c = 0; c < NC; ++c) acc_v[c] = 0.0f;
+
+                for (int ch = 0; ch < n_chunks; ++ch) {
+                    const uint32_t* wp = row_w + static_cast<size_t>(ch) * 36u;
+                    es::simd<uint32_t, 4> d4 = es::block_load<uint32_t, 4>(wp);
+                    es::simd<uint32_t, 32> p32 = es::block_load<uint32_t, 32>(wp + 4);
+                    es::simd<float, 8> df(d4.template bit_cast_view<sycl::half>());
+
+                    // Unpack lo/hi nibbles in 32-byte int8 chunks (matches proven 32B IGC-safe pattern)
+                    auto sub8_8 = [](es::simd<uint32_t, 8> u) SYCL_ESIMD_FUNCTION -> es::simd<int32_t, 8> {
+                        es::simd<int8_t, 32> s = u.template bit_cast_view<int8_t>() - static_cast<int8_t>(8);
+                        return s.template bit_cast_view<int32_t>();
+                    };
+                    es::simd<int32_t, 16> w_lo0, w_hi0, w_lo1, w_hi1;
+                    {
+                        es::simd<uint32_t, 8> p0a = p32.template select<8, 1>(0);
+                        es::simd<uint32_t, 8> p0b = p32.template select<8, 1>(8);
+                        w_lo0.template select<8, 1>(0) = sub8_8(p0a & 0x0F0F0F0Fu);
+                        w_lo0.template select<8, 1>(8) = sub8_8(p0b & 0x0F0F0F0Fu);
+                        w_hi0.template select<8, 1>(0) = sub8_8((p0a >> 4) & 0x0F0F0F0Fu);
+                        w_hi0.template select<8, 1>(8) = sub8_8((p0b >> 4) & 0x0F0F0F0Fu);
+                    }
+                    {
+                        es::simd<uint32_t, 8> p1a = p32.template select<8, 1>(16);
+                        es::simd<uint32_t, 8> p1b = p32.template select<8, 1>(24);
+                        w_lo1.template select<8, 1>(0) = sub8_8(p1a & 0x0F0F0F0Fu);
+                        w_lo1.template select<8, 1>(8) = sub8_8(p1b & 0x0F0F0F0Fu);
+                        w_hi1.template select<8, 1>(0) = sub8_8((p1a >> 4) & 0x0F0F0F0Fu);
+                        w_hi1.template select<8, 1>(8) = sub8_8((p1b >> 4) & 0x0F0F0F0Fu);
+                    }
+
+                    const int kb0 = ch * 8;
+                    #pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        if (c < nc) {
+                            const int32_t* xp = reinterpret_cast<const int32_t*>(
+                                xq + static_cast<size_t>(c) * k + static_cast<size_t>(kb0) * 32u);
+                            es::simd<int32_t, 32> xa = es::block_load<int32_t, 32>(xp);
+                            es::simd<int32_t, 32> xb = es::block_load<int32_t, 32>(xp + 32);
+                            es::simd<float, 8> xd8 = es::block_load<float, 8>(xd + static_cast<size_t>(c) * nb + kb0);
+
+                            es::simd<int32_t, 16> x_lo0, x_hi0, x_lo1, x_hi1;
+                            x_lo0.template select<4, 1>(0)  = xa.template select<4, 1>(0);
+                            x_hi0.template select<4, 1>(0)  = xa.template select<4, 1>(4);
+                            x_lo0.template select<4, 1>(4)  = xa.template select<4, 1>(8);
+                            x_hi0.template select<4, 1>(4)  = xa.template select<4, 1>(12);
+                            x_lo0.template select<4, 1>(8)  = xa.template select<4, 1>(16);
+                            x_hi0.template select<4, 1>(8)  = xa.template select<4, 1>(20);
+                            x_lo0.template select<4, 1>(12) = xa.template select<4, 1>(24);
+                            x_hi0.template select<4, 1>(12) = xa.template select<4, 1>(28);
+                            x_lo1.template select<4, 1>(0)  = xb.template select<4, 1>(0);
+                            x_hi1.template select<4, 1>(0)  = xb.template select<4, 1>(4);
+                            x_lo1.template select<4, 1>(4)  = xb.template select<4, 1>(8);
+                            x_hi1.template select<4, 1>(4)  = xb.template select<4, 1>(12);
+                            x_lo1.template select<4, 1>(8)  = xb.template select<4, 1>(16);
+                            x_hi1.template select<4, 1>(8)  = xb.template select<4, 1>(20);
+                            x_lo1.template select<4, 1>(12) = xb.template select<4, 1>(24);
+                            x_hi1.template select<4, 1>(12) = xb.template select<4, 1>(28);
+                            es::simd<int32_t, 16> dp0 = es::dp4a<int32_t, int32_t, int32_t, int32_t, 16>(
+                                es::simd<int32_t, 16>(0), w_lo0, x_lo0);
+                            dp0 = es::dp4a<int32_t, int32_t, int32_t, int32_t, 16>(dp0, w_hi0, x_hi0);
+                            es::simd<int32_t, 16> dp1 = es::dp4a<int32_t, int32_t, int32_t, int32_t, 16>(
+                                es::simd<int32_t, 16>(0), w_lo1, x_lo1);
+                            dp1 = es::dp4a<int32_t, int32_t, int32_t, int32_t, 16>(dp1, w_hi1, x_hi1);
+
+                            es::simd<int32_t, 8> blk_sum;
+                            {
+                                es::simd<int32_t, 8> s8 = dp0.template select<8, 2>(0) + dp0.template select<8, 2>(1);
+                                blk_sum.template select<4, 1>(0) = s8.template select<4, 2>(0) + s8.template select<4, 2>(1);
+                            }
+                            {
+                                es::simd<int32_t, 8> s8 = dp1.template select<8, 2>(0) + dp1.template select<8, 2>(1);
+                                blk_sum.template select<4, 1>(4) = s8.template select<4, 2>(0) + s8.template select<4, 2>(1);
+                            }
+                            acc_v[c] += (df * xd8) * es::simd<float, 8>(blk_sum);
+                        }
+                    }
+                }
+
+                #pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    if (c < nc) {
+                        y[static_cast<size_t>(c) * y_cs + row] = reduce_sum_8(acc_v[c]);
+                    }
+                }
+            });
+    });
+}
+
+}  // namespace
+
+bool pack_q8_to_q4_xe2(const uint8_t* w_q8, size_t ld_q8, int k, int n, uint8_t* w_q4, size_t ld_q4, cudaStream_t s) {
+    if (w_q8 == nullptr || w_q4 == nullptr || k < 256 || (k & 255) != 0 || n <= 0 ||
+        (ld_q8 & 3u) != 0 || (ld_q4 & 3u) != 0 || ld_q4 < static_cast<size_t>(k >> 8) * 144u) {
+        return false;
+    }
+    sycl::queue& q = ::maya::sycl_compat::queue_of(s);
+    launch_pack_q8_to_q4_xe2(q, w_q8, ld_q8, k, n, w_q4, ld_q4);
+    return true;
+}
+
+bool q4_mv_head_xe2(const uint8_t* w_q4, size_t ld_q4, int k, int n, const float* x, int rows,
+                    float* y, size_t y_cs, cudaStream_t s) {
+    if (w_q4 == nullptr || x == nullptr || y == nullptr || k < 256 || (k & 255) != 0 ||
+        n <= 0 || rows <= 0 || rows > 16 || (ld_q4 & 3u) != 0) {
+        return false;
+    }
+    sycl::queue& q = ::maya::sycl_compat::queue_of(s);
+    const int nb = k >> 5;
+    Q8GemmScratchView sc = ensure_q8_gemm_scratch(q, static_cast<size_t>(rows) * k, static_cast<size_t>(rows) * nb);
+    Q8QuantJobsXe2 qj{};
+    qj.nj = 1;
+    qj.j[0] = Q8QuantJobXe2{x, static_cast<size_t>(k), sc.xq, sc.xd, k, rows};
+    if (!q8_quant_jobs_xe2(qj, s)) return false;
+
+    if (rows == 1) launch_q4_head_mv_xe2_ks1<1>(q, w_q4, ld_q4, k, n, sc.xq, sc.xd, rows, y, y_cs);
+    else if (rows == 2) launch_q4_head_mv_xe2_ks1<2>(q, w_q4, ld_q4, k, n, sc.xq, sc.xd, rows, y, y_cs);
+    else if (rows <= 4) launch_q4_head_mv_xe2_ks1<4>(q, w_q4, ld_q4, k, n, sc.xq, sc.xd, rows, y, y_cs);
+    else if (rows <= 8) launch_q4_head_mv_xe2_ks1<8>(q, w_q4, ld_q4, k, n, sc.xq, sc.xd, rows, y, y_cs);
+    else launch_q4_head_mv_xe2_ks1<16>(q, w_q4, ld_q4, k, n, sc.xq, sc.xd, rows, y, y_cs);
+    return true;
+}
+
 }  // namespace maya::ds4::xe2

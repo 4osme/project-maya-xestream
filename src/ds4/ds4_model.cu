@@ -811,7 +811,7 @@ struct Dev {
     unsigned* xcnt = nullptr;
     // the head group's members (the last layer's group): each its columns (split128 of V) of the head and the norms;
     // logits_part: a member's share of the logits (the lead's: where the others' land before they join its rows)
-    x3::Mat head;
+    x3::Mat head; xe2opt::DraftHeadQ4State head_q4;
     float *norm_w = nullptr, *d_norm = nullptr, *logits_part = nullptr;
     unsigned head_seq = 0;
     // the drafter's markov bias over the head group (markov_share): this member's rows [mk_v0, mk_v0 + mk_vn) of the
@@ -1830,7 +1830,7 @@ struct Model::Impl {
     std::atomic<int> lm_layers{0};           // (layer-major) the layers every chunk went through
     WinPlan wplan;
     int head_dev = 0;
-    x3::Mat head;
+    x3::Mat head; xe2opt::AsyncCpuWorker cpu_decode_worker;
     float* norm_w = nullptr;          // on the head device
     // the drafter: its final norm, the markov head and the confidence head (on the head device: the drafts' logits
     // come from the trunk's head); main_proj / main_norm on every device that holds a block (Dev::d_proj)
@@ -7145,10 +7145,10 @@ struct Model::Impl {
             const unsigned hw = std::thread::hardware_concurrency();
             int nth = hw == 0 ? 16 : (int) std::min(64u, std::max(16u, hw * 2));
 #endif
-            if (const char* e = std::getenv("DS4_ENGRAM_THREADS")) nth = std::max(1, std::atoi(e));
+            if (const char* e = maya::platform::env_get("MAYA_ENGRAM_THREADS", "DS4_ENGRAM_THREADS", "MAYA_PLE_THREADS")) nth = std::max(1, std::atoi(e));
             const uint64_t avail = ram_room();
             uint64_t mb = avail == ~uint64_t{0} ? 64 : std::min<uint64_t>(256, std::max<uint64_t>(16, (avail >> 20) / 64));
-            if (const char* e = std::getenv("DS4_ENGRAM_CACHE_MB")) mb = std::strtoull(e, nullptr, 10);
+            if (const char* e = maya::platform::env_get("MAYA_ENGRAM_CACHE_MB", "DS4_ENGRAM_CACHE_MB")) mb = std::strtoull(e, nullptr, 10);
             eg_cache.init((size_t) ((mb << 20) / row), row);
             std::vector<std::string> paths;
             for (const std::string& fn : pk.files) paths.push_back(pk.model_dir + "/" + fn);
@@ -9002,7 +9002,7 @@ struct Model::Impl {
 #else
         constexpr int kDefaultFat = 64;
 #endif
-        static const int n = std::getenv("DS4_FAT_ROWS") ? std::max(0, std::atoi(std::getenv("DS4_FAT_ROWS"))) : kDefaultFat;
+        static const int n = std::max(0, maya::platform::env_int("MAYA_EXL3_FAT_ROWS", kDefaultFat, "DS4_FAT_ROWS"));
         return n;
     }
     bool fat_ready(Dev& d, Chunk& c, int D, int FF) {
@@ -15845,8 +15845,8 @@ struct Model::Impl {
     // the page cache does not hold them).  The same rows in: the same bits
     static bool eg_late_on() {
         static const bool on = [] {
-            const char* v = ds4_env("DS4_EG_LATE");
-            return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+            const bool v = maya::platform::env_bool("MAYA_ENGRAM_LATE", true, "MAYA_DS4_EG_LATE", "DS4_EG_LATE");
+            return v;
         }();
         return on;
     }
@@ -17339,14 +17339,14 @@ struct Model::Impl {
             for (int X = 1; X < NH; ++X) c.split_w = std::min(c.split_w, pools[(size_t) X]->size() - 1);
         }
         auto part = [&](int e, int X, int r) {
-            const uint8_t* b = l.hh[(size_t) e][(size_t) X];
+            const bool pin_hit = (NH == 1 && exl3_pinned(l, e)); const uint8_t* b = pin_hit ? l.exl3_pin[(size_t) e] : l.hh[(size_t) e][(size_t) X];
             const auto& h = l.hls[X];
             kc::Exl3Part p;
-            p.trellis = (const uint32_t*) (b + h.trellis[r]);
-            p.suh = (const uint16_t*) (b + h.suh[r]);
-            p.svh = (const uint16_t*) (b + h.svh[r]);
-            p.k = h.k[r];
-            p.n = h.n[r];
+            p.trellis = (const uint32_t*) (b + (pin_hit ? l.lay.trellis[r] : h.trellis[r]));
+            p.suh = (const uint16_t*) (b + (pin_hit ? l.lay.suh[r] : h.suh[r]));
+            p.svh = (const uint16_t*) (b + (pin_hit ? l.lay.svh[r] : h.svh[r]));
+            p.k = pin_hit ? (r < 2 ? E : FF) : h.k[r];
+            p.n = pin_hit ? (r < 2 ? FF : E) : h.n[r];
             p.k2 = l.lay.k2[r];
             p.cb = l.lay.cb;
             return p;
@@ -23892,7 +23892,7 @@ struct Model::Impl {
         cudaSetDevice(d.id);
         for (int t = 0; t < T; ++t) std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk[t] * D, (size_t) D * 2);
         CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) T * D * 2, cudaMemcpyHostToDevice, d.st));
-        static const bool rtime_on = ds4_env("DS4_ROUND_TIMING") != nullptr && std::atoi(ds4_env("DS4_ROUND_TIMING")) != 0;
+        static const bool rtime_on = maya::platform::env_bool("MAYA_PROF", false, "MAYA_DS4_ROUND_TIMING", "DS4_ROUND_TIMING");
         const double td0 = rtime_on ? now_ms() : 0.0;
         int cur = d_dev;   // the device the block's rows are on
         bool mtp_graphed = false;
@@ -24114,7 +24114,7 @@ struct Model::Impl {
                     fn.w = e.d_norm;
                     fn.eps = g.eps;
                     finish(e.ao, T, D, D, fn, e.st);
-                    if (!head_share(e, m, e.ao, T, em, false)) return;
+                    if (!head_share(e, m, e.ao, T, em, false, 0, true)) return;
                     if (cudaMemcpyAsync(e.mk_ints, h_idx, 4, cudaMemcpyHostToDevice, e.st) != cudaSuccess ||
                         cudaMemcpyAsync(e.mk_erow, h_mk_embed + (size_t) y * R, (size_t) R * 2, cudaMemcpyHostToDevice, e.st) != cudaSuccess) {
                         em = "draft markov seed copy failed";
@@ -24221,7 +24221,7 @@ struct Model::Impl {
                 fn.w = e.d_norm;
                 fn.eps = g.eps;
                 finish(e.ao, T, D, D, fn, e.st);
-                if (!lazy && !head_share(e, m, e.ao, T, err, !mk)) return false;
+                if (!lazy && !head_share(e, m, e.ao, T, err, !mk, 0, true)) return false;
             }
         }
         pp_mark(7);
@@ -24265,7 +24265,7 @@ struct Model::Impl {
             for (int b : {0, 2, lim}) {
                 b = std::min(b, lim);
                 if (b > made) {
-                    if (!head_share(hd, 0, hd.ao, b - made, err, false, made)) return false;
+                    if (!head_share(hd, 0, hd.ao, b - made, err, false, made, true)) return false;
                     picks(made, b);
                     made = b;
                 }
@@ -24541,7 +24541,7 @@ struct Model::Impl {
                         fn.w = e.d_norm;
                         fn.eps = g.eps;
                         finish(e.ao, T, D, D, fn, e.st);
-                        if (!head_share(e, m, e.ao, T, em, false)) return;
+                        if (!head_share(e, m, e.ao, T, em, false, 0, true)) return;
                         if (cudaMemcpyAsync(e.mk_ints, h_idx, 4, cudaMemcpyHostToDevice, e.st) != cudaSuccess ||
                             cudaMemcpyAsync(e.mk_erow, h_mk_embed + (size_t) seed2 * R, (size_t) R * 2, cudaMemcpyHostToDevice, e.st) != cudaSuccess) {
                             em = "chain draft markov seed copy failed";
@@ -24759,7 +24759,7 @@ struct Model::Impl {
             fn.w = e.d_norm;
             fn.eps = g.eps;
             finish(e.ao, NR, D, D, fn, e.st);
-            if (!head_share(e, m, e.ao, NR, err, !mk)) return false;
+            if (!head_share(e, m, e.ao, NR, err, !mk, 0, true)) return false;
         }
         // each conversation's markov chain: its tokens at d_ints + c * (block + 1) (its y first), its rows c * block ..
         const int W = T + 1;
@@ -25449,7 +25449,7 @@ struct Model::Impl {
             lp_pick(hd.logits, m + 1, tk, p0 + 1);
         }
         pp_mark(3);
-        static const bool rtime_v = ds4_env("DS4_ROUND_TIMING") != nullptr && std::atoi(ds4_env("DS4_ROUND_TIMING")) != 0;
+        static const bool rtime_v = maya::platform::env_bool("MAYA_PROF", false, "MAYA_DS4_ROUND_TIMING", "DS4_ROUND_TIMING");
         const double tr0 = rtime_v ? now_ms() : 0.0;
         static const bool tree_probe_v = ds4_env("DS4_TREE_PROBE") != nullptr && std::atoi(ds4_env("DS4_TREE_PROBE")) != 0;
         if (tree_probe_v && temperature <= 0.0f && n >= 1) {
@@ -32512,7 +32512,7 @@ struct Model::Impl {
     // slots by seq (Vmax apart, the widest share's), a member reusing one once the lead acknowledged it.  gather
     // false: each member keeps its share (the drafter's markov steps over the group, mk_split)
     // (r0: the rows from r0 of xn and of the logits - a lone head's, the drafter's lazy one)
-    bool head_share(Dev& d, int mi, const float* xn, int rows, std::string& err, bool gather = true, int r0 = 0) {
+    bool head_share(Dev& d, int mi, const float* xn, int rows, std::string& err, bool gather = true, int r0 = 0, bool draft_q4 = false) {
         const int V = g.vocab, D = g.dim, nm = head_nm();
         int v0 = 0, vn = 0, Vmax = 0, z = 0;
         head_cols(nm, mi, v0, vn);
@@ -32524,10 +32524,10 @@ struct Model::Impl {
         // (an EXL3 head: as many activations at a time as its split-K partials fit the scratch - 8 for a shared head, 4
         // for a whole one, each pass reading the whole share; a GGUF's: head_cols_gguf, 8 - each pass reads its whole
         // share of the vocabulary's rows, so up to 8 rows (the drafter's block) take one pass instead of two and 16
-        // two instead of four; a column's logits are the same at any count: gguf mv sums each activation on its own;
-        // r0: the rows from r0 on - the lazy drafter's later steps)
+        // two instead of four; a column's logits are the same at any count: gguf mv sums each activation on its own)
+        const bool ran_q4 = draft_q4 && d.head.fmt == gg::kFmtQ8_0 && xe2opt::try_run_draft_head_q4(d.head_q4, d.allocs, d.id, 1, d.head.raw, d.head.ld, d.head.n, D, xn, r0, rows, out, ld, d.st);
         const int per = d.head.fmt == fq::kFmtFITQ ? 16 : (d.head.fmt != 0 ? head_cols_gguf : std::max(1, x3::mv_cols(d.head)));
-        for (int c = r0; c < r0 + rows; c += per)
+        for (int c = ran_q4 ? r0 + rows : r0; c < r0 + rows; c += per)
             if (!mv(d, {job(d.head, xn + (size_t) c * D, out + (size_t) c * ld, std::min(per, r0 + rows - c), D, ld)},
                     err))
                 return false;
@@ -35545,7 +35545,7 @@ struct Model::Impl {
               vb.w[0] != 0 ? &vb : nullptr, l.vram_tab, prior_for(l)); if (g_ok2) maya::ds4::xe2::graph_end_xe2(2u, (uint64_t) l.il, g_k2, s); } else { std::swap(d.h, d.h2); xe2_fhc = true; xq8.x = d.x; xq8.q = d.xq8; xq8.d = d.xd8; xq8.k = D; xq8.rows = T; ffn_q8 = hc_q8 ? &xq8 : nullptr; }
         CK(cudaMemcpyAsync(h_idx, d.ridx, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaMemcpyAsync(h_w, d.rw, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, s));
-        static const bool hx_skip = std::getenv("DS4_SYNC_PCIE") != nullptr && std::atoi(std::getenv("DS4_SYNC_PCIE")) != 0 && (std::getenv("DS4_SYNC_CPU_N") == nullptr || std::atoi(std::getenv("DS4_SYNC_CPU_N")) <= 0); if (!(hx_skip && l.lay.fmt == 0 && l.n_cls <= 1 && (size_t) l.dev < chunks.size() && chunks[(size_t) l.dev] && chunks[(size_t) l.dev]->ring && chunks[(size_t) l.dev]->stage && chunks[(size_t) l.dev]->ring_stride >= l.blob && chunks[(size_t) l.dev]->stage_stride >= l.blob)) CK(cudaMemcpyAsync(h_x, d.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, s));
+        static const bool hx_pcie = (std::getenv("DS4_SYNC_PCIE") != nullptr && std::atoi(std::getenv("DS4_SYNC_PCIE")) != 0); static const int hx_cpu_cfg = xe2opt::parse_cpu_decode_experts(); const bool hx_skip = hx_pcie && (hx_cpu_cfg == 0 || (hx_cpu_cfg < 0 && T <= 1)); if (!(hx_skip && l.lay.fmt == 0 && l.n_cls <= 1 && (size_t) l.dev < chunks.size() && chunks[(size_t) l.dev] && chunks[(size_t) l.dev]->ring && chunks[(size_t) l.dev]->stage && chunks[(size_t) l.dev]->ring_stride >= l.blob && chunks[(size_t) l.dev]->stage_stride >= l.blob)) CK(cudaMemcpyAsync(h_x, d.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaEventRecord(d.ev, s));
         // the shared expert while the host looks at the picks
         const bool g_ok3 = g_ok2 && ffn_q8 != nullptr; const bool g_hit3 = g_ok3 && maya::ds4::xe2::graph_begin_or_replay_xe2(3u, (uint64_t) l.il, (uint64_t) (uintptr_t) d.x, s); if (!g_hit3) { bool xe2_sh = (T == 1 && (decode_trim & 1) && (g.ff & 31) == 0 && d.shq8 != nullptr && ffn_q8 != nullptr && l.s1.fmt == gg::kFmtQ8_0 && l.s3.fmt == gg::kFmtQ8_0 && l.s1.raw != nullptr && l.s3.raw != nullptr && l.s1.ld == l.s3.ld) ? maya::ds4::xe2::q8_mv_gu_swiglu_q8_xe2((const uint8_t*) l.s1.raw, (const uint8_t*) l.s3.raw, l.s1.ld > 0 ? (size_t) l.s1.ld : (size_t) (D / 32) * 34u, D, g.ff, ffn_q8->q, ffn_q8->d, g.lim, d.shq8, d.shd8, s) : false;
@@ -35597,9 +35597,9 @@ struct Model::Impl {
                          pc ? pc->ring_n : 0, pc ? pc->ring_stride : 0, pc ? pc->stage_stride : 0, l.blob);
         }
         static const int sync_cpu_n =
-            std::getenv("DS4_SYNC_CPU_N") != nullptr ? std::max(0, std::atoi(std::getenv("DS4_SYNC_CPU_N"))) : 0;
+            xe2opt::parse_cpu_decode_experts();
         static const int sync_cpu_max_tok =
-            std::getenv("DS4_SYNC_CPU_MAX_TOK") != nullptr ? std::max(1, std::atoi(std::getenv("DS4_SYNC_CPU_MAX_TOK"))) : 4;
+            std::max(1, maya::platform::env_int("MAYA_CPU_DECODE_MAX_TOK", 4, "DS4_SYNC_CPU_MAX_TOK"));
         int sex[kWin * kPicks], srow0[kWin * kPicks], sn[kWin * kPicks];
         int nsex = 0;
         int off_e[kWin * kPicks];
@@ -35629,14 +35629,14 @@ struct Model::Impl {
         bool send_cpu[kWin * kPicks] = {};
         if (!use_pcie) {
             for (int oi = 0; oi < n_off; ++oi) send_cpu[oi] = true;
-        } else if (sync_cpu_n > 0 && n_off > 0) {
+        } else if (!l.mtp && sync_cpu_n != 0 && n_off > 0) {
             int ord[kWin * kPicks];
             for (int oi = 0; oi < n_off; ++oi) ord[oi] = oi;
             std::sort(ord, ord + n_off, [&](int a, int b) {
                 return per[(size_t) off_e[a]].size() < per[(size_t) off_e[b]].size();
             });
-            int taken = 0;
-            for (int k = 0; k < n_off && taken < sync_cpu_n; ++k) {
+            const int cpu_lim = xe2opt::resolve_cpu_decode_budget(sync_cpu_n, n_off, T);
+            for (int k = 0, taken = 0; k < n_off && taken < cpu_lim; ++k) {
                 const int oi = ord[k];
                 if ((int) per[(size_t) off_e[oi]].size() <= sync_cpu_max_tok) {
                     send_cpu[oi] = true;
@@ -35679,7 +35679,7 @@ struct Model::Impl {
         for (int ti = 0; ti < ntouched; ++ti) per[(size_t) touched[ti]].clear(); st.experts += (int64_t) T * l.k_exp;
         st.cpu_experts += nslots;
         if (l.mtp) st.draft_experts += (int64_t) T * l.k_exp, st.draft_cpu += nslots;
-        if (nrows > 0) {
+        bool cpu_async_on = false; double cpu_async_t0 = 0.0; if (use_pcie && !ents.empty() && nrows > 0) { cpu_async_on = true; cpu_async_t0 = now_ms(); cpu_decode_worker.start([&] { cpu_experts(l, h_x, ents); std::fill(h_part, h_part + (size_t) T * D, 0.0f); for (int sl = 0; sl < nslots; ++sl) { float* o = h_part + (size_t) cpu_rows[(size_t) sl].first * D; const float wv = cpu_rows[(size_t) sl].second; const float* y = c_yd.data() + (size_t) sl * D; for (int e = 0; e < D; ++e) o[e] += wv * y[e]; } }); } if (nrows > 0) {
             struct SyncRing { enum { kMax = 64 }; cudaEvent_t ev[kMax]{}; cudaEvent_t copy_ev[kMax]{}; bool busy[kMax]{}; int head = 0; bool init = false; };
             static SyncRing srs_per_dev[8];
             SyncRing& srs = srs_per_dev[d.id & 7];
@@ -35830,15 +35830,15 @@ struct Model::Impl {
             prof_mark(d, 4);
         }
         if (!ents.empty()) {
-            const double tc = now_ms();
-            cpu_experts(l, h_x, ents);
+            const double tc = cpu_async_on ? cpu_async_t0 : now_ms();
+            if (cpu_async_on) { cpu_decode_worker.wait(); } else { cpu_experts(l, h_x, ents);
             std::fill(h_part, h_part + (size_t) T * D, 0.0f);
             for (int sl = 0; sl < nslots; ++sl) {
                 float* o = h_part + (size_t) cpu_rows[(size_t) sl].first * D;
                 const float wv = cpu_rows[(size_t) sl].second;
                 const float* y = c_yd.data() + (size_t) sl * D;
                 for (int e = 0; e < D; ++e) o[e] += wv * y[e];
-            }
+            } }
             st.cpu_ms += now_ms() - tc;
             CK(cudaMemcpyAsync(d.cpu_part, h_part, (size_t) T * D * 4, cudaMemcpyHostToDevice, s));
         }
@@ -36992,8 +36992,8 @@ struct Model::Impl {
         }
     }
     void init_exl3_pin() {
-        const char* epin_env = std::getenv("DS4_EXL3_RAM_PIN");
-        const char* epin_gb_env = std::getenv("DS4_EXL3_RAM_GB");
+        const char* epin_env = maya::platform::env_get("MAYA_EXL3_RAM_PIN", "DS4_EXL3_RAM_PIN");
+        const char* epin_gb_env = maya::platform::env_get("MAYA_EXL3_RAM_GB", "DS4_EXL3_RAM_GB");
         if (!file_experts || !((epin_env != nullptr && std::atoi(epin_env) != 0) || epin_gb_env != nullptr)) return;
         const double tp0 = now_ms();
         struct PinJob { int il, e; uint32_t hits; size_t blob; };

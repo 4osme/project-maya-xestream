@@ -84,6 +84,15 @@ services:
         }
         if env_str("MAYA_SYCL_MULTI_DEVICE"):
             base_env["MAYA_SYCL_MULTI_DEVICE"] = env_str("MAYA_SYCL_MULTI_DEVICE")
+        # Forward unified cross-model MAYA_* runtime tuning variables to all engines.
+        for _mk, _mv in os.environ.items():
+            if _mv == "":
+                continue
+            if _mk.startswith((
+                "MAYA_EXL3_", "MAYA_CPU_", "MAYA_DRAFT_", "MAYA_ENGRAM_",
+                "MAYA_AR_", "MAYA_PREFILL_", "MAYA_TP_",
+            )) or _mk in ("MAYA_TP", "MAYA_BATCH_MAX", "MAYA_PROF"):
+                base_env[_mk] = _mv
 
         if engine == "qwen4":
             args = [

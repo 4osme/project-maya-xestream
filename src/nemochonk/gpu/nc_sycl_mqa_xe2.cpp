@@ -8,11 +8,16 @@
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <cmath>
+#include <cstdlib>
 #include <functional>
 
 namespace nc_sycl_mqa {
 
 namespace es = sycl::ext::intel::esimd;
+
+static ESIMD_INLINE float mqa_expf(float v) {
+    return es::exp(es::simd<float, 1>(v))[0];
+}
 
 // Pack [K=16, N=16] row-major half into Xe2 XMX VNNI-2 layout [K/2=8, N=16, 2]
 static ESIMD_INLINE es::simd<sycl::half, 256> pack_b_vnni2_16x16(es::simd<sycl::half, 256> row_maj) {
@@ -189,12 +194,263 @@ void launch_indexer_scores_xe2_f16(sycl::queue & q,
     });
 }
 
+static void launch_mqa_flash_dense32_xe2_f16(sycl::queue & q,
+                                             const float * q_in,
+                                             const uint8_t * k_cache, const uint8_t * v_cache,
+                                             float * out,
+                                             int H, int T, float attn_scale, int n_vis_base) {
+    const int n_q = T * H;
+    const int n_wg = (n_q + 31) / 32;
+    if (n_wg <= 0) return;
+    const sycl::half * k_half = reinterpret_cast<const sycl::half *>(k_cache);
+    const sycl::half * v_half = reinterpret_cast<const sycl::half *>(v_cache);
+
+    q.submit([&](sycl::handler & h) {
+        h.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) n_wg * 16u), sycl::range<1>(16u)),
+            [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+                constexpr uint32_t kQSlmOff  = 0u;      // 32 * 256 * 2 = 16384 B (Q in SLM, zero register spill!)
+                constexpr uint32_t kKVSlmOff = 16384u;  // 8192 B (reused for K[4096B], S[8192B], and V[8192B])
+                constexpr uint32_t kSSlmOff  = 16384u;  // 32 * 64 * 4 = 8192 B
+                constexpr uint32_t kVSlmOff  = 16384u;  // 16 * 256 * 2 = 8192 B
+                constexpr uint32_t kPSlmOff  = 24576u;  // 32 * 64 * 2 = 4096 B
+                constexpr uint32_t kASlmOff  = 28672u;  // 32 * 4 = 128 B
+                constexpr uint32_t kLSlmOff  = 28800u;  // 32 * 4 = 128 B
+                es::slm_init<28928u>();
+
+                const int wg   = (int) it.get_group(0);
+                const int lid  = (int) it.get_local_id(0);
+                const int q0   = wg * 32;
+                const int q_last = (q0 + 31 < n_q) ? (q0 + 31) : (n_q - 1);
+                const int max_n_vis = n_vis_base + (q_last / H);
+
+                const int wi_m  = lid >> 2;  // 0..3 (8 query rows each for Q@K^T)
+                const int wi_k  = lid & 3;   // 0..3 (16 key cols each for Q@K^T)
+                const int wi_mo = lid >> 3;  // 0..1 (16 query rows each for P@V)
+                const int wi_d  = lid & 7;   // 0..7 (32 output dims each for P@V)
+
+                // Cooperative load of all 32 query rows [32, 256] into SLM as FP16 (2 rows/thread)
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int rr = lid * 2 + j;
+                    const int gq = q0 + rr;
+                    const uint32_t q_slm_row = kQSlmOff + (uint32_t) (rr * 256) * 2u;
+                    if (gq < n_q) {
+                        const float * qp = q_in + (size_t) gq * 256u;
+                        #pragma unroll
+                        for (int c = 0; c < 8; ++c) {
+                            es::simd<float, 32> qf = es::block_load<float, 32>(qp + c * 32);
+                            es::slm_block_store<sycl::half, 32>(q_slm_row + (uint32_t) (c * 32) * 2u, es::simd<sycl::half, 32>(qf));
+                        }
+                    } else {
+                        es::simd<sycl::half, 32> z = 0;
+                        #pragma unroll
+                        for (int c = 0; c < 8; ++c) {
+                            es::slm_block_store<sycl::half, 32>(q_slm_row + (uint32_t) (c * 32) * 2u, z);
+                        }
+                    }
+                }
+                es::barrier();
+
+                int n_vis_qk[8];
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int gq = q0 + wi_m * 8 + r;
+                    n_vis_qk[r] = (gq < n_q) ? (n_vis_base + (gq / H)) : 0;
+                }
+
+                // Softmax state for this thread's 2 owned rows (lid*2, lid*2+1)
+                float m_reg[2] = {-1e30f, -1e30f};
+                float l_reg[2] = {0.0f, 0.0f};
+                int n_vis_sm[2];
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int gq = q0 + lid * 2 + j;
+                    n_vis_sm[j] = (gq < n_q) ? (n_vis_base + (gq / H)) : 0;
+                }
+
+                // Output accumulators for 16 rows x 32 dims
+                es::simd<float, 128> o00 = 0.0f, o01 = 0.0f, o10 = 0.0f, o11 = 0.0f;
+
+                const int kg = lid >> 1;      // 0..3 when lid < 8
+                const int kt_sub = lid & 1;   // 0..1 when lid < 8
+                const int v_d_off = wi_d * 32 + wi_mo * 16;
+
+                for (int n_base = 0; n_base < max_n_vis; n_base += 64) {
+                    const int tile_n = (max_n_vis - n_base < 64) ? (max_n_vis - n_base) : 64;
+
+                    // 1. S = Q @ K^T ([32, 256] @ [256, 64]) streaming Q from SLM (4 GRFs instead of 64 GRFs!)
+                    es::simd<float, 128> s_acc = 0.0f;
+                    #pragma unroll
+                    for (int blk = 0; blk < 8; ++blk) {
+                        if (lid < 8) {
+                            const int k_off = blk * 32 + kt_sub * 16;
+                            const int kn0 = n_base + kg * 16;
+                            es::simd<sycl::half, 256> k_nk = 0;
+                            #pragma unroll
+                            for (int r = 0; r < 16; ++r) {
+                                const int gid = kn0 + r;
+                                if (gid < max_n_vis) {
+                                    k_nk.template select<16, 1>(r * 16) =
+                                        es::block_load<sycl::half, 16>(k_half + (size_t) gid * 256u + (size_t) k_off);
+                                }
+                            }
+                            es::simd<sycl::half, 256> k_vnni = pack_bt_vnni2_16x16(k_nk);
+                            es::slm_block_store<sycl::half, 256>(
+                                kKVSlmOff + (uint32_t) ((kg * 2 + kt_sub) * 256) * 2u, k_vnni);
+                        }
+                        es::barrier();
+
+                        es::simd<sycl::half, 128> qa0, qa1;
+                        #pragma unroll
+                        for (int r = 0; r < 8; ++r) {
+                            es::simd<sycl::half, 32> q32 = es::slm_block_load<sycl::half, 32>(
+                                kQSlmOff + (uint32_t) ((wi_m * 8 + r) * 256 + blk * 32) * 2u);
+                            qa0.template select<16, 1>(r * 16) = q32.template select<16, 1>(0);
+                            qa1.template select<16, 1>(r * 16) = q32.template select<16, 1>(16);
+                        }
+                        auto b0 = es::slm_block_load<sycl::half, 256>(kKVSlmOff + (uint32_t) ((wi_k * 2 + 0) * 256) * 2u);
+                        auto b1 = es::slm_block_load<sycl::half, 256>(kKVSlmOff + (uint32_t) ((wi_k * 2 + 1) * 256) * 2u);
+                        s_acc = es::xmx::dpas<8, 8, float, float, sycl::half, sycl::half>(s_acc, b0, qa0);
+                        s_acc = es::xmx::dpas<8, 8, float, float, sycl::half, sycl::half>(s_acc, b1, qa1);
+                        es::barrier();
+                    }
+
+                    s_acc *= attn_scale;
+                    const int col0 = wi_k * 16;
+                    es::simd<int, 16> cidx(n_base + col0, 1);
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        auto row = s_acc.template select<16, 1>(r * 16);
+                        const int nv_r = n_vis_qk[r];
+                        if (n_base + col0 + 16 > nv_r) {
+                            es::simd_mask<16> oob = (cidx >= nv_r);
+                            row.merge(-1e30f, oob);
+                        }
+                        es::slm_block_store<float, 16>(
+                            kSSlmOff + (uint32_t) ((wi_m * 8 + r) * 64 + col0) * 4u, row);
+                    }
+                    es::barrier();
+
+                    // 2. Online softmax: each of 16 threads owns only 2 rows
+                    #pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const int rr = lid * 2 + j;
+                        const int nv_r = n_vis_sm[j];
+                        float a = 1.0f;
+                        es::simd<sycl::half, 64> ph = 0;
+                        if (n_base < nv_r) {
+                            es::simd<float, 64> sv = es::slm_block_load<float, 64>(kSSlmOff + (uint32_t) (rr * 64) * 4u);
+                            float m_tile = es::hmax<float>(sv);
+                            float m_old  = m_reg[j];
+                            float m_new  = (m_tile > m_old) ? m_tile : m_old;
+                            a = (m_old > -1e29f) ? mqa_expf(m_old - m_new) : 0.0f;
+                            m_reg[j] = m_new;
+                            es::simd<float, 64> pv = es::exp(sv - m_new);
+                            float s_tile = es::reduce<float>(pv, std::plus<>{});
+                            l_reg[j] = l_reg[j] * a + s_tile;
+                            ph = es::simd<sycl::half, 64>(pv);
+                        }
+                        es::slm_block_store<sycl::half, 64>(kPSlmOff + (uint32_t) (rr * 64) * 2u, ph);
+                        es::slm_scatter<float, 1>(es::simd<uint32_t, 1>(kASlmOff + (uint32_t) rr * 4u), es::simd<float, 1>(a));
+                    }
+                    es::barrier();
+
+                    // 3. Rescale O accumulators and accumulate P @ V
+                    es::simd<float, 16> a16 = es::slm_block_load<float, 16>(kASlmOff + (uint32_t) (wi_mo * 16) * 4u);
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        const float a0 = a16[r];
+                        const float a1 = a16[8 + r];
+                        o00.template select<16, 1>(r * 16) *= a0;
+                        o01.template select<16, 1>(r * 16) *= a0;
+                        o10.template select<16, 1>(r * 16) *= a1;
+                        o11.template select<16, 1>(r * 16) *= a1;
+                    }
+
+                    #pragma unroll
+                    for (int sub = 0; sub < 4; ++sub) {
+                        if (sub * 16 >= tile_n) break;
+                        const int vn0 = n_base + sub * 16;
+                        // All 16 threads cooperatively load & pack V[vn0..vn0+15, 0..255]
+                        es::simd<sycl::half, 256> v_tile = 0;
+                        #pragma unroll
+                        for (int k = 0; k < 16; ++k) {
+                            const int gid = vn0 + k;
+                            if (gid < max_n_vis) {
+                                v_tile.template select<16, 1>(k * 16) =
+                                    es::block_load<sycl::half, 16>(v_half + (size_t) gid * 256u + (size_t) v_d_off);
+                            }
+                        }
+                        es::slm_block_store<sycl::half, 256>(
+                            kVSlmOff + (uint32_t) ((wi_d * 2 + wi_mo) * 256) * 2u, pack_b_vnni2_16x16(v_tile));
+                        es::barrier();
+
+                        auto bv0 = es::slm_block_load<sycl::half, 256>(kVSlmOff + (uint32_t) ((wi_d * 2 + 0) * 256) * 2u);
+                        auto bv1 = es::slm_block_load<sycl::half, 256>(kVSlmOff + (uint32_t) ((wi_d * 2 + 1) * 256) * 2u);
+
+                        es::simd<sycl::half, 128> p0, p1;
+                        #pragma unroll
+                        for (int r = 0; r < 8; ++r) {
+                            p0.template select<16, 1>(r * 16) = es::slm_block_load<sycl::half, 16>(
+                                kPSlmOff + (uint32_t) ((wi_mo * 16 + r) * 64 + sub * 16) * 2u);
+                            p1.template select<16, 1>(r * 16) = es::slm_block_load<sycl::half, 16>(
+                                kPSlmOff + (uint32_t) ((wi_mo * 16 + 8 + r) * 64 + sub * 16) * 2u);
+                        }
+                        o00 = es::xmx::dpas<8, 8, float, float, sycl::half, sycl::half>(o00, bv0, p0);
+                        o01 = es::xmx::dpas<8, 8, float, float, sycl::half, sycl::half>(o01, bv1, p0);
+                        o10 = es::xmx::dpas<8, 8, float, float, sycl::half, sycl::half>(o10, bv0, p1);
+                        o11 = es::xmx::dpas<8, 8, float, float, sycl::half, sycl::half>(o11, bv1, p1);
+                        es::barrier();
+                    }
+                }
+
+                // 4. Normalize and store O
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int rr = lid * 2 + j;
+                    es::slm_scatter<float, 1>(es::simd<uint32_t, 1>(kLSlmOff + (uint32_t) rr * 4u), es::simd<float, 1>(l_reg[j]));
+                }
+                es::barrier();
+                es::simd<float, 16> l16 = es::slm_block_load<float, 16>(kLSlmOff + (uint32_t) (wi_mo * 16) * 4u);
+                const int out_d0 = wi_d * 32;
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int gq0 = q0 + wi_mo * 16 + r;
+                    if (gq0 < n_q) {
+                        const float lv = l16[r];
+                        const float inv_l = (lv > 0.0f) ? (1.0f / lv) : 0.0f;
+                        float * dst = out + (size_t) gq0 * 256u + (size_t) out_d0;
+                        es::block_store<float, 16>(dst + 0,  o00.template select<16, 1>(r * 16) * inv_l);
+                        es::block_store<float, 16>(dst + 16, o01.template select<16, 1>(r * 16) * inv_l);
+                    }
+                    const int gq1 = q0 + wi_mo * 16 + 8 + r;
+                    if (gq1 < n_q) {
+                        const float lv = l16[8 + r];
+                        const float inv_l = (lv > 0.0f) ? (1.0f / lv) : 0.0f;
+                        float * dst = out + (size_t) gq1 * 256u + (size_t) out_d0;
+                        es::block_store<float, 16>(dst + 0,  o10.template select<16, 1>(r * 16) * inv_l);
+                        es::block_store<float, 16>(dst + 16, o11.template select<16, 1>(r * 16) * inv_l);
+                    }
+                }
+            });
+    });
+}
+
 void launch_mqa_flash_prefill_256_xe2_f16(sycl::queue & q,
                                           const float * q_in,
                                           const uint8_t * k_cache, const uint8_t * v_cache,
                                           const int32_t * sel, float * out,
                                           int H, int T, int topk, float attn_scale, int n_vis_base) {
     if (T <= 0 || H <= 0 || H > 16) return;
+    static const bool use_dense32 = []() {
+        const char * e = std::getenv("MAYA_NC_MQA_DENSE32");
+        return !(e && e[0] == '0');
+    }();
+    if (sel == nullptr && use_dense32 && T * H >= 32) {
+        launch_mqa_flash_dense32_xe2_f16(q, q_in, k_cache, v_cache, out, H, T, attn_scale, n_vis_base);
+        return;
+    }
     const sycl::half * k_half = reinterpret_cast<const sycl::half *>(k_cache);
     const sycl::half * v_half = reinterpret_cast<const sycl::half *>(v_cache);
 

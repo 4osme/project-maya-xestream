@@ -13,6 +13,7 @@
 #pragma once
 
 #include "ds4_logprobs.hpp"
+#include "maya/platform/env_unified.hpp"
 
 #include <cstddef>
 #include <cstdint>
