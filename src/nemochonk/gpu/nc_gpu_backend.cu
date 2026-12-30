@@ -19449,7 +19449,7 @@ struct Workspace {
     uint2 * ar_dma_d1 = nullptr;
     float * ar_dma_sc_d = nullptr;
     float * ar_dma_sc_d1 = nullptr;
-    int     idx_score_stride = 0, idx_batch_cap = 1, mqa_batch_cap = 8;
+    int     idx_score_stride = 0, idx_batch_cap = 1, idx_topk_cap = 1, mqa_batch_cap = 8;
     float * exp_up = nullptr, * router_wts = nullptr;
     float * ov_latent = nullptr, * ov_rwts = nullptr;
     int32_t * ov_rids = nullptr;
@@ -19728,6 +19728,9 @@ struct DevCtx {
     uint8_t *    h_ar_dma_in = nullptr;
     uint8_t *    h_ar_dma_out = nullptr;
     uint8_t *    h_ar_dma_out1 = nullptr;
+#if defined(MAYA_USE_SYCL)
+    int32_t *    h_sel_xfer[2] = {nullptr, nullptr};
+#endif
     Workspace    ws;
     TpShard      sh;
     DevMat       output_tp;
@@ -23834,7 +23837,11 @@ class cuda_backend final : public backend {
             const int idx_cap     = idx_cap_for(bm, score_budget);
             const int mqa_cap     = mqa_cap_for(bm, idx_cap);
             const size_t sc_str   = (size_t) ((n_ctx_ + 3u) & ~3u);
+#if defined(MAYA_USE_SYCL)
+            const size_t topk_cap = (size_t) std::max({idx_cap, 256, kVerifyWindow});
+#else
             const size_t topk_cap = (size_t) std::max(idx_cap, kVerifyWindow);
+#endif
             const size_t attn_fl  = (size_t) idx_cap * sc_str + (size_t) (h_w * topk_) +
                                     topk_cap * (size_t) topk_ +
                                     topk_cap * (2048u + 4u + 2u * (size_t) kTopkMaxP) +
@@ -24429,7 +24436,12 @@ class cuda_backend final : public backend {
             w.mqa_batch_cap    = mqa_cap_for(batch_max_, idx_batch_max_);
             w.scores_idx       = w.take((size_t) w.idx_batch_cap * (size_t) w.idx_score_stride);
             w.scores_attn      = w.take((size_t) (h_w * topk_));
+#if defined(MAYA_USE_SYCL)
+            const size_t topk_cap = (size_t) std::max({w.idx_batch_cap, 256, kVerifyWindow});
+#else
             const size_t topk_cap = (size_t) std::max(w.idx_batch_cap, kVerifyWindow);
+#endif
+            w.idx_topk_cap     = (int) topk_cap;
             w.sel              = w.take_i(topk_cap * (size_t) topk_);
             w.idx_topk_hist    = reinterpret_cast<uint32_t *>(w.take_i(topk_cap * 2048u));
             w.idx_topk_state   = reinterpret_cast<uint32_t *>(w.take_i(topk_cap * 4u));
@@ -24455,6 +24467,15 @@ class cuda_backend final : public backend {
                     host_pinned_allocs_.push_back(d.h_ar_sc_out);
                     host_pinned_allocs_.push_back(d.h_ar_dma_out1);
                     host_pinned_allocs_.push_back(d.h_ar_sc_out1);
+#if defined(MAYA_USE_SYCL)
+                    if (tp_n_ == 2 && topk_ > 0 && w.idx_topk_cap > 0) {
+                        const size_t sel_b = (size_t) w.idx_topk_cap * (size_t) topk_ * sizeof(int32_t);
+                        for (int s = 0; s < 2; ++s) {
+                            NCCK(cudaHostAlloc(&d.h_sel_xfer[s], sel_b, cudaHostAllocPortable));
+                            host_pinned_allocs_.push_back(d.h_sel_xfer[s]);
+                        }
+                    }
+#endif
                 }
             }
             if (tp_) {
@@ -35944,6 +35965,14 @@ class cuda_backend final : public backend {
     void launch_indexer_topk(Workspace & w, const float * scores, int score_stride,
                              int n_vis_base, int t_base, int tb, int topk, int32_t * sel,
                              const int64_t * d_p, cudaStream_t st, int P, bool pass0_fused) {
+#if defined(MAYA_USE_SYCL)
+        static const bool use_esimd_topk = (env_flag("MAYA_NC_SYCL_ESIMD_TOPK") != 0);
+        if (use_esimd_topk && d_p == nullptr && !pass0_fused && tb >= 8) {
+            sycl::queue & sq = ::maya::sycl_compat::queue_of(st);
+            nc_sycl_mqa::launch_indexer_topk_xe2(sq, scores, score_stride, n_vis_base, tb, topk, sel);
+            return;
+        }
+#endif
         if (P <= 1 && !pass0_fused) {
             indexer_topk_batched_kernel<<<dim3(1u, (unsigned) tb, 1u), 512, 0, st>>>(
                 scores, score_stride, n_vis_base, t_base, topk, sel, d_p);
@@ -35994,10 +36023,16 @@ class cuda_backend final : public backend {
         const int       iqdim    = (int) (Ih_ * Id_);
         const bool      fast_idx = (Id_ == 128u) && (Ih_ <= 8u);
         const bool      fast_mqa = (D_ == 256u) && (Vd_ == 256u);
+        static const int sp_prof_env = env_flag("MAYA_NC_SP_PROF");
+        const bool sp_prof = (sp_prof_env == 1 && T >= 1024 && !use_d_pos0);
+        double sp_idx_ms = 0.0, sp_topk_ms = 0.0, sp_mqa_ms = 0.0;
+        int sp_iters = 0, sp_last_tb = 0, sp_last_p = 0;
+        if (sp_prof) NCCK(cudaStreamSynchronize(st));
 
         for (int t0 = 0; t0 < T; ) {
             bool do_sel = false;
             int  tb     = 0;
+            int  cur_score_stride = w.idx_score_stride;
             if (use_d_pos0) {
                 do_sel = use_sel;
                 const int fast_idx_cap =
@@ -36007,7 +36042,13 @@ class cuda_backend final : public backend {
             } else {
                 const int64_t n_vis0 = pos0 + t0 + 1;
                 do_sel               = (n_vis0 > (int64_t) topk_);
-                const int mqa_cap    = fast_mqa ? w.mqa_batch_cap : kVerifyWindow;
+                int mqa_cap          = fast_mqa ? w.mqa_batch_cap : kVerifyWindow;
+#if defined(MAYA_USE_SYCL)
+                if (!do_sel && fast_mqa && T > kVerifyWindow && (mode == 1 || mode == 2) &&
+                    H_loc >= 1 && H_loc <= 16 && (!kv.stream || pos0 + (int64_t) T <= kv.res)) {
+                    mqa_cap = T;
+                }
+#endif
 #if !defined(MAYA_USE_SYCL) && !defined(MAYA_USE_HIP)
                 const bool wmma_idx_ok = w.has_wmma && fast_idx && Ih_ == 4u && (idx_mode == 1 || idx_mode == 2);
 #elif defined(MAYA_USE_HIP) && defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
@@ -36020,7 +36061,21 @@ class cuda_backend final : public backend {
                 const int fast_idx_cap =
                     std::min(w.idx_batch_cap,
                              std::max(1, (int) (36864u / (((size_t) Ih_ * 128u + (size_t) Ih_) * sizeof(float)))));
-                const int idx_cap    = wmma_idx_ok ? w.idx_batch_cap : std::min(fast_idx_cap, 16);
+                int idx_cap          = wmma_idx_ok ? w.idx_batch_cap : std::min(fast_idx_cap, 16);
+#if defined(MAYA_USE_SYCL)
+                if (do_sel && wmma_idx_ok && w.idx_topk_cap > w.idx_batch_cap && w.idx_score_stride > 0) {
+                    const int64_t dyn_s64 = ((pos0 + (int64_t) T) + 3ll) & ~3ll;
+                    if (dyn_s64 >= 4ll && dyn_s64 < (int64_t) w.idx_score_stride) {
+                        const size_t tot_fl = (size_t) w.idx_batch_cap * (size_t) w.idx_score_stride;
+                        int dyn_cap = (int) std::min<size_t>((size_t) w.idx_topk_cap, tot_fl / (size_t) dyn_s64);
+                        if (dyn_cap >= 32) { dyn_cap &= ~31; }
+                        if (dyn_cap > idx_cap) {
+                            idx_cap          = dyn_cap;
+                            cur_score_stride = (int) dyn_s64;
+                        }
+                    }
+                }
+#endif
                 int max_tb           = std::min(T - t0, do_sel ? idx_cap : mqa_cap);
                 if (!do_sel && pos0 + t0 + max_tb > (int64_t) topk_) {
                     max_tb = (int) ((int64_t) topk_ - (pos0 + t0));
@@ -36028,9 +36083,11 @@ class cuda_backend final : public backend {
                 tb = std::max(1, max_tb);
             }
             if (do_sel) {
+                auto sp_t0 = sp_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (fast_idx) {
                     const int  n_vis_mx = (int) (pos0 + t0 + tb);
                     const int  topk_p   = pick_topk_splits(w, tb, n_vis_mx, use_d_pos0);
+                    sp_last_p = topk_p;
                     bool       fuse_p0  = false;
 #if !defined(MAYA_USE_SYCL) && !defined(MAYA_USE_HIP)
                     if (w.has_wmma && !use_d_pos0 && tb >= 16 && Ih_ == 4u && (idx_mode == 1 || idx_mode == 2)) {
@@ -36073,11 +36130,11 @@ class cuda_backend final : public backend {
                         if (idx_mode == 1) {
                             nc_sycl_mqa::launch_indexer_scores_xe2_f16(
                                 sq, w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                                kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                                kv.idx_k, w.scores_idx, cur_score_stride, tb, (int) (pos0 + t0 + 1));
                         } else {
                             nc_sycl_mqa::launch_indexer_scores_xe2_q8(
                                 sq, w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                                kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                                kv.idx_k, w.scores_idx, cur_score_stride, tb, (int) (pos0 + t0 + 1));
                         }
                     } else
 #endif
@@ -36101,8 +36158,19 @@ class cuda_backend final : public backend {
                             idx_mode, d_p);
                         NCCK(cudaGetLastError());
                     }
-                    launch_indexer_topk(w, w.scores_idx, w.idx_score_stride, (int) (pos0 + t0 + 1), t0, tb,
+                    if (sp_prof) {
+                        NCCK(cudaStreamSynchronize(st));
+                        auto sp_t1 = std::chrono::steady_clock::now();
+                        sp_idx_ms += std::chrono::duration<double, std::milli>(sp_t1 - sp_t0).count();
+                        sp_t0 = sp_t1;
+                    }
+                    launch_indexer_topk(w, w.scores_idx, cur_score_stride, (int) (pos0 + t0 + 1), t0, tb,
                                         (int) topk_, w.sel, d_p, st, topk_p, fuse_p0);
+                    if (sp_prof) {
+                        NCCK(cudaStreamSynchronize(st));
+                        auto sp_t2 = std::chrono::steady_clock::now();
+                        sp_topk_ms += std::chrono::duration<double, std::milli>(sp_t2 - sp_t0).count();
+                    }
                 } else {
                     for (int tt = 0; tt < tb; ++tt) {
                         const int     t          = t0 + tt;
@@ -36120,6 +36188,7 @@ class cuda_backend final : public backend {
                 }
             }
             const int32_t * sel_d = do_sel ? w.sel : nullptr;
+            auto sp_m0 = sp_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (fast_mqa) {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
                 static const bool no_mqa_wmma    = (env_flag("MAYA_NC_NO_MQA_WMMA") == 1);
@@ -36236,6 +36305,19 @@ class cuda_backend final : public backend {
                 }
             }
             t0 += tb;
+            ++sp_iters;
+            sp_last_tb = tb;
+            if (sp_prof) {
+                NCCK(cudaStreamSynchronize(st));
+                sp_mqa_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sp_m0).count();
+            }
+        }
+        if (sp_prof) {
+            static int sp_print_cnt = 0;
+            if ((++sp_print_cnt) <= 16 || (sp_print_cnt % 16) == 1 || (sp_print_cnt % 16) == 2) {
+                std::fprintf(stderr, "[SP_PROF] pos0=%lld T=%d H=%d iters=%d tb=%d P=%d idx=%.2fms topk=%.2fms mqa=%.2fms\n",
+                             (long long) pos0, T, H_loc, sp_iters, sp_last_tb, sp_last_p, sp_idx_ms, sp_topk_ms, sp_mqa_ms);
+            }
         }
     }
 
@@ -37684,6 +37766,163 @@ class cuda_backend final : public backend {
                              w, pos0, T, use_sel, use_d_pos0, st, seq.kv_mode);
     }
 
+#if defined(MAYA_USE_SYCL)
+    // TP=2 SYCL Sparse-MQA prefill with pipelined GPU0 -> GPU1 `sel` broadcast:
+    // GPU 0 (B70) computes indexer scores + top-k once and streams sel[tb, topk] (<= 2 MiB)
+    // to GPU 1 (B580) overlapped with GPU 0's own MQA Flash kernel, eliminating 100% of
+    // redundant indexer/top-k work on the slower GPU 1 and guaranteeing identical sel order!
+    void run_sparse_tp_pair_sycl(uint32_t il, SeqGpu & seq, int64_t pos0, int T) {
+        DevCtx & d0 = devs_[0];
+        DevCtx & d1 = devs_[1];
+        LayerGpu & l0 = layers_tp_[il][0];
+        LayerGpu & l1 = layers_tp_[il][1];
+        auto & kv0 = seq.kv[(size_t) l0.sparse_index * 2u + 0u];
+        auto & kv1 = seq.kv[(size_t) l1.sparse_index * 2u + 1u];
+        const int mode     = seq.kv_mode;
+        const int idx_mode = idx_kv_mode();
+        const int iqdim    = (int) (Ih_ * Id_);
+
+        // 1. Projections + KV stores on both GPUs (GPU 1 skips idx_proj, idx_q_norm, idx_q, scale!)
+        for (int di = 0; di < 2; ++di) {
+            DevCtx & d = devs_[(size_t) di];
+            LayerGpu & l = layers_tp_[il][(size_t) di];
+            Workspace & w = d.ws;
+            auto & kv = (di == 0) ? kv0 : kv1;
+            const TpShard & sh = d.sh;
+            const int qdim_loc = (int) (sh.h_n * D_);
+            cudaSetDevice(d.runtime);
+            launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, qdim_loc, T, false, d.stream);
+            launch_gemm(w, l.wk, w.x, (int) E_, w.k, (int) D_, T, true, d.stream);
+            launch_gemm(w, l.wv, w.x, (int) E_, w.v, (int) Vd_, T, true, d.stream);
+            launch_gemm(w, l.idx_k, w.x, (int) E_, w.idx_k_raw, (int) Id_, T, true, d.stream);
+            if (di == 0) {
+                launch_gemm(w, l.idx_proj, w.x, (int) E_, w.idx_w, (int) Ih_, T, true, d.stream);
+                launch_layernorm(w.x, l.idx_q_norm_w, l.idx_q_norm_b, w.qin, (int) E_, T, d.stream);
+                launch_gemm(w, l.idx_q_b, w.qin, (int) E_, w.idx_q, iqdim, T, false, d.stream);
+                scale_kernel<<<grid_for(T * (int) Ih_, 256), 256, 0, d.stream>>>(w.idx_w, idx_scale_, T * (int) Ih_);
+            }
+            launch_layernorm(w.idx_k_raw, l.idx_k_norm_w, l.idx_k_norm_b, w.idx_k_norm, (int) Id_, T, d.stream);
+            uint8_t * k_ram_w = kv.stream ? kv.hd_k : nullptr;
+            uint8_t * v_ram_w = kv.stream ? kv.hd_v : nullptr;
+            const int64_t kv_res = kv.stream ? kv.res : 0;
+            kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), (unsigned) T, 1), 32, 0, d.stream>>>(
+                kv.k, w.k, (int) D_, mode, pos0, nullptr, k_ram_w, kv_res, T);
+            kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) T, 1), 32, 0, d.stream>>>(
+                kv.v, w.v, (int) Vd_, mode, pos0, nullptr, v_ram_w, kv_res, T);
+            kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, d.stream>>>(
+                kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, nullptr, nullptr, 0, T);
+            NCCK(cudaGetLastError());
+        }
+
+        // 2. Pipelined GPU0 indexer+top-k -> ping-pong pinned host sel -> GPU1 MQA Flash
+        Workspace & w0 = d0.ws;
+        Workspace & w1 = d1.ws;
+        int cur_score_stride = w0.idx_score_stride;
+        int idx_cap = w0.idx_batch_cap;
+        const int max_xfer_tb = std::min(w0.idx_topk_cap, w1.idx_topk_cap);
+        if (max_xfer_tb > idx_cap && w0.idx_score_stride > 0) {
+            const int64_t dyn_s64 = ((pos0 + (int64_t) T) + 3ll) & ~3ll;
+            if (dyn_s64 >= 4ll && dyn_s64 < (int64_t) w0.idx_score_stride) {
+                const size_t tot_fl = (size_t) w0.idx_batch_cap * (size_t) w0.idx_score_stride;
+                int dyn_cap = (int) std::min<size_t>((size_t) max_xfer_tb, tot_fl / (size_t) dyn_s64);
+                if (dyn_cap >= 32) { dyn_cap &= ~31; }
+                if (dyn_cap > idx_cap) {
+                    idx_cap          = dyn_cap;
+                    cur_score_stride = (int) dyn_s64;
+                }
+            }
+        }
+        const int H0 = (int) d0.sh.h_n, H1 = (int) d1.sh.h_n;
+        const int qdim0 = H0 * (int) D_,  qdim1 = H1 * (int) D_;
+        const int adim0 = H0 * (int) Vd_, adim1 = H1 * (int) Vd_;
+        const uint8_t * k_ram0 = kv0.stream ? kv0.hd_k : nullptr;
+        const uint8_t * v_ram0 = kv0.stream ? kv0.hd_v : nullptr;
+        const int64_t kv_res0  = kv0.stream ? kv0.res : 0;
+        const int64_t ring_lo0 = (kv0.stream && kv_res0 > 0) ? std::max<int64_t>(0, pos0 + (int64_t) T - kv_res0) : 0;
+        const uint8_t * k_ram1 = kv1.stream ? kv1.hd_k : nullptr;
+        const uint8_t * v_ram1 = kv1.stream ? kv1.hd_v : nullptr;
+        const int64_t kv_res1  = kv1.stream ? kv1.res : 0;
+        const int64_t ring_lo1 = (kv1.stream && kv_res1 > 0) ? std::max<int64_t>(0, pos0 + (int64_t) T - kv_res1) : 0;
+
+        int iter = 0;
+        for (int t0 = 0; t0 < T; ) {
+            const int tb = std::max(1, std::min(T - t0, idx_cap));
+            const int slot = iter & 1;
+            const size_t sel_bytes = (size_t) tb * (size_t) topk_ * sizeof(int32_t);
+
+            if (iter >= 2) {
+                cudaSetDevice(d1.runtime);
+                NCCK(cudaEventSynchronize(slot == 0 ? d1.ev_h2d_done : d1.ev_h2d_done1));
+            }
+
+            cudaSetDevice(d0.runtime);
+            sycl::queue & sq0 = ::maya::sycl_compat::queue_of(d0.stream);
+            if (idx_mode == 1) {
+                nc_sycl_mqa::launch_indexer_scores_xe2_f16(
+                    sq0, w0.idx_q + (size_t) t0 * (size_t) iqdim, w0.idx_w + (size_t) t0 * (size_t) Ih_,
+                    kv0.idx_k, w0.scores_idx, cur_score_stride, tb, (int) (pos0 + t0 + 1));
+            } else {
+                nc_sycl_mqa::launch_indexer_scores_xe2_q8(
+                    sq0, w0.idx_q + (size_t) t0 * (size_t) iqdim, w0.idx_w + (size_t) t0 * (size_t) Ih_,
+                    kv0.idx_k, w0.scores_idx, cur_score_stride, tb, (int) (pos0 + t0 + 1));
+            }
+            nc_sycl_mqa::launch_indexer_topk_xe2(sq0, w0.scores_idx, cur_score_stride, (int) (pos0 + t0 + 1),
+                                                 tb, (int) topk_, w0.sel);
+            NCCK(cudaEventRecord(d0.ev_pack, d0.stream));
+            NCCK(cudaStreamWaitEvent(d0.copy_d2h_stream, d0.ev_pack, 0));
+            NCCK(cudaMemcpyAsync(d0.h_sel_xfer[slot], w0.sel, sel_bytes, cudaMemcpyDeviceToHost, d0.copy_d2h_stream));
+            NCCK(cudaEventRecord(d0.ev_d2h[slot], d0.copy_d2h_stream));
+
+            if (mode == 1) {
+                nc_sycl_mqa::launch_mqa_flash_prefill_256_xe2_f16(
+                    sq0, w0.qkv + (size_t) t0 * (size_t) qdim0, kv0.k, kv0.v,
+                    w0.sel, w0.attn_out + (size_t) t0 * (size_t) adim0,
+                    H0, tb, (int) topk_, attn_scale_, (int) (pos0 + t0 + 1),
+                    k_ram0, v_ram0, kv_res0, ring_lo0);
+            } else {
+                nc_sycl_mqa::launch_mqa_flash_prefill_256_xe2_q8(
+                    sq0, w0.qkv + (size_t) t0 * (size_t) qdim0, kv0.k, kv0.v,
+                    w0.sel, w0.attn_out + (size_t) t0 * (size_t) adim0,
+                    H0, tb, (int) topk_, attn_scale_, (int) (pos0 + t0 + 1),
+                    k_ram0, v_ram0, kv_res0, ring_lo0);
+            }
+
+            NCCK(cudaEventSynchronize(d0.ev_d2h[slot]));
+
+            cudaSetDevice(d1.runtime);
+            sycl::queue & sq1 = ::maya::sycl_compat::queue_of(d1.stream);
+            NCCK(cudaMemcpyAsync(w1.sel, d0.h_sel_xfer[slot], sel_bytes, cudaMemcpyHostToDevice, d1.stream));
+            NCCK(cudaEventRecord(slot == 0 ? d1.ev_h2d_done : d1.ev_h2d_done1, d1.stream));
+            if (mode == 1) {
+                nc_sycl_mqa::launch_mqa_flash_prefill_256_xe2_f16(
+                    sq1, w1.qkv + (size_t) t0 * (size_t) qdim1, kv1.k, kv1.v,
+                    w1.sel, w1.attn_out + (size_t) t0 * (size_t) adim1,
+                    H1, tb, (int) topk_, attn_scale_, (int) (pos0 + t0 + 1),
+                    k_ram1, v_ram1, kv_res1, ring_lo1);
+            } else {
+                nc_sycl_mqa::launch_mqa_flash_prefill_256_xe2_q8(
+                    sq1, w1.qkv + (size_t) t0 * (size_t) qdim1, kv1.k, kv1.v,
+                    w1.sel, w1.attn_out + (size_t) t0 * (size_t) adim1,
+                    H1, tb, (int) topk_, attn_scale_, (int) (pos0 + t0 + 1),
+                    k_ram1, v_ram1, kv_res1, ring_lo1);
+            }
+
+            t0 += tb;
+            ++iter;
+        }
+
+        // 3. Output projection wo on both GPUs
+        for (int di = 0; di < 2; ++di) {
+            DevCtx & d = devs_[(size_t) di];
+            LayerGpu & l = layers_tp_[il][(size_t) di];
+            Workspace & w = d.ws;
+            cudaSetDevice(d.runtime);
+            launch_gemm(w, l.wo, w.attn_out, (int) (d.sh.h_n * Vd_), w.mixer, (int) E_, T, false, d.stream);
+            NCCK(cudaGetLastError());
+        }
+    }
+#endif
+
     void run_moe_routed_tp_dev(int di, LayerGpu & l, Workspace & w, int T, cudaStream_t st, bool dp = false) {
         auto dp_mark = [&](double & dst, std::chrono::steady_clock::time_point & t0) {
             if (!dp) return;
@@ -39005,12 +39244,18 @@ class cuda_backend final : public backend {
         static const bool ar_overlap_en = (env_flag("MAYA_AR_OVERLAP", "MAYA_NC_AR_OVERLAP", "MAYA_NC_TP_AR_OVERLAP") != 0);
         static const bool p2p_ar_overlap_en = (ar_overlap_en && env_flag("MAYA_NC_P2P_AR_OVERLAP") != 0);
         static const int mp_tp_env = env_flag("MAYA_PROF", "MAYA_NC_MICRO_PROF");
+        static const int mp_tp_chunk_env = []() {
+            const char * e = std::getenv("MAYA_PROF_CHUNK");
+            return (e && e[0]) ? std::atoi(e) : 2;
+        }();
         static const int dec_prof_env = env_flag("MAYA_PROF", "MAYA_NC_DEC_PROF");
         static int mp_tp_t1_cnt = 0;
         static int mp_tp_pp_cnt = 0;
         static int dec_prof_cnt[9] = {};
+        const int cur_pp_cnt = (mp_tp_env == 1 && !capturing && T >= 1024) ? (++mp_tp_pp_cnt) : 0;
         const bool mp_tp = (mp_tp_env == 1 && !capturing) &&
-                           ((T == 1 && ++mp_tp_t1_cnt == 20) || (T >= 1024 && ++mp_tp_pp_cnt == 2));
+                           ((T == 1 && ++mp_tp_t1_cnt == 20) ||
+                            (T >= 1024 && (cur_pp_cnt == mp_tp_chunk_env || mp_tp_chunk_env == 0)));
         const bool dec_prof = (dec_prof_env == 1 && !capturing && T >= 1 && T <= 8 && ++dec_prof_cnt[T] == 8);
         double mp_gdp_only = 0.0, mp_dense = 0.0, mp_gdp_moe = 0.0, mp_mqa_moe = 0.0;
         double mp_head_ms = 0.0;
@@ -39054,6 +39299,20 @@ class cuda_backend final : public backend {
                                     cap_mode == ablate_capture_mode::read ? m_.layers[il].hc_attn_read : nullptr, T,
                                     devs_[0].stream);
             }
+#if defined(MAYA_USE_SYCL)
+            static const bool tp_share_sel_en = (env_flag("MAYA_NC_TP_SHARE_SEL") != 0) &&
+                                                (env_flag("MAYA_NC_SYCL_ESIMD_TOPK") != 0);
+            const bool use_tp_share_sel =
+                tp_share_sel_en && !capturing && !use_d_pos0 && !ov_p2p_moe &&
+                tp_n_ == 2 && layers_tp_[il][0].mixer == mixer_kind::sparse &&
+                T >= 256 && (pos0 + 1 > (int64_t) topk_) &&
+                Id_ == 128u && Ih_ == 4u && D_ == 256u && Vd_ == 256u &&
+                (idx_kv_mode() == 1 || idx_kv_mode() == 2) &&
+                (st.kv_mode == 1 || st.kv_mode == 2) &&
+                devs_[0].h_sel_xfer[0] != nullptr;
+#else
+            const bool use_tp_share_sel = false;
+#endif
             for (int di = 0; di < tp_n_; ++di) {
                 DevCtx & d = devs_[(size_t) di];
                 LayerGpu & l = layers_tp_[il][(size_t) di];
@@ -39072,7 +39331,7 @@ class cuda_backend final : public backend {
                 }
                 if (l.mixer == mixer_kind::gdp) {
                     run_gdp_tp_dev(di, l, st, w, T, save_vw, d.stream);
-                } else {
+                } else if (!use_tp_share_sel) {
                     run_sparse_tp_dev(di, l, st, w, pos0, T, use_sel, use_d_pos0, d.stream);
                 }
                 if (ov_p2p_moe) {
@@ -39080,13 +39339,20 @@ class cuda_backend final : public backend {
                 }
                 NCCK(cudaGetLastError());
             }
-            if (mp_tp && (il == 3 || il == 4 || il == 12)) {
+#if defined(MAYA_USE_SYCL)
+            if (use_tp_share_sel) {
+                run_sparse_tp_pair_sycl(il, st, pos0, T);
+            }
+#endif
+            if (mp_tp && (il == 0 || il == 2 || il == 3 || il == 4 || il == 12)) {
+                double g_ms[2] = {0.0, 0.0};
                 for (int di = 0; di < tp_n_; ++di) {
                     cudaSetDevice(devs_[(size_t) di].runtime);
                     NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
+                    if (di < 2) g_ms[di] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp_l0).count();
                 }
                 const double mix_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp_l0).count();
-                std::fprintf(stderr, "[MP_TP_SUB] T=%d il=%2u mixer=%.3fms\n", T, il, mix_ms);
+                std::fprintf(stderr, "[MP_TP_SUB] T=%d il=%2u mixer=%.3fms (g0=%.3f g1=%.3f)\n", T, il, mix_ms, g_ms[0], g_ms[1]);
             }
             if (ov_p2p_moe) {
                 // 3-stage hyper-connection P2P AllReduce overlap (bit-exact, graph + eager safe):
@@ -39458,6 +39724,15 @@ class cuda_backend final : public backend {
                     [&](int di) { return devs_[(size_t) di].ws.streams + (size_t) c01 * (size_t) S_ * (size_t) E_; },
                     [&](int di) { return layers_tp_[il][(size_t) di].hc_ffn_ret; },
                     [&](int di) { return layers_tp_[il][(size_t) di].hc_ffn_write; });
+                if (mp_tp) {
+                    for (int di = 0; di < tp_n_; ++di) {
+                        cudaSetDevice(devs_[(size_t) di].runtime);
+                        NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
+                    }
+                    const double lms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp_l0).count();
+                    mp_dense += lms;
+                    std::fprintf(stderr, "[MP_TP] T=%d il=%2u dense ms=%.3f (ov)\n", T, il, lms);
+                }
                 continue;
             }
 
