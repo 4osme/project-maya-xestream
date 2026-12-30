@@ -19,6 +19,45 @@ static ESIMD_INLINE float mqa_expf(float v) {
     return es::exp(es::simd<float, 1>(v))[0];
 }
 
+// 4-byte-aligned LSC block load + dequant of one 34-byte Q8_0 block (32 elements -> sycl::half[32]).
+// Row stride is 136 B (Id=128) or 272 B (D=256), both multiples of 8 B:
+//   even blk -> blk_ptr is 4B-aligned; odd blk -> blk_ptr + 2 is 4B-aligned.
+static ESIMD_INLINE es::simd<sycl::half, 32> load_q8_blk32_as_half(const uint8_t * row_base, int blk) {
+    const uint8_t * bp = row_base + (size_t) blk * 34u;
+    if ((blk & 1) == 0) {
+        es::simd<uint32_t, 8> w8 = es::block_load<uint32_t, 8>(reinterpret_cast<const uint32_t *>(bp));
+        const uint16_t tail = *reinterpret_cast<const uint16_t *>(bp + 32);
+        auto w16 = w8.template bit_cast_view<uint16_t>();
+        const sycl::half dh = sycl::bit_cast<sycl::half>((uint16_t) w16[0]);
+        es::simd<uint16_t, 16> q16;
+        q16.template select<15, 1>(0) = w16.template select<15, 1>(1);
+        q16[15] = tail;
+        es::simd<int8_t, 32> q8 = q16.template bit_cast_view<int8_t>().read();
+        return es::simd<sycl::half, 32>(q8) * dh;
+    } else {
+        const sycl::half dh = sycl::bit_cast<sycl::half>(*reinterpret_cast<const uint16_t *>(bp));
+        es::simd<uint32_t, 8> w8 = es::block_load<uint32_t, 8>(reinterpret_cast<const uint32_t *>(bp + 2));
+        es::simd<int8_t, 32> q8 = w8.template bit_cast_view<int8_t>().read();
+        return es::simd<sycl::half, 32>(q8) * dh;
+    }
+}
+
+static ESIMD_INLINE es::simd<sycl::half, 16> load_q8_half16(const uint8_t * row_base, int blk, int half_idx) {
+    es::simd<sycl::half, 32> v32 = load_q8_blk32_as_half(row_base, blk);
+    return (half_idx == 0) ? v32.template select<16, 1>(0).read() : v32.template select<16, 1>(16).read();
+}
+
+static ESIMD_INLINE const uint8_t * resolve_kv_row(const uint8_t * vram_base, const uint8_t * ram_base,
+                                                   int64_t kv_res, int64_t ring_lo, int gid, size_t row_bytes) {
+    if (kv_res > 0 && ram_base != nullptr) {
+        if ((int64_t) gid >= ring_lo) {
+            return vram_base + (size_t) ((int64_t) gid % kv_res) * row_bytes;
+        }
+        return ram_base + (size_t) gid * row_bytes;
+    }
+    return vram_base + (size_t) gid * row_bytes;
+}
+
 // Pack [K=16, N=16] row-major half into Xe2 XMX VNNI-2 layout [K/2=8, N=16, 2]
 static ESIMD_INLINE es::simd<sycl::half, 256> pack_b_vnni2_16x16(es::simd<sycl::half, 256> row_maj) {
     es::simd<sycl::half, 256> out;
@@ -44,10 +83,11 @@ static ESIMD_INLINE es::simd<sycl::half, 256> pack_bt_vnni2_16x16(es::simd<sycl:
     return out_u32.template bit_cast_view<sycl::half>().read();
 }
 
-void launch_indexer_scores_xe2_f16(sycl::queue & q,
-                                   const float * idx_q, const float * idx_w,
-                                   const uint8_t * idx_k_cache, float * scores,
-                                   int score_stride, int T, int n_vis_base) {
+template <int Mode>
+static void launch_indexer_scores_xe2_impl(sycl::queue & q,
+                                           const float * idx_q, const float * idx_w,
+                                           const uint8_t * idx_k_cache, float * scores,
+                                           int score_stride, int T, int n_vis_base) {
     const int n_vis_mx = n_vis_base + T - 1;
     const int gx = (n_vis_mx + 63) / 64;
     const int gy = (T + 31) / 32;
@@ -123,8 +163,12 @@ void launch_indexer_scores_xe2_f16(sycl::queue & q,
                     for (int m = 0; m < 8; ++m) {
                         const int gn = kn0 + m;
                         if (gn < n_mx) {
-                            es::simd<sycl::half, 32> kv = es::block_load<sycl::half, 32>(
-                                k_half + (size_t) gn * 128u + (size_t) k_off);
+                            es::simd<sycl::half, 32> kv;
+                            if constexpr (Mode == 2) {
+                                kv = load_q8_blk32_as_half(idx_k_cache + (size_t) gn * 136u, blk);
+                            } else {
+                                kv = es::block_load<sycl::half, 32>(k_half + (size_t) gn * 128u + (size_t) k_off);
+                            }
                             a0.template select<16, 1>(m * 16) = kv.template select<16, 1>(0);
                             a1.template select<16, 1>(m * 16) = kv.template select<16, 1>(16);
                         }
@@ -194,11 +238,26 @@ void launch_indexer_scores_xe2_f16(sycl::queue & q,
     });
 }
 
-static void launch_mqa_flash_dense32_xe2_f16(sycl::queue & q,
-                                             const float * q_in,
-                                             const uint8_t * k_cache, const uint8_t * v_cache,
-                                             float * out,
-                                             int H, int T, float attn_scale, int n_vis_base) {
+void launch_indexer_scores_xe2_f16(sycl::queue & q,
+                                   const float * idx_q, const float * idx_w,
+                                   const uint8_t * idx_k_cache, float * scores,
+                                   int score_stride, int T, int n_vis_base) {
+    launch_indexer_scores_xe2_impl<1>(q, idx_q, idx_w, idx_k_cache, scores, score_stride, T, n_vis_base);
+}
+
+void launch_indexer_scores_xe2_q8(sycl::queue & q,
+                                  const float * idx_q, const float * idx_w,
+                                  const uint8_t * idx_k_cache, float * scores,
+                                  int score_stride, int T, int n_vis_base) {
+    launch_indexer_scores_xe2_impl<2>(q, idx_q, idx_w, idx_k_cache, scores, score_stride, T, n_vis_base);
+}
+
+template <int Mode>
+static void launch_mqa_flash_dense32_xe2_impl(sycl::queue & q,
+                                              const float * q_in,
+                                              const uint8_t * k_cache, const uint8_t * v_cache,
+                                              float * out,
+                                              int H, int T, float attn_scale, int n_vis_base) {
     const int n_q = T * H;
     const int n_wg = (n_q + 31) / 32;
     if (n_wg <= 0) return;
@@ -291,8 +350,13 @@ static void launch_mqa_flash_dense32_xe2_f16(sycl::queue & q,
                             for (int r = 0; r < 16; ++r) {
                                 const int gid = kn0 + r;
                                 if (gid < max_n_vis) {
-                                    k_nk.template select<16, 1>(r * 16) =
-                                        es::block_load<sycl::half, 16>(k_half + (size_t) gid * 256u + (size_t) k_off);
+                                    if constexpr (Mode == 2) {
+                                        k_nk.template select<16, 1>(r * 16) =
+                                            load_q8_half16(k_cache + (size_t) gid * 272u, blk, kt_sub);
+                                    } else {
+                                        k_nk.template select<16, 1>(r * 16) =
+                                            es::block_load<sycl::half, 16>(k_half + (size_t) gid * 256u + (size_t) k_off);
+                                    }
                                 }
                             }
                             es::simd<sycl::half, 256> k_vnni = pack_bt_vnni2_16x16(k_nk);
@@ -378,8 +442,13 @@ static void launch_mqa_flash_dense32_xe2_f16(sycl::queue & q,
                         for (int k = 0; k < 16; ++k) {
                             const int gid = vn0 + k;
                             if (gid < max_n_vis) {
-                                v_tile.template select<16, 1>(k * 16) =
-                                    es::block_load<sycl::half, 16>(v_half + (size_t) gid * 256u + (size_t) v_d_off);
+                                if constexpr (Mode == 2) {
+                                    v_tile.template select<16, 1>(k * 16) =
+                                        load_q8_half16(v_cache + (size_t) gid * 272u, wi_d, wi_mo);
+                                } else {
+                                    v_tile.template select<16, 1>(k * 16) =
+                                        es::block_load<sycl::half, 16>(v_half + (size_t) gid * 256u + (size_t) v_d_off);
+                                }
                             }
                         }
                         es::slm_block_store<sycl::half, 256>(
@@ -437,22 +506,24 @@ static void launch_mqa_flash_dense32_xe2_f16(sycl::queue & q,
     });
 }
 
-void launch_mqa_flash_prefill_256_xe2_f16(sycl::queue & q,
-                                          const float * q_in,
-                                          const uint8_t * k_cache, const uint8_t * v_cache,
-                                          const int32_t * sel, float * out,
-                                          int H, int T, int topk, float attn_scale, int n_vis_base) {
+template <int Mode>
+static void launch_mqa_flash_prefill_256_xe2_impl(sycl::queue & q,
+                                                  const float * q_in,
+                                                  const uint8_t * k_cache, const uint8_t * v_cache,
+                                                  const int32_t * sel, float * out,
+                                                  int H, int T, int topk, float attn_scale, int n_vis_base,
+                                                  const uint8_t * k_ram, const uint8_t * v_ram,
+                                                  int64_t kv_res, int64_t ring_lo) {
     if (T <= 0 || H <= 0 || H > 16) return;
     static const bool use_dense32 = []() {
         const char * e = std::getenv("MAYA_NC_MQA_DENSE32");
         return !(e && e[0] == '0');
     }();
-    if (sel == nullptr && use_dense32 && T * H >= 32) {
-        launch_mqa_flash_dense32_xe2_f16(q, q_in, k_cache, v_cache, out, H, T, attn_scale, n_vis_base);
+    if (sel == nullptr && kv_res == 0 && use_dense32 && T * H >= 32) {
+        launch_mqa_flash_dense32_xe2_impl<Mode>(q, q_in, k_cache, v_cache, out, H, T, attn_scale, n_vis_base);
         return;
     }
-    const sycl::half * k_half = reinterpret_cast<const sycl::half *>(k_cache);
-    const sycl::half * v_half = reinterpret_cast<const sycl::half *>(v_cache);
+    constexpr size_t kRowBytes = (Mode == 2) ? 272u : 512u;
 
     q.submit([&](sycl::handler & h) {
         h.parallel_for(
@@ -534,8 +605,13 @@ void launch_mqa_flash_prefill_256_xe2_f16(sycl::queue & q,
                         for (int r = 0; r < 16; ++r) {
                             const int gid = k_ids[r];
                             if (gid >= 0) {
-                                k_nk.template select<16, 1>(r * 16) =
-                                    es::block_load<sycl::half, 16>(k_half + (size_t) gid * 256u + (size_t) k_off);
+                                const uint8_t * row_p = resolve_kv_row(k_cache, k_ram, kv_res, ring_lo, gid, kRowBytes);
+                                if constexpr (Mode == 2) {
+                                    k_nk.template select<16, 1>(r * 16) = load_q8_half16(row_p, blk, kt_sub);
+                                } else {
+                                    k_nk.template select<16, 1>(r * 16) =
+                                        es::block_load<sycl::half, 16>(reinterpret_cast<const sycl::half *>(row_p) + (size_t) k_off);
+                                }
                             }
                         }
                         es::simd<sycl::half, 256> k_vnni = pack_bt_vnni2_16x16(k_nk);
@@ -620,8 +696,13 @@ void launch_mqa_flash_prefill_256_xe2_f16(sycl::queue & q,
                         for (int k = 0; k < 16; ++k) {
                             const int gid = v_ids[k];
                             if (gid >= 0) {
-                                es::simd<sycl::half, 32> vv = es::block_load<sycl::half, 32>(
-                                    v_half + (size_t) gid * 256u + (size_t) d_off);
+                                const uint8_t * row_p = resolve_kv_row(v_cache, v_ram, kv_res, ring_lo, gid, kRowBytes);
+                                es::simd<sycl::half, 32> vv;
+                                if constexpr (Mode == 2) {
+                                    vv = load_q8_blk32_as_half(row_p, lid);
+                                } else {
+                                    vv = es::block_load<sycl::half, 32>(reinterpret_cast<const sycl::half *>(row_p) + (size_t) d_off);
+                                }
                                 v_lo.template select<16, 1>(k * 16) = vv.template select<16, 1>(0);
                                 v_hi.template select<16, 1>(k * 16) = vv.template select<16, 1>(16);
                             }
@@ -655,6 +736,28 @@ void launch_mqa_flash_prefill_256_xe2_f16(sycl::queue & q,
                 }
             });
     });
+}
+
+void launch_mqa_flash_prefill_256_xe2_f16(sycl::queue & q,
+                                          const float * q_in,
+                                          const uint8_t * k_cache, const uint8_t * v_cache,
+                                          const int32_t * sel, float * out,
+                                          int H, int T, int topk, float attn_scale, int n_vis_base,
+                                          const uint8_t * k_ram, const uint8_t * v_ram,
+                                          int64_t kv_res, int64_t ring_lo) {
+    launch_mqa_flash_prefill_256_xe2_impl<1>(q, q_in, k_cache, v_cache, sel, out, H, T, topk, attn_scale, n_vis_base,
+                                             k_ram, v_ram, kv_res, ring_lo);
+}
+
+void launch_mqa_flash_prefill_256_xe2_q8(sycl::queue & q,
+                                         const float * q_in,
+                                         const uint8_t * k_cache, const uint8_t * v_cache,
+                                         const int32_t * sel, float * out,
+                                         int H, int T, int topk, float attn_scale, int n_vis_base,
+                                         const uint8_t * k_ram, const uint8_t * v_ram,
+                                         int64_t kv_res, int64_t ring_lo) {
+    launch_mqa_flash_prefill_256_xe2_impl<2>(q, q_in, k_cache, v_cache, sel, out, H, T, topk, attn_scale, n_vis_base,
+                                             k_ram, v_ram, kv_res, ring_lo);
 }
 
 }  // namespace nc_sycl_mqa

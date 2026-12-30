@@ -23902,14 +23902,9 @@ class cuda_backend final : public backend {
                 dev_avail[di_idx] = (free_eff > need) ? (free_eff - need) : 0;
             }
         }
-#if defined(MAYA_USE_SYCL)
-        const uint64_t idx_budget_lo  = 16ull << 20;
-        const uint64_t idx_budget_mid = 16ull << 20;
-        const uint64_t idx_budget_hi  = 16ull << 20;
-#else
-        // Size scores_idx adaptively from context & VRAM so idx_batch_cap stays >= 16 (WMMA tile) up to 1M:
+        // Size scores_idx adaptively from context & VRAM so idx_batch_cap stays >= 16 (and 32 when VRAM allows) up to 1M:
         // prefer 32 rows (capped at 128 MiB: 64 MiB @ 512K, 128 MiB @ 1M), else 16 rows (32 MiB @ 512K, 64 MiB @ 1M),
-        // else 32 MiB fallback on tight-VRAM devices. At <= 256K all three stay at 32 MiB (unchanged).
+        // else 32 MiB (or 16 MiB on tight-VRAM SYCL devices). At <= 256K all stay at 32 MiB (unchanged).
         const uint64_t idx_budget_lo  = 32ull << 20;
         const uint64_t idx_budget_mid = (n_ctx_ > 262144)
             ? std::min<uint64_t>(128ull << 20, std::max<uint64_t>(idx_budget_lo, 16ull * idx_score_row_b))
@@ -23917,7 +23912,6 @@ class cuda_backend final : public backend {
         const uint64_t idx_budget_hi  = (n_ctx_ > 262144)
             ? std::min<uint64_t>(128ull << 20, std::max<uint64_t>(idx_budget_mid, 32ull * idx_score_row_b))
             : idx_budget_lo;
-#endif
         auto all_devs_fit = [&](int bm, uint64_t score_budget) -> bool {
             for (size_t di_idx = 0; di_idx < devs_.size(); ++di_idx) {
                 if (ws_bytes_for_dev(di_idx, bm, score_budget) > dev_avail[di_idx]) { return false; }
@@ -36019,7 +36013,7 @@ class cuda_backend final : public backend {
 #elif defined(MAYA_USE_HIP) && defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
                 const bool wmma_idx_ok = w.has_wmma && fast_idx && Ih_ == 4u && idx_mode == 1;
 #elif defined(MAYA_USE_SYCL)
-                const bool wmma_idx_ok = fast_idx && Ih_ == 4u && idx_mode == 1;
+                const bool wmma_idx_ok = fast_idx && Ih_ == 4u && (idx_mode == 1 || idx_mode == 2);
 #else
                 const bool wmma_idx_ok = false;
 #endif
@@ -36074,11 +36068,17 @@ class cuda_backend final : public backend {
                         NCCK(cudaGetLastError());
                     } else
 #elif defined(MAYA_USE_SYCL)
-                    if (!use_d_pos0 && tb >= 8 && Ih_ == 4u && idx_mode == 1) {
+                    if (!use_d_pos0 && tb >= 8 && Ih_ == 4u && (idx_mode == 1 || idx_mode == 2)) {
                         sycl::queue & sq = ::maya::sycl_compat::queue_of(st);
-                        nc_sycl_mqa::launch_indexer_scores_xe2_f16(
-                            sq, w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                            kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                        if (idx_mode == 1) {
+                            nc_sycl_mqa::launch_indexer_scores_xe2_f16(
+                                sq, w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
+                                kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                        } else {
+                            nc_sycl_mqa::launch_indexer_scores_xe2_q8(
+                                sq, w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
+                                kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                        }
                     } else
 #endif
                     if (tb == 1 && Ih_ == 4u) {
@@ -36177,14 +36177,24 @@ class cuda_backend final : public backend {
                     NCCK(cudaGetLastError());
                 } else
 #elif defined(MAYA_USE_SYCL)
-                const bool kv_in_vram = (!kv.stream || pos0 + (int64_t) T <= kv.res);
-                if (!use_d_pos0 && T > kVerifyWindow && mode == 1 && H_loc >= 1 && H_loc <= 16 &&
-                    tb >= 8 && kv_in_vram) {
+                if (!use_d_pos0 && T > kVerifyWindow && (mode == 1 || mode == 2) && H_loc >= 1 && H_loc <= 16 &&
+                    tb >= 8) {
                     sycl::queue & sq = ::maya::sycl_compat::queue_of(st);
-                    nc_sycl_mqa::launch_mqa_flash_prefill_256_xe2_f16(
-                        sq, w.qkv + (size_t) t0 * (size_t) qdim_loc, kv.k, kv.v,
-                        sel_d, w.attn_out + (size_t) t0 * (size_t) adim_loc,
-                        H_loc, tb, (int) topk_, attn_scale_, (int) (pos0 + t0 + 1));
+                    const int64_t ring_lo = (kv.stream && kv_res > 0)
+                                                ? std::max<int64_t>(0, pos0 + (int64_t) T - kv_res) : 0;
+                    if (mode == 1) {
+                        nc_sycl_mqa::launch_mqa_flash_prefill_256_xe2_f16(
+                            sq, w.qkv + (size_t) t0 * (size_t) qdim_loc, kv.k, kv.v,
+                            sel_d, w.attn_out + (size_t) t0 * (size_t) adim_loc,
+                            H_loc, tb, (int) topk_, attn_scale_, (int) (pos0 + t0 + 1),
+                            k_ram, v_ram, kv_res, ring_lo);
+                    } else {
+                        nc_sycl_mqa::launch_mqa_flash_prefill_256_xe2_q8(
+                            sq, w.qkv + (size_t) t0 * (size_t) qdim_loc, kv.k, kv.v,
+                            sel_d, w.attn_out + (size_t) t0 * (size_t) adim_loc,
+                            H_loc, tb, (int) topk_, attn_scale_, (int) (pos0 + t0 + 1),
+                            k_ram, v_ram, kv_res, ring_lo);
+                    }
                 } else
 #endif
                 if (tb >= 16) {
