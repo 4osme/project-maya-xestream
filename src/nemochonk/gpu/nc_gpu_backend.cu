@@ -39058,7 +39058,9 @@ class cuda_backend final : public backend {
         static const int fast_ar_env = env_flag("MAYA_NC_SYCL_FAST_AR");
         static const int spin_ar_env = env_flag("MAYA_NC_SYCL_AR_SPIN");
         const int n4_tot = (MODE == 2) ? (n1_f4 + n2_f4) : n1_f4;
-        if (fast_ar_env != 0 && n4_tot > 0 && n4_tot <= 8192) {
+        // Default OFF on SYCL: direct cross-context USM host memcpy without H2D sync
+        // caused silent AllReduce corruption (-1.5..3.1 pt) and intermittent NaN on TP=2.
+        if (fast_ar_env == 1 && n4_tot > 0 && n4_tot <= 8192) {
             const size_t n1_b = (size_t) n1_f4 * 16u;
             const size_t n2_b = (MODE == 2) ? (size_t) n2_f4 * 16u : 0u;
             const int n_floats = n4_tot * 4;
