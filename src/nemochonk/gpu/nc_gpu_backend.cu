@@ -28885,7 +28885,7 @@ class cuda_backend final : public backend {
             }
             margin_dev[di] = (kv_grow_margin_mb_ > 0)
                                  ? ((uint64_t) kv_grow_margin_mb_ << 20)
-                                 : (di == 0 ? (768ull << 20) : (512ull << 20));
+                                 : (di == 0 ? (256ull << 20) : (160ull << 20));
         }
 
         const uint64_t old_kv_vram_1 = kv_buf_bytes_for(s.kv_stream ? s.kv_res : s.kv_cap, D_) +
@@ -28923,17 +28923,37 @@ class cuda_backend final : public backend {
             target_idx_host = false;
         } else {
             target_stream = true;
-            const int64_t pref_ring = s.kv_stream ? s.kv_res : std::min<int64_t>(new_cap, kv_grow_ring_);
-            const int64_t safe_ring = s.kv_stream ? s.kv_res : std::min<int64_t>(pref_ring, std::max<int64_t>(4096, s.kv_cap));
-            if (!s.kv_idx_host && fits_plan(true, pref_ring, false)) {
-                target_res      = pref_ring;
-                target_idx_host = false;
-            } else if (!s.kv_idx_host && safe_ring < pref_ring && fits_plan(true, safe_ring, false)) {
-                target_res      = safe_ring;
+            // Keep the largest VRAM ring that fits (instead of dropping all the way to 32K)
+            // so overflow beyond pure-VRAM capacity retains maximum hit rate in VRAM + idx=vram.
+            auto pick_ring = [&](bool plan_idx_host, int64_t & out_ring) -> bool {
+                if (s.kv_stream && s.kv_res > 0 && fits_plan(true, s.kv_res, plan_idx_host)) {
+                    out_ring = s.kv_res;
+                    return true;
+                }
+                const int64_t hi_ring = std::min<int64_t>(
+                    new_cap, std::max<int64_t>(kv_grow_ring_, s.kv_stream ? s.kv_res : s.kv_cap));
+                const int64_t step = std::max<int64_t>(16384, chunk);
+                for (int64_t r = (hi_ring / step) * step; r >= 16384; r -= step) {
+                    if (fits_plan(true, r, plan_idx_host)) {
+                        out_ring = r;
+                        return true;
+                    }
+                }
+                for (int64_t r : {8192ll, 4096ll}) {
+                    if (r <= new_cap && fits_plan(true, r, plan_idx_host)) {
+                        out_ring = r;
+                        return true;
+                    }
+                }
+                return false;
+            };
+            int64_t chosen_ring = 0;
+            if (!s.kv_idx_host && pick_ring(false, chosen_ring)) {
+                target_res      = chosen_ring;
                 target_idx_host = false;
             } else {
                 target_idx_host = true;
-                target_res      = fits_plan(true, pref_ring, true) ? pref_ring : safe_ring;
+                target_res      = pick_ring(true, chosen_ring) ? chosen_ring : 4096;
             }
         }
 
