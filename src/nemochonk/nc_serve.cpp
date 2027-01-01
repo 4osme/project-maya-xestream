@@ -2459,9 +2459,10 @@ struct serve_session::impl {
         }
         const int64_t chunk = std::min<int64_t>(std::max<int64_t>(1, opt.prefill_chunk),
                                                 std::min(total - s.off, pc->at + pc->n - off));
+        const bool is_final = (s.off + chunk >= total);
         append_options ao;
-        ao.logits     = logits_mode::last;
-        ao.logits_out = &s.logits;
+        ao.logits     = is_final ? logits_mode::last : logits_mode::none;
+        ao.logits_out = is_final ? &s.logits : nullptr;
         ao.chunk      = chunk;
         ao.cvec       = s.cvec_on;
         ao.ablate     = s.ablate_on;

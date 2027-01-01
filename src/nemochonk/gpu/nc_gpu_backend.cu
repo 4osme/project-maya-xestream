@@ -42009,7 +42009,7 @@ class cuda_backend final : public backend {
 
     bool can_pipe_prefill_2dev(int64_t T_total, bool save_vw, bool do_ablate, logits_mode lmode) const {
         static const bool pipe_en = (env_flag("MAYA_NC_PIPE_PREFILL") != 0);
-        if (!pipe_en || tp_ || devs_.size() != 2 || mixed_helper_ || use_vram_stage_ || cpu_moe_) { return false; }
+        if (!pipe_en || tp_ || devs_.size() != 2 || mixed_helper_ || any_ram_ || any_ssd_ || cpu_moe_) { return false; }
         if (save_vw || do_ablate || lmode == logits_mode::all) { return false; }
         if (h_streams_ == nullptr || h_pipe_mid2_ == nullptr || h_pipe_out_ == nullptr || batch_max_ < 1024 || T_total < 1024) { return false; }
         if (devs_[0].stream == nullptr || devs_[1].stream == nullptr) { return false; }
