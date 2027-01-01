@@ -2238,10 +2238,7 @@ void launch_exl3_moe_down_grouped(sycl::queue & q, uint32_t type,
                                   const int32_t * tile_u_d, const int32_t * tile_c0_d,
                                   const int32_t * n_tiles_d, int max_tiles) {
     if (n_pairs > 0 && n_pairs <= 128 && max_u > 0) {
-        static const bool use_sm_preq_dn = []() {
-            const char * e = std::getenv("MAYA_NC_EXL3_SMALL_PREQ");
-            return !(e && e[0] == '0');
-        }();
+        static const bool use_sm_preq_dn = maya::platform::env_bool("MAYA_EXL3_SMALL_PREQ", true, "MAYA_NC_EXL3_SMALL_PREQ");
         const int n_blk_s = n_in >> 7;
         const size_t xq_b = ((static_cast<size_t>(n_pairs) * static_cast<size_t>(n_in) + 255u) & ~size_t(255u));
         const size_t xs_b = static_cast<size_t>(n_blk_s) * static_cast<size_t>(n_pairs) * sizeof(float);
@@ -2274,10 +2271,7 @@ void launch_exl3_moe_down_grouped(sycl::queue & q, uint32_t type,
         auto * xq_d = reinterpret_cast<int32_t *>(scratch_d);
         auto * xs_d = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(scratch_d) + xq_bytes);
         launch_exl3_prequant_impl<false>(q, su, n_in, 1, uniq_eids_d, exp_off_d, sorted_pairs_d, n_uniq_d, max_u, n_pairs, xup_d, xq_d, xs_d);
-        static const bool use_tiled_dn = []() {
-            const char * e = std::getenv("MAYA_NC_EXL3_TILED");
-            return !(e && e[0] == '0');
-        }();
+        static const bool use_tiled_dn = maya::platform::env_bool("MAYA_EXL3_TILED", true, "MAYA_NC_EXL3_TILED", "DS4_EXL3_TILED");
         if (use_tiled_dn && tile_u_d != nullptr && tile_c0_d != nullptr && n_tiles_d != nullptr && max_tiles > 0) {
             switch (type) {
                 case nc::T_EXL3_K3: launch_exl3_moe_grouped_preq_tiled_impl<3, false>(q, W, table, expert_stride, svh, n_in, n_out, uniq_eids_d, exp_off_d, sorted_pairs_d, tile_u_d, tile_c0_d, n_tiles_d, max_tiles, n_pairs, wts_d, xq_d, xs_d, slot_out_d); return;

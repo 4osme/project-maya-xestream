@@ -585,10 +585,34 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
         size_t free_b = 0, total_b = 0;
         const cudaError_t me = cudaMemGetInfo(&free_b, &total_b);
         if (me == cudaSuccess && total_b > 0 && free_b < need_bytes + headroom) {
-            (void) cudaGetLastError();
-            err = "insufficient free VRAM (" + std::to_string(free_b >> 20) + " MiB free, need " +
-                  std::to_string((need_bytes + headroom + ((size_t) 1u << 20) - 1u) >> 20) + " MiB)";
-            return false;
+            // If primary GPU (e.g. GPU 0 holding long KV cache) is tight, spill Vision encoding
+            // to another GPU with enough free VRAM instead of falling back to slow CPU encoding.
+            int ndev = 0;
+            int best_dev = -1;
+            size_t best_free = 0;
+            if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 1) {
+                for (int di = 0; di < ndev; ++di) {
+                    if (di == gpu_device) { continue; }
+                    if (cudaSetDevice(di) != cudaSuccess) { (void) cudaGetLastError(); continue; }
+                    size_t fr = 0, tot = 0;
+                    if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && tot > 0 &&
+                        fr >= need_bytes + headroom && fr > best_free) {
+                        best_free = fr;
+                        best_dev  = di;
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+            }
+            if (best_dev >= 0 && cudaSetDevice(best_dev) == cudaSuccess) {
+                gpu_device = best_dev;
+            } else {
+                (void) cudaSetDevice(gpu_device);
+                (void) cudaGetLastError();
+                err = "insufficient free VRAM (" + std::to_string(free_b >> 20) + " MiB free, need " +
+                      std::to_string((need_bytes + headroom + ((size_t) 1u << 20) - 1u) >> 20) + " MiB)";
+                return false;
+            }
         }
         if (me != cudaSuccess) {
             (void) cudaGetLastError();
