@@ -402,6 +402,17 @@ inline bool gemm_mkl(sycl::queue& q, bool at, size_t M, size_t N, size_t K, floa
                 for (size_t i = 0; i < batch; ++i)
                     blas::gemm(q, ta, tb, m, n, k, alpha, a + i * a_stride, lda, b + i * b_stride, ldb, beta,
                                C + i * c_stride, ldc);
+        } else if (type == CUDA_R_16BF) {
+            const oneapi::mkl::bfloat16* a = (const oneapi::mkl::bfloat16*) A;
+            const oneapi::mkl::bfloat16* b = (const oneapi::mkl::bfloat16*) B;
+            if (batch == 1) blas::gemm(q, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, C, ldc);
+            else if (apart)
+                blas::gemm_batch(q, ta, tb, m, n, k, alpha, a, lda, (std::int64_t) a_stride, b, ldb,
+                                 (std::int64_t) b_stride, beta, C, ldc, (std::int64_t) c_stride, (std::int64_t) batch);
+            else
+                for (size_t i = 0; i < batch; ++i)
+                    blas::gemm(q, ta, tb, m, n, k, alpha, a + i * a_stride, lda, b + i * b_stride, ldb, beta,
+                               C + i * c_stride, ldc);
         } else if (type == CUDA_R_32F) {
             const float* a = (const float*) A;
             const float* b = (const float*) B;
@@ -676,7 +687,7 @@ inline cublasStatus_t gemm(cublasHandle_t h, cublasOperation_t ta, cublasOperati
     const bool patches = a_type == b_type && K >= 4 &&
                          (forms >= 2 ? is16 || a_type == CUDA_R_32F : forms == 1 && at && is16);
 #if defined(MAYA_SYCL_ONEMKL) || defined(MAYA_SYCL_ONEMKL_SHIM)
-    if (forms == 8 && a_type == b_type && (a_type == CUDA_R_16F || a_type == CUDA_R_32F) && K > 0 &&
+    if (forms == 8 && a_type == b_type && (a_type == CUDA_R_16F || a_type == CUDA_R_16BF || a_type == CUDA_R_32F) && K > 0 &&
         gemm_mkl(q, at, M, N, K, alpha, A, a_type, la, (size_t) a_stride, B, lb, (size_t) b_stride, beta, C, lc,
                  (size_t) c_stride, (size_t) batch)) {
         if (prof().mode) blas_prof("gemm, oneMKL", q, t0, at, m, n, k, batch, a_type, b_type);

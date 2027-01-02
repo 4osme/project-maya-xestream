@@ -11,7 +11,16 @@ namespace es = sycl::ext::intel::esimd;
 using es::simd;
 
 static constexpr int    kGdpWyCT        = 16;
-static constexpr size_t kGdpWyBlkFloats = 18240u;
+// Compact Xe2 WY block layout (42,624 B = 10,656 floats vs 18,240 floats):
+// Khat/Qhat/Wk/Wq stored directly as FP16 (wy_state only consumes them as FP16), cutting VRAM traffic by 41.6%.
+static constexpr size_t kGdpWyBlkBytesXe2 = 42624u;
+static constexpr size_t kGdpWyKhatOff     = 0u;      // 48 * 128 half  = 12,288 B
+static constexpr size_t kGdpWyQhatOff     = 12288u;  // 16 * 128 half  =  4,096 B
+static constexpr size_t kGdpWyWkOff       = 16384u;  // 48 * 128 half  = 12,288 B
+static constexpr size_t kGdpWyWqOff       = 28672u;  // 16 *  48 half  =  1,536 B
+static constexpr size_t kGdpWyUvOff       = 30208u;  // 48 *  64 float = 12,288 B
+static constexpr size_t kGdpWyEgOff       = 42496u;  // 16       float =     64 B
+static constexpr size_t kGdpWyDcOff       = 42560u;  // 16       float =     64 B
 
 static SYCL_ESIMD_FUNCTION inline simd<sycl::half, 256> pack_b_vnni2_16x16(simd<sycl::half, 256> src) {
     simd<sycl::half, 256> dst;
@@ -90,14 +99,14 @@ void launch_gdp_wy_mat_xe2_f16(
         const int v_off = d + 3 * d;
         const int ch    = v_off + 3 * dv;
 
-        float *blk    = wy_base + ((size_t)c * (size_t)G + (size_t)head) * kGdpWyBlkFloats;
-        float *Khat_g = blk;
-        float *Qhat_g = Khat_g + 48 * 128;
-        float *Wk_g   = Qhat_g + 16 * 128;
-        float *Uv_g   = Wk_g + 48 * 128;
-        float *Wq_g   = Uv_g + 48 * 64;
-        float *eG_g   = Wq_g + 16 * 48;
-        float *dC_g   = eG_g + 16;
+        uint8_t *blk_b     = reinterpret_cast<uint8_t *>(wy_base) + ((size_t)c * (size_t)G + (size_t)head) * kGdpWyBlkBytesXe2;
+        sycl::half *Khat_h = reinterpret_cast<sycl::half *>(blk_b + kGdpWyKhatOff);
+        sycl::half *Qhat_h = reinterpret_cast<sycl::half *>(blk_b + kGdpWyQhatOff);
+        sycl::half *Wk_h   = reinterpret_cast<sycl::half *>(blk_b + kGdpWyWkOff);
+        sycl::half *Wq_h   = reinterpret_cast<sycl::half *>(blk_b + kGdpWyWqOff);
+        float *Uv_g        = reinterpret_cast<float *>(blk_b + kGdpWyUvOff);
+        float *eG_g        = reinterpret_cast<float *>(blk_b + kGdpWyEgOff);
+        float *dC_g        = reinterpret_cast<float *>(blk_b + kGdpWyDcOff);
 
         // Phase 0: Normalize 48 K rows + 16 Q rows (each WI handles 3 K + 1 Q)
         const float inv_sqrt_k = 1.0f / std::sqrt(128.0f);
@@ -117,14 +126,18 @@ void launch_gdp_wy_mat_xe2_f16(
                 float inv = 1.0f / std::sqrt(ks + 1e-6f);
                 v0 *= inv; v1 *= inv; v2 *= inv; v3 *= inv;
             }
-            es::block_store<float, 32>(Khat_g + (size_t)r * 128 + 0, v0);
-            es::block_store<float, 32>(Khat_g + (size_t)r * 128 + 32, v1);
-            es::block_store<float, 32>(Khat_g + (size_t)r * 128 + 64, v2);
-            es::block_store<float, 32>(Khat_g + (size_t)r * 128 + 96, v3);
-            es::slm_block_store<sycl::half, 32>(KQ_OFF + (uint32_t)(r * 128 + 0) * 2u, es::convert<sycl::half>(v0));
-            es::slm_block_store<sycl::half, 32>(KQ_OFF + (uint32_t)(r * 128 + 32) * 2u, es::convert<sycl::half>(v1));
-            es::slm_block_store<sycl::half, 32>(KQ_OFF + (uint32_t)(r * 128 + 64) * 2u, es::convert<sycl::half>(v2));
-            es::slm_block_store<sycl::half, 32>(KQ_OFF + (uint32_t)(r * 128 + 96) * 2u, es::convert<sycl::half>(v3));
+            simd<sycl::half, 32> h0 = es::convert<sycl::half>(v0);
+            simd<sycl::half, 32> h1 = es::convert<sycl::half>(v1);
+            simd<sycl::half, 32> h2 = es::convert<sycl::half>(v2);
+            simd<sycl::half, 32> h3 = es::convert<sycl::half>(v3);
+            es::block_store<sycl::half, 32>(Khat_h + (size_t)r * 128 + 0, h0);
+            es::block_store<sycl::half, 32>(Khat_h + (size_t)r * 128 + 32, h1);
+            es::block_store<sycl::half, 32>(Khat_h + (size_t)r * 128 + 64, h2);
+            es::block_store<sycl::half, 32>(Khat_h + (size_t)r * 128 + 96, h3);
+            es::slm_block_store<sycl::half, 32>(KQ_OFF + (uint32_t)(r * 128 + 0) * 2u, h0);
+            es::slm_block_store<sycl::half, 32>(KQ_OFF + (uint32_t)(r * 128 + 32) * 2u, h1);
+            es::slm_block_store<sycl::half, 32>(KQ_OFF + (uint32_t)(r * 128 + 64) * 2u, h2);
+            es::slm_block_store<sycl::half, 32>(KQ_OFF + (uint32_t)(r * 128 + 96) * 2u, h3);
         }
         {
             const int tau = lid;
@@ -139,14 +152,18 @@ void launch_gdp_wy_mat_xe2_f16(
                 float inv = (1.0f / std::sqrt(qs + 1e-6f)) * inv_sqrt_k;
                 v0 *= inv; v1 *= inv; v2 *= inv; v3 *= inv;
             }
-            es::block_store<float, 32>(Qhat_g + (size_t)tau * 128 + 0, v0);
-            es::block_store<float, 32>(Qhat_g + (size_t)tau * 128 + 32, v1);
-            es::block_store<float, 32>(Qhat_g + (size_t)tau * 128 + 64, v2);
-            es::block_store<float, 32>(Qhat_g + (size_t)tau * 128 + 96, v3);
-            es::slm_block_store<sycl::half, 32>(KQ_OFF + (uint32_t)((48 + tau) * 128 + 0) * 2u, es::convert<sycl::half>(v0));
-            es::slm_block_store<sycl::half, 32>(KQ_OFF + (uint32_t)((48 + tau) * 128 + 32) * 2u, es::convert<sycl::half>(v1));
-            es::slm_block_store<sycl::half, 32>(KQ_OFF + (uint32_t)((48 + tau) * 128 + 64) * 2u, es::convert<sycl::half>(v2));
-            es::slm_block_store<sycl::half, 32>(KQ_OFF + (uint32_t)((48 + tau) * 128 + 96) * 2u, es::convert<sycl::half>(v3));
+            simd<sycl::half, 32> h0 = es::convert<sycl::half>(v0);
+            simd<sycl::half, 32> h1 = es::convert<sycl::half>(v1);
+            simd<sycl::half, 32> h2 = es::convert<sycl::half>(v2);
+            simd<sycl::half, 32> h3 = es::convert<sycl::half>(v3);
+            es::block_store<sycl::half, 32>(Qhat_h + (size_t)tau * 128 + 0, h0);
+            es::block_store<sycl::half, 32>(Qhat_h + (size_t)tau * 128 + 32, h1);
+            es::block_store<sycl::half, 32>(Qhat_h + (size_t)tau * 128 + 64, h2);
+            es::block_store<sycl::half, 32>(Qhat_h + (size_t)tau * 128 + 96, h3);
+            es::slm_block_store<sycl::half, 32>(KQ_OFF + (uint32_t)((48 + tau) * 128 + 0) * 2u, h0);
+            es::slm_block_store<sycl::half, 32>(KQ_OFF + (uint32_t)((48 + tau) * 128 + 32) * 2u, h1);
+            es::slm_block_store<sycl::half, 32>(KQ_OFF + (uint32_t)((48 + tau) * 128 + 64) * 2u, h2);
+            es::slm_block_store<sycl::half, 32>(KQ_OFF + (uint32_t)((48 + tau) * 128 + 96) * 2u, h3);
         }
 
         // gv[16] & bv[48]
@@ -267,7 +284,7 @@ void launch_gdp_wy_mat_xe2_f16(
                             }
                         }
                     }
-                    es::block_store<float, 16>(Wq_g + (size_t)tau * 48 + c0, out);
+                    es::block_store<sycl::half, 16>(Wq_h + (size_t)tau * 48 + c0, es::convert<sycl::half>(out));
                 }
             }
         };
@@ -441,9 +458,9 @@ void launch_gdp_wy_mat_xe2_f16(
             auto store_wk = [&](int mt, simd<float, 128> &acc) SYCL_ESIMD_FUNCTION {
                 #pragma unroll
                 for (int r = 0; r < 8; ++r) {
-                    es::block_store<float, 16>(
-                        Wk_g + (size_t)(mt * 8 + r) * 128 + n_tile * 16,
-                        acc.select<16, 1>(r * 16));
+                    es::block_store<sycl::half, 16>(
+                        Wk_h + (size_t)(mt * 8 + r) * 128 + n_tile * 16,
+                        es::convert<sycl::half>(simd<float, 16>(acc.select<16, 1>(r * 16))));
                 }
             };
             store_wk(m_base + 0, acc0);
@@ -628,14 +645,14 @@ void launch_gdp_wy_state_xe2_f16(
             const int Cc = (T - t0 < kGdpWyCT) ? (T - t0) : kGdpWyCT;
             const int Mc = 3 * Cc;
 
-            const float *blk    = wy_base + ((size_t)c * (size_t)G + (size_t)head) * kGdpWyBlkFloats;
-            const float *Khat_g = blk;
-            const float *Qhat_g = Khat_g + 48 * 128;
-            const float *Wk_g   = Qhat_g + 16 * 128;
-            const float *Uv_g   = Wk_g + 48 * 128;
-            const float *Wq_g   = Uv_g + 48 * 64;
-            const float *eG_g   = Wq_g + 16 * 48;
-            const float *dC_g   = eG_g + 16;
+            const uint8_t *blk_b     = reinterpret_cast<const uint8_t *>(wy_base) + ((size_t)c * (size_t)G + (size_t)head) * kGdpWyBlkBytesXe2;
+            const sycl::half *Khat_h = reinterpret_cast<const sycl::half *>(blk_b + kGdpWyKhatOff);
+            const sycl::half *Qhat_h = reinterpret_cast<const sycl::half *>(blk_b + kGdpWyQhatOff);
+            const sycl::half *Wk_h   = reinterpret_cast<const sycl::half *>(blk_b + kGdpWyWkOff);
+            const sycl::half *Wq_h   = reinterpret_cast<const sycl::half *>(blk_b + kGdpWyWqOff);
+            const float *Uv_g        = reinterpret_cast<const float *>(blk_b + kGdpWyUvOff);
+            const float *eG_g        = reinterpret_cast<const float *>(blk_b + kGdpWyEgOff);
+            const float *dC_g        = reinterpret_cast<const float *>(blk_b + kGdpWyDcOff);
 
             // Compute S scale from SC1_OFF (already populated by init or previous chunk's Step 2c)
             float gmax_s = es::hmax<float>(es::slm_block_load<float, 16>(SC1_OFF));
@@ -656,19 +673,15 @@ void launch_gdp_wy_state_xe2_f16(
                 es::slm_block_store<sycl::half, 256>(S_F16 + (uint32_t)(lid * 256) * 2u, pack_bt_vnni2_16x16(raw));
             }
 
-            // 2. Load [Wk; Qhat] -> A_F16 (clamp to FP16 range just in case; Wk/Qhat are ~O(1))
+            // 2. Load [Wk_h; Qhat_h] directly as FP16 -> A_F16 (zero FP32->FP16 conversion, 2x wider bursts)
             #pragma unroll
             for (int r4 = 0; r4 < 4; ++r4) {
                 const int r = lid + r4 * 16;
-                const float *src = (r < 48) ? (Wk_g + (size_t)r * 128) : (Qhat_g + (size_t)(r - 48) * 128);
-                simd<float, 32> v0 = es::block_load<float, 32>(src + 0);
-                simd<float, 32> v1 = es::block_load<float, 32>(src + 32);
-                simd<float, 32> v2 = es::block_load<float, 32>(src + 64);
-                simd<float, 32> v3 = es::block_load<float, 32>(src + 96);
-                es::slm_block_store<sycl::half, 32>(A_F16 + (uint32_t)(r * 128 + 0) * 2u, es::convert<sycl::half>(v0));
-                es::slm_block_store<sycl::half, 32>(A_F16 + (uint32_t)(r * 128 + 32) * 2u, es::convert<sycl::half>(v1));
-                es::slm_block_store<sycl::half, 32>(A_F16 + (uint32_t)(r * 128 + 64) * 2u, es::convert<sycl::half>(v2));
-                es::slm_block_store<sycl::half, 32>(A_F16 + (uint32_t)(r * 128 + 96) * 2u, es::convert<sycl::half>(v3));
+                const sycl::half *src = (r < 48) ? (Wk_h + (size_t)r * 128) : (Qhat_h + (size_t)(r - 48) * 128);
+                simd<sycl::half, 64> h0 = es::block_load<sycl::half, 64>(src + 0);
+                simd<sycl::half, 64> h1 = es::block_load<sycl::half, 64>(src + 64);
+                es::slm_block_store<sycl::half, 64>(A_F16 + (uint32_t)(r * 128 + 0) * 2u, h0);
+                es::slm_block_store<sycl::half, 64>(A_F16 + (uint32_t)(r * 128 + 64) * 2u, h1);
             }
             if (lid == 0) {
                 es::slm_block_store<float, 16>(EG_OFF, es::block_load<float, 16>(eG_g));
@@ -727,7 +740,8 @@ void launch_gdp_wy_state_xe2_f16(
             float u_scale = (gmax_u > 1e-6f) ? (gmax_u * (1.0f / 256.0f)) : 1.0f;
             float inv_u = 1.0f / u_scale;
 
-            // Convert U_f32 * inv_u -> U_f16 (3 rows x 32 floats per WI) and load Wq -> A_F16
+            // Convert U_f32 * inv_u -> U_f16 (3 rows x 32 floats per WI) and load Wq_h -> A_F16 + 12288 (disjoint from Khat_h [0..12287])
+            constexpr uint32_t WQ_SLM = A_F16 + 12288u;
             #pragma unroll
             for (int r3 = 0; r3 < 3; ++r3) {
                 const int gr = lid + r3 * 16;
@@ -735,16 +749,15 @@ void launch_gdp_wy_state_xe2_f16(
                 es::slm_block_store<sycl::half, 32>(U_F16 + (uint32_t)(gr * 32) * 2u, es::convert<sycl::half>(uv));
             }
             {
-                simd<float, 16> w0 = es::block_load<float, 16>(Wq_g + (size_t)lid * 48 + 0);
-                simd<float, 16> w1 = es::block_load<float, 16>(Wq_g + (size_t)lid * 48 + 16);
-                simd<float, 16> w2 = es::block_load<float, 16>(Wq_g + (size_t)lid * 48 + 32);
-                es::slm_block_store<sycl::half, 16>(A_F16 + (uint32_t)(lid * 48 + 0) * 2u, es::convert<sycl::half>(w0));
-                es::slm_block_store<sycl::half, 16>(A_F16 + (uint32_t)(lid * 48 + 16) * 2u, es::convert<sycl::half>(w1));
-                es::slm_block_store<sycl::half, 16>(A_F16 + (uint32_t)(lid * 48 + 32) * 2u, es::convert<sycl::half>(w2));
+                simd<sycl::half, 32> w01 = es::block_load<sycl::half, 32>(Wq_h + (size_t)lid * 48 + 0);
+                simd<sycl::half, 16> w2  = es::block_load<sycl::half, 16>(Wq_h + (size_t)lid * 48 + 32);
+                es::slm_block_store<sycl::half, 32>(WQ_SLM + (uint32_t)(lid * 48 + 0) * 2u, w01);
+                es::slm_block_store<sycl::half, 16>(WQ_SLM + (uint32_t)(lid * 48 + 32) * 2u, w2);
             }
             es::barrier();
 
-            // Step 2b: O[16, 32] = eG * Yq + Wq[16, 48] * U[48, 32]
+            // Step 2b (lid < 4): O[16, 32] = eG * Yq + Wq[16, 48] * U[48, 32]
+            // Overlapped with (lid >= 4): load Khat_h[48, 128] FP16 -> A_F16[0..12287] (12 WIs x 4 rows = 48 rows!)
             if (lid < 4) {
                 const int mt = lid >> 1;
                 const int vt = lid & 1;
@@ -755,7 +768,7 @@ void launch_gdp_wy_state_xe2_f16(
                     #pragma unroll
                     for (int r = 0; r < 8; ++r) {
                         A.select<16, 1>(r * 16) = es::slm_block_load<sycl::half, 16>(
-                            A_F16 + (uint32_t)((mt * 8 + r) * 48 + kb * 16) * 2u);
+                            WQ_SLM + (uint32_t)((mt * 8 + r) * 48 + kb * 16) * 2u);
                     }
                     simd<sycl::half, 256> B_raw;
                     #pragma unroll
@@ -778,36 +791,40 @@ void launch_gdp_wy_state_xe2_f16(
                             o_all + (size_t)(t0 + tau) * dv + head * Vh + v0 + vt * 16, oval);
                     }
                 }
+            } else {
+                const int k_wid = lid - 4;  // 0..11
+                #pragma unroll
+                for (int r4 = 0; r4 < 4; ++r4) {
+                    const int r = k_wid + r4 * 12;
+                    const sycl::half *kp = Khat_h + (size_t)r * 128;
+                    es::slm_block_store<sycl::half, 64>(A_F16 + (uint32_t)(r * 128 + 0) * 2u, es::block_load<sycl::half, 64>(kp + 0));
+                    es::slm_block_store<sycl::half, 64>(A_F16 + (uint32_t)(r * 128 + 64) * 2u, es::block_load<sycl::half, 64>(kp + 64));
+                }
             }
             es::barrier();
 
-            // Step 2c: S[32, 128] = eG[Cc-1] * S + (U^T * diag(dC))[32, 48] * Khat[48, 128]
-            // Use inv_u (since dC <= 1, U * dC * inv_u is safely in [-256, 256]!)
+            // Step 2c: Vectorized U^T * diag(dC) * inv_u via 16-lane slm_gather (6 SIMD gathers instead of 96 scalar loads!)
             {
                 simd<float, 16> dc_all = es::slm_block_load<float, 16>(DC_OFF);
+                simd<float, 16> dc0, dc1, dc2;
+                #pragma unroll
+                for (int s = 0; s < 16; ++s) {
+                    dc0[s] = (s + 0 < Mc)  ? ((float)dc_all[(s + 0) / 3]  * inv_u) : 0.0f;
+                    dc1[s] = (s + 16 < Mc) ? ((float)dc_all[(s + 16) / 3] * inv_u) : 0.0f;
+                    dc2[s] = (s + 32 < Mc) ? ((float)dc_all[(s + 32) / 3] * inv_u) : 0.0f;
+                }
+                const simd<uint32_t, 16> row_stride_offs(0u, 128u);  // 0, 128, 256, ..., 1920 bytes (32 floats/row)
                 #pragma unroll
                 for (int r2 = 0; r2 < 2; ++r2) {
                     const int lv = lid + r2 * 16;
-                    simd<sycl::half, 16> row0, row1, row2;
-                    #pragma unroll
-                    for (int s = 0; s < 16; ++s) {
-                        row0[s] = (s + 0 < Mc)  ? sycl::half(es::slm_scalar_load<float>(U_F32 + (uint32_t)((s + 0) * 32 + lv) * 4u)  * (float)dc_all[(s + 0) / 3]  * inv_u) : sycl::half(0.0f);
-                        row1[s] = (s + 16 < Mc) ? sycl::half(es::slm_scalar_load<float>(U_F32 + (uint32_t)((s + 16) * 32 + lv) * 4u) * (float)dc_all[(s + 16) / 3] * inv_u) : sycl::half(0.0f);
-                        row2[s] = (s + 32 < Mc) ? sycl::half(es::slm_scalar_load<float>(U_F32 + (uint32_t)((s + 32) * 32 + lv) * 4u) * (float)dc_all[(s + 32) / 3] * inv_u) : sycl::half(0.0f);
-                    }
-                    es::slm_block_store<sycl::half, 16>(U_F16 + (uint32_t)(lv * 48 + 0) * 2u, row0);
-                    es::slm_block_store<sycl::half, 16>(U_F16 + (uint32_t)(lv * 48 + 16) * 2u, row1);
-                    es::slm_block_store<sycl::half, 16>(U_F16 + (uint32_t)(lv * 48 + 32) * 2u, row2);
+                    const uint32_t col_off = U_F32 + (uint32_t)lv * 4u;
+                    simd<float, 16> u0 = es::slm_gather<float, 16>(row_stride_offs + col_off) * dc0;
+                    simd<float, 16> u1 = es::slm_gather<float, 16>(row_stride_offs + (col_off + 16u * 128u)) * dc1;
+                    simd<float, 16> u2 = es::slm_gather<float, 16>(row_stride_offs + (col_off + 32u * 128u)) * dc2;
+                    es::slm_block_store<sycl::half, 16>(U_F16 + (uint32_t)(lv * 48 + 0) * 2u, es::convert<sycl::half>(u0));
+                    es::slm_block_store<sycl::half, 16>(U_F16 + (uint32_t)(lv * 48 + 16) * 2u, es::convert<sycl::half>(u1));
+                    es::slm_block_store<sycl::half, 16>(U_F16 + (uint32_t)(lv * 48 + 32) * 2u, es::convert<sycl::half>(u2));
                 }
-            }
-            #pragma unroll
-            for (int r3 = 0; r3 < 3; ++r3) {
-                const int r = lid + r3 * 16;
-                const float *kp = Khat_g + (size_t)r * 128;
-                es::slm_block_store<sycl::half, 32>(A_F16 + (uint32_t)(r * 128 + 0) * 2u, es::convert<sycl::half>(es::block_load<float, 32>(kp + 0)));
-                es::slm_block_store<sycl::half, 32>(A_F16 + (uint32_t)(r * 128 + 32) * 2u, es::convert<sycl::half>(es::block_load<float, 32>(kp + 32)));
-                es::slm_block_store<sycl::half, 32>(A_F16 + (uint32_t)(r * 128 + 64) * 2u, es::convert<sycl::half>(es::block_load<float, 32>(kp + 64)));
-                es::slm_block_store<sycl::half, 32>(A_F16 + (uint32_t)(r * 128 + 96) * 2u, es::convert<sycl::half>(es::block_load<float, 32>(kp + 96)));
             }
             es::barrier();
 

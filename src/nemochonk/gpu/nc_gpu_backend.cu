@@ -803,7 +803,7 @@ __global__ void prep_x_f16_kernel(const float * __restrict__ x, int x_stride, __
     }
 }
 
-#if defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
 __device__ __forceinline__ uint16_t nc_f32_to_bf16_rn(float v) {
     uint32_t u = __float_as_uint(v);
     if ((u & 0x7fffffffu) > 0x7f800000u) { return 0x7fc0u; }
@@ -1834,6 +1834,104 @@ __global__ void dequant_q8_0_to_f16_kernel(const uint8_t * __restrict__ W, __hal
     dst[((size_t) r * (size_t) n_in) + (size_t) b * 32u + (size_t) lane] = __float2half_rn(v);
 }
 
+
+#if defined(MAYA_USE_SYCL)
+// Linear 1D packed Q8_0 -> BF16 dequantizer: 1 thread per full 32-element Q8_0 block
+// (100% active lanes across all matrix widths, zero integer division, 2x int4 loads + 4x uint4 coalesced stores).
+__global__ void dequant_q8_0_packed_to_bf16_kernel(const int4 * __restrict__ Wq, const __half * __restrict__ Wd,
+                                                   uint16_t * __restrict__ dst, int row0, int rows, int n_in) {
+    const size_t nb    = (size_t) (n_in >> 5);
+    const size_t total = (size_t) rows * nb;
+    const size_t idx   = (size_t) blockIdx.x * (size_t) blockDim.x + (size_t) threadIdx.x;
+    if (idx >= total) { return; }
+    const size_t gidx = (size_t) row0 * nb + idx;
+    const float d = __half2float(Wd[gidx]);
+    const int4 w0 = Wq[gidx * 2u + 0u];
+    const int4 w1 = Wq[gidx * 2u + 1u];
+    auto pack4 = [&](int32_t w) -> uint2 {
+        const uint32_t lo = (uint32_t) nc_f32_to_bf16_rn(d * (float) (int8_t) (w & 0xff)) |
+                            ((uint32_t) nc_f32_to_bf16_rn(d * (float) (int8_t) ((w >> 8) & 0xff)) << 16);
+        const uint32_t hi = (uint32_t) nc_f32_to_bf16_rn(d * (float) (int8_t) ((w >> 16) & 0xff)) |
+                            ((uint32_t) nc_f32_to_bf16_rn(d * (float) (int8_t) (w >> 24)) << 16);
+        return make_uint2(lo, hi);
+    };
+    const uint2 a0 = pack4(w0.x), a1 = pack4(w0.y), a2 = pack4(w0.z), a3 = pack4(w0.w);
+    const uint2 b0 = pack4(w1.x), b1 = pack4(w1.y), b2 = pack4(w1.z), b3 = pack4(w1.w);
+    uint4 * dp = reinterpret_cast<uint4 *>(dst) + idx * 4u;
+    dp[0] = make_uint4(a0.x, a0.y, a1.x, a1.y);
+    dp[1] = make_uint4(a2.x, a2.y, a3.x, a3.y);
+    dp[2] = make_uint4(b0.x, b0.y, b1.x, b1.y);
+    dp[3] = make_uint4(b2.x, b2.y, b3.x, b3.y);
+}
+
+__global__ void clamped_relu2_to_bf16_kernel(const float * __restrict__ src, uint16_t * __restrict__ dst_bf16,
+                                             int n4, float scale) {
+    const int i = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (i >= n4) { return; }
+    const float4 v = reinterpret_cast<const float4 *>(src)[i];
+    const float inv_s = 1.0f / scale;
+    auto act = [&](float x) -> uint16_t {
+        if (x <= 0.0f) { return 0u; }
+        const float t = scale * tanhf(x * inv_s);
+        return nc_f32_to_bf16_rn(t * t);
+    };
+    const uint32_t p0 = (uint32_t) act(v.x) | ((uint32_t) act(v.y) << 16);
+    const uint32_t p1 = (uint32_t) act(v.z) | ((uint32_t) act(v.w) << 16);
+    reinterpret_cast<uint2 *>(dst_bf16)[i] = make_uint2(p0, p1);
+}
+
+// Fused MoE down-slot reduction + RMSNorm -> BF16 (1 block per token, float4 coalesced loads across k slots).
+// Eliminates w.routed FP32 write+read, rmsnorm_kernel launch, and prep_x_bf16_kernel launch on every MoE layer.
+__global__ void moe_down_reduce_rmsnorm_bf16_kernel(const float * __restrict__ slot_out,
+                                                    const float * __restrict__ norm_w,
+                                                    uint16_t * __restrict__ out_bf16,
+                                                    int n_out, int k, float eps) {
+    extern __shared__ float sh_buf[];
+    __shared__ float red[8];
+    const int t   = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int n4  = n_out >> 2;
+    const float4 * base = reinterpret_cast<const float4 *>(slot_out + (size_t) t * (size_t) k * (size_t) n_out);
+    float4 * sh4 = reinterpret_cast<float4 *>(sh_buf);
+    float sum_sq = 0.0f;
+    for (int i = tid; i < n4; i += (int) blockDim.x) {
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int slot = 0; slot < k; ++slot) {
+            const float4 v = base[(size_t) slot * (size_t) n4 + (size_t) i];
+            acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+        }
+        sh4[i] = acc;
+        sum_sq += acc.x * acc.x + acc.y * acc.y + acc.z * acc.z + acc.w * acc.w;
+    }
+    const float sc = rsqrtf(nc_block_sum(sum_sq, red) / (float) n_out + eps);
+    const float4 * nw4 = reinterpret_cast<const float4 *>(norm_w);
+    uint2 * yb = reinterpret_cast<uint2 *>(out_bf16 + (size_t) t * (size_t) n_out);
+    for (int i = tid; i < n4; i += (int) blockDim.x) {
+        const float4 r = sh4[i], w = nw4[i];
+        const uint32_t p0 = (uint32_t) nc_f32_to_bf16_rn((r.x * sc) * w.x) |
+                            ((uint32_t) nc_f32_to_bf16_rn((r.y * sc) * w.y) << 16);
+        const uint32_t p1 = (uint32_t) nc_f32_to_bf16_rn((r.z * sc) * w.z) |
+                            ((uint32_t) nc_f32_to_bf16_rn((r.w * sc) * w.w) << 16);
+        yb[i] = make_uint2(p0, p1);
+    }
+}
+
+__global__ void dequant_q8_0_to_bf16_kernel(const uint8_t * __restrict__ W, uint16_t * __restrict__ dst,
+                                            int row0, int rows, int n_in) {
+    const int nb = n_in >> 5;
+    const size_t total = (size_t) rows * (size_t) n_in;
+    const size_t idx = (size_t) blockIdx.x * (size_t) blockDim.x + (size_t) threadIdx.x;
+    if (idx >= total) { return; }
+    const int r = (int) (idx / (size_t) n_in);
+    const int c = (int) (idx - (size_t) r * (size_t) n_in);
+    const int b = c >> 5;
+    const int j = c & 31;
+    const uint8_t * bp = W + ((size_t) (row0 + r) * (size_t) nb + (size_t) b) * 34u;
+    const float d = nc_load_f16(bp);
+    const int8_t q = reinterpret_cast<const int8_t *>(bp + 2)[j];
+    dst[idx] = nc_f32_to_bf16_rn(d * (float) q);
+}
+#endif
 
 __global__ void dequant_q8_0_packed_to_f16_kernel(const int4 * __restrict__ Wq, const __half * __restrict__ Wd,
                                                   __half * __restrict__ dst, int row0, int rows, int n_in) {
@@ -6028,7 +6126,7 @@ __global__ void rmsnorm_kernel(const float * x, const float * __restrict__ w, fl
     }
     const float tot = nc_block_sum(sum, red);
     const float scale = rsqrtf(tot / (float) n + eps);
-#if defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
     if (y_bf16 != nullptr) {
         uint16_t * yb = y_bf16 + (size_t) row * n;
         for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) {
@@ -6187,7 +6285,7 @@ __global__ void wide_read_rmsnorm_kernel(const float * __restrict__ streams, con
         const float scale = rsqrtf(nc_block_sum(sum, red) / (float) n_embd + eps);
         const float4 * n4w = reinterpret_cast<const float4 *>(norm);
         float4 * y4 = reinterpret_cast<float4 *>(yr);
-#if defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
         uint2 * yb2 = out_bf16 ? reinterpret_cast<uint2 *>(out_bf16 + (size_t) t * n_embd) : nullptr;
 #else
         (void) out_bf16;
@@ -6198,7 +6296,7 @@ __global__ void wide_read_rmsnorm_kernel(const float * __restrict__ streams, con
             const float4 o = make_float4((r.x * scale) * w.x, (r.y * scale) * w.y,
                                          (r.z * scale) * w.z, (r.w * scale) * w.w);
             y4[i] = o;
-#if defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
             if (yb2) {
                 const uint32_t a = (uint32_t) nc_f32_to_bf16_rn(o.x) | ((uint32_t) nc_f32_to_bf16_rn(o.y) << 16);
                 const uint32_t b = (uint32_t) nc_f32_to_bf16_rn(o.z) | ((uint32_t) nc_f32_to_bf16_rn(o.w) << 16);
@@ -6215,13 +6313,13 @@ __global__ void wide_read_rmsnorm_kernel(const float * __restrict__ streams, con
         sum += acc * acc;
     }
     const float scale = rsqrtf(nc_block_sum(sum, red) / (float) n_embd + eps);
-#if defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
     uint16_t * yb = out_bf16 ? (out_bf16 + (size_t) t * n_embd) : nullptr;
 #endif
     for (int i = tid; i < n_embd; i += (int) blockDim.x) {
         const float o = (sh_acc[i] * scale) * norm[i];
         yr[i] = o;
-#if defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
         if (yb) { yb[i] = nc_f32_to_bf16_rn(o); }
 #endif
     }
@@ -6283,7 +6381,7 @@ __global__ void wide_read_rmsnorm2_kernel(const float * __restrict__ streams,
     const float4 * w1_4 = reinterpret_cast<const float4 *>(norm1);
     float4 * y0_4 = reinterpret_cast<float4 *>(y0);
     float4 * y1_4 = reinterpret_cast<float4 *>(y1);
-#if defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
     uint2 * yb0 = out0_bf16 ? reinterpret_cast<uint2 *>(out0_bf16 + (size_t) t * n_embd) : nullptr;
     uint2 * yb1 = out1_bf16 ? reinterpret_cast<uint2 *>(out1_bf16 + (size_t) t * n_embd) : nullptr;
 #else
@@ -6297,7 +6395,7 @@ __global__ void wide_read_rmsnorm2_kernel(const float * __restrict__ streams,
         const float4 o1 = make_float4((r1.x * sc1) * w1.x, (r1.y * sc1) * w1.y, (r1.z * sc1) * w1.z, (r1.w * sc1) * w1.w);
         y0_4[i] = o0;
         y1_4[i] = o1;
-#if defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
         if (yb0) {
             const uint32_t p0 = (uint32_t) nc_f32_to_bf16_rn(o0.x) | ((uint32_t) nc_f32_to_bf16_rn(o0.y) << 16);
             const uint32_t p1 = (uint32_t) nc_f32_to_bf16_rn(o0.z) | ((uint32_t) nc_f32_to_bf16_rn(o0.w) << 16);
@@ -6359,7 +6457,7 @@ __global__ void wide_write_read_rmsnorm_kernel(float * __restrict__ streams, con
     const float scale = rsqrtf(nc_block_sum(sum, red) / (float) n_embd + eps);
     const float4 * nw4 = reinterpret_cast<const float4 *>(norm);
     float4 *       y4  = reinterpret_cast<float4 *>(out + (size_t) t * n_embd);
-#if defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
     uint2 * yb = out_bf16 ? reinterpret_cast<uint2 *>(out_bf16 + (size_t) t * n_embd) : nullptr;
 #else
     (void) out_bf16;
@@ -6369,7 +6467,7 @@ __global__ void wide_write_read_rmsnorm_kernel(float * __restrict__ streams, con
         const float4 o = make_float4((r.x * scale) * nw.x, (r.y * scale) * nw.y,
                                      (r.z * scale) * nw.z, (r.w * scale) * nw.w);
         y4[i] = o;
-#if defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
         if (yb) {
             const uint32_t p0 = (uint32_t) nc_f32_to_bf16_rn(o.x) | ((uint32_t) nc_f32_to_bf16_rn(o.y) << 16);
             const uint32_t p1 = (uint32_t) nc_f32_to_bf16_rn(o.z) | ((uint32_t) nc_f32_to_bf16_rn(o.w) << 16);
@@ -6484,7 +6582,7 @@ __global__ void gated_rmsnorm_fast64_kernel(const float * __restrict__ x, const 
     const float sc  = rsqrtf(sum * (1.0f / 64.0f) + eps);
     const float o0  = (v0 * sc) * wv.x;
     const float o1  = (v1 * sc) * wv.y;
-#if defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
     if (y_bf16 != nullptr) {
         reinterpret_cast<uint32_t *>(y_bf16 + base)[lane] =
             (uint32_t) nc_f32_to_bf16_rn(o0) | ((uint32_t) nc_f32_to_bf16_rn(o1) << 16);
@@ -30237,7 +30335,53 @@ class cuda_backend final : public backend {
             return;
         }
 #else
-        if (!reuse_q) { ws.x16_src = nullptr; }
+        if (!reuse_q) { ws.x16_src = nullptr; ws.x16_is_bf16 = false; }
+        static const int bf16_gemm_env = env_flag("MAYA_NC_SYCL_BF16_GEMM");
+        if (T > 8 && ws.blas && ws.w16 && ws.sycl_has_onemkl && bf16_gemm_env != 0 &&
+            (w.type == T_BF16 || (w.type == T_Q8_0 && (n_in % 32) == 0))) {
+            if (!reuse_q || !ws.x16_is_bf16 || ws.x16_src != x || ws.x16_T != T || ws.x16_n_in != n_in) {
+                prep_x_bf16_kernel<<<T, 256, 0, st>>>(x, x_stride, reinterpret_cast<uint16_t *>(ws.x16), n_in);
+                ws.x16_is_bf16 = true;
+                ws.x16_src = x;
+                ws.x16_T = T;
+                ws.x16_n_in = n_in;
+            }
+            if (cublasSetStream(ws.blas, st) != CUBLAS_STATUS_SUCCESS) {
+                throw error("cuda backend: cublasSetStream failed");
+            }
+            const float alpha = 1.0f, beta = 0.0f;
+            if (w.type == T_BF16) {
+                if (cublasGemmEx(ws.blas, CUBLAS_OP_T, CUBLAS_OP_N, n_out, T, n_in, &alpha,
+                                 w.d, CUDA_R_16BF, n_in, ws.x16, CUDA_R_16BF, n_in, &beta,
+                                 y, CUDA_R_32F, y_stride, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                    throw error("cuda backend: cublasGemmEx BF16 failed");
+                }
+            } else {
+                const int max_rows = (int) (ws.w16_cap / (size_t) n_in);
+                if (max_rows > 0) {
+                    for (int r0 = 0; r0 < n_out; r0 += max_rows) {
+                        const int chunk = std::min(max_rows, n_out - r0);
+                        if (w.q8_q != nullptr) {
+                            const size_t nblk = (size_t) chunk * (size_t) (n_in >> 5);
+                            dequant_q8_0_packed_to_bf16_kernel<<<grid_for((int) nblk, 256), 256, 0, st>>>(
+                                w.q8_q, w.q8_d, reinterpret_cast<uint16_t *>(ws.w16), r0, chunk, n_in);
+                        } else {
+                            const size_t elems = (size_t) chunk * (size_t) n_in;
+                            dequant_q8_0_to_bf16_kernel<<<grid_for((int) elems, 256), 256, 0, st>>>(
+                                w.d, reinterpret_cast<uint16_t *>(ws.w16), r0, chunk, n_in);
+                        }
+                        if (cublasGemmEx(ws.blas, CUBLAS_OP_T, CUBLAS_OP_N, chunk, T, n_in, &alpha,
+                                         ws.w16, CUDA_R_16BF, n_in, ws.x16, CUDA_R_16BF, n_in, &beta,
+                                         y + r0, CUDA_R_32F, y_stride, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                            throw error("cuda backend: cublasGemmEx BF16 failed");
+                        }
+                    }
+                }
+            }
+            apply_relu2(y, T);
+            NCCK(cudaGetLastError());
+            return;
+        }
         static const int q8_xmx_s8_env = env_flag("MAYA_NC_SYCL_Q8_XMX_S8");
         if (T > 8 && ws.sycl_xmx_ok && q8_xmx_s8_env == 1 &&
             w.type == T_Q8_0 && w.q8_q != nullptr && (n_in % 64) == 0 &&
@@ -30296,8 +30440,9 @@ class cuda_backend final : public backend {
              (iq_gpu_is_iq_or_k(w.type) && (n_in % 256) == 0))) {
             const int max_rows = (int) (ws.w16_cap / (size_t) n_in);
             if (max_rows > 0) {
-                if (!reuse_q || ws.x16_src != x || ws.x16_T != T || ws.x16_n_in != n_in) {
+                if (!reuse_q || ws.x16_is_bf16 || ws.x16_src != x || ws.x16_T != T || ws.x16_n_in != n_in) {
                     prep_x_f16_kernel<<<T, 256, 0, st>>>(x, x_stride, ws.x16, ws.x16_scale, n_in);
+                    ws.x16_is_bf16 = false;
                     ws.x16_src = x;
                     ws.x16_T = T;
                     ws.x16_n_in = n_in;
@@ -30875,6 +31020,17 @@ class cuda_backend final : public backend {
             launch_gemm(ws, mat, y_tmp, n_in, out, n_out, T, true, st);
             return;
         }
+#elif defined(MAYA_USE_SYCL)
+        if (sycl_bf16_gemm_ready(ws, T, n_in) && (mat.type == T_BF16 || mat.type == T_Q8_0)) {
+            rmsnorm_kernel<<<T, 256, 0, st>>>(x, nw, y_tmp, n_in, rms_eps_, reinterpret_cast<uint16_t *>(ws.x16));
+            NCCK(cudaGetLastError());
+            ws.x16_is_bf16 = true;
+            ws.x16_src     = y_tmp;
+            ws.x16_T       = T;
+            ws.x16_n_in    = n_in;
+            launch_gemm(ws, mat, y_tmp, n_in, out, n_out, T, true, st);
+            return;
+        }
 #endif
         launch_rmsnorm(x, nw, y_tmp, n_in, T, st);
         launch_gemm(ws, mat, y_tmp, n_in, out, n_out, T, false, st);
@@ -30983,6 +31139,22 @@ class cuda_backend final : public backend {
             return;
         }
 #endif
+#if defined(MAYA_USE_SYCL)
+        if (sycl_bf16_gemm_ready(ws, T, (int) E_) && sycl_bf16_gemm_ready(ws, T, width) &&
+            (up.type == T_BF16 || up.type == T_Q8_0) && (dn.type == T_BF16 || dn.type == T_Q8_0) &&
+            (width & 3) == 0) {
+            launch_gemm(ws, up, x, (int) E_, ws.buf_a, width, T, has_prepped_bf16(ws, x, T, (int) E_), st, /*relu2=*/false);
+            const int n4 = (T * width) >> 2;
+            clamped_relu2_to_bf16_kernel<<<grid_for(n4, 256), 256, 0, st>>>(
+                ws.buf_a, reinterpret_cast<uint16_t *>(ws.x16), n4, 16.0f);
+            ws.x16_is_bf16 = true;
+            ws.x16_src     = ws.buf_a;
+            ws.x16_T       = T;
+            ws.x16_n_in    = width;
+            launch_gemm(ws, dn, ws.buf_a, width, out, (int) E_, T, /*reuse_q=*/true, st);
+            return;
+        }
+#endif
         launch_gemm(ws, up, x, (int) E_, ws.buf_a, width, T, has_prepped_bf16(ws, x, T, (int) E_), st, /*relu2=*/true);
         launch_gemm(ws, dn, ws.buf_a, width, out, (int) E_, T, false, st);
     }
@@ -30992,9 +31164,21 @@ class cuda_backend final : public backend {
         layernorm_kernel<<<T, 256, 0, st>>>(x, w, b, y, n, ln_eps_);
         NCCK(cudaGetLastError());
     }
+    static bool sycl_bf16_gemm_ready(const Workspace & w, int T, int n_in) {
+#if defined(MAYA_USE_SYCL)
+        static const int bf16_gemm_env = env_flag("MAYA_NC_SYCL_BF16_GEMM");
+        return T > 8 && w.blas != nullptr && w.w16 != nullptr && w.x16 != nullptr &&
+               w.sycl_has_onemkl && bf16_gemm_env != 0 && (n_in % 32) == 0;
+#else
+        (void) w; (void) T; (void) n_in;
+        return false;
+#endif
+    }
     static bool has_prepped_bf16(const Workspace & w, const float * x, int T, int n_in) {
 #if defined(MAYA_USE_HIP)
         return w.x16_is_bf16 && w.x16_bf16_src == x && w.x16_bf16_T == T && w.x16_bf16_nin == n_in;
+#elif defined(MAYA_USE_SYCL)
+        return w.x16_is_bf16 && w.x16_src == x && w.x16_T == T && w.x16_n_in == n_in;
 #else
         (void) w; (void) x; (void) T; (void) n_in;
         return false;
@@ -31014,6 +31198,17 @@ class cuda_backend final : public backend {
         } else if (w.x16_bf16_src == out) {
             w.x16_is_bf16  = false;
             w.x16_bf16_src = nullptr;
+        }
+#elif defined(MAYA_USE_SYCL)
+        if (fill_bf16 && sycl_bf16_gemm_ready(w, T, (int) E_) && E_ <= 4096) {
+            bf16_out = reinterpret_cast<uint16_t *>(w.x16);
+            w.x16_is_bf16 = true;
+            w.x16_src     = out;
+            w.x16_T       = T;
+            w.x16_n_in    = (int) E_;
+        } else if (w.x16_src == out) {
+            w.x16_is_bf16 = false;
+            w.x16_src     = nullptr;
         }
 #else
         (void) fill_bf16;
@@ -31264,12 +31459,53 @@ class cuda_backend final : public backend {
         }
         if (!fused_ok) {
             const bool rq = (T <= 8 || T > 8);
-            launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, ch, T, has_prepped_bf16(w, w.x, T, (int) E_), st);
-            launch_gemm(w, l.wk, w.x, (int) E_, w.qkv + GdpD_, ch, T, rq, st);
-            launch_gemm(w, l.wv, w.x, (int) E_, w.qkv + GdpD_ + R_ * GdpD_, ch, T, rq, st);
-            launch_gemm(w, l.wgate, w.x, (int) E_, w.gate, (int) GdpV_, T, rq, st);
-            launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) G_, T, rq, st);
-            launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (G_ * R_), T, rq, st);
+#if defined(MAYA_USE_SYCL)
+            static const int batch_qkv_env = env_flag("MAYA_NC_SYCL_BATCH_QKV");
+            if (batch_qkv_env != 0 && sycl_bf16_gemm_ready(w, T, (int) E_) &&
+                l.wq.type == T_Q8_0 && l.wq.q8_q != nullptr &&
+                l.wk.type == T_Q8_0 && l.wk.q8_q != nullptr &&
+                l.wv.type == T_Q8_0 && l.wv.q8_q != nullptr &&
+                (int) l.wq.n_out == (int) GdpD_ &&
+                (int) l.wk.n_out == (int) (R_ * GdpD_) &&
+                (int) l.wv.n_out == ch - (int) GdpD_ - (int) (R_ * GdpD_) &&
+                (size_t) ch * (size_t) E_ <= w.w16_cap) {
+                if (!has_prepped_bf16(w, w.x, T, (int) E_)) {
+                    prep_x_bf16_kernel<<<T, 256, 0, st>>>(w.x, (int) E_, reinterpret_cast<uint16_t *>(w.x16), (int) E_);
+                    w.x16_is_bf16 = true;
+                    w.x16_src     = w.x;
+                    w.x16_T       = T;
+                    w.x16_n_in    = (int) E_;
+                }
+                const size_t nb = (size_t) ((int) E_ >> 5);
+                uint16_t * w16_u = reinterpret_cast<uint16_t *>(w.w16);
+                dequant_q8_0_packed_to_bf16_kernel<<<grid_for((int) ((size_t) l.wq.n_out * nb), 256), 256, 0, st>>>(
+                    l.wq.q8_q, l.wq.q8_d, w16_u, 0, (int) l.wq.n_out, (int) E_);
+                dequant_q8_0_packed_to_bf16_kernel<<<grid_for((int) ((size_t) l.wk.n_out * nb), 256), 256, 0, st>>>(
+                    l.wk.q8_q, l.wk.q8_d, w16_u + (size_t) GdpD_ * (size_t) E_, 0, (int) l.wk.n_out, (int) E_);
+                dequant_q8_0_packed_to_bf16_kernel<<<grid_for((int) ((size_t) l.wv.n_out * nb), 256), 256, 0, st>>>(
+                    l.wv.q8_q, l.wv.q8_d, w16_u + (size_t) (GdpD_ + R_ * GdpD_) * (size_t) E_, 0, (int) l.wv.n_out, (int) E_);
+                if (cublasSetStream(w.blas, st) != CUBLAS_STATUS_SUCCESS) {
+                    throw error("cuda backend: cublasSetStream failed");
+                }
+                const float alpha = 1.0f, beta = 0.0f;
+                if (cublasGemmEx(w.blas, CUBLAS_OP_T, CUBLAS_OP_N, ch, T, (int) E_, &alpha,
+                                 w.w16, CUDA_R_16BF, (int) E_, w.x16, CUDA_R_16BF, (int) E_, &beta,
+                                 w.qkv, CUDA_R_32F, ch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                    throw error("cuda backend: cublasGemmEx batched QKV failed");
+                }
+                launch_gemm(w, l.wgate, w.x, (int) E_, w.gate, (int) GdpV_, T, true, st);
+                launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) G_, T, true, st);
+                launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (G_ * R_), T, true, st);
+            } else
+#endif
+            {
+                launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, ch, T, has_prepped_bf16(w, w.x, T, (int) E_), st);
+                launch_gemm(w, l.wk, w.x, (int) E_, w.qkv + GdpD_, ch, T, rq, st);
+                launch_gemm(w, l.wv, w.x, (int) E_, w.qkv + GdpD_ + R_ * GdpD_, ch, T, rq, st);
+                launch_gemm(w, l.wgate, w.x, (int) E_, w.gate, (int) GdpV_, T, rq, st);
+                launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) G_, T, rq, st);
+                launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (G_ * R_), T, rq, st);
+            }
         }
         const auto & vw = vw_gdp_[(size_t) l.gdp_index];
         if (K_ == 128 && Vh_ <= 64) {
@@ -31296,7 +31532,13 @@ class cuda_backend final : public backend {
             const bool   use_ozaki   = false;
             const bool   use_ozaki16 = false;
 #endif
+#if defined(MAYA_USE_SYCL)
+            static const int sycl_gdp_xmx_wave_env = env_flag("MAYA_NC_SYCL_GDP_XMX");
+            const bool use_sycl_gdp_xmx = (Vh_ == 64 && w.sycl_xmx_ok && sycl_gdp_xmx_wave_env != 0);
+            const size_t blk_fl = use_sycl_gdp_xmx ? 10656u : kGdpWyBlkFloats;
+#else
             const size_t blk_fl  = use_tc ? kGdpWyTcBlkFloats : kGdpWyBlkFloats;
+#endif
             // Scale wave size inversely with local head count G_ so discrete GPUs saturate SMs while staying ~16 MiB L2-hot
             const int    auto_wv = w.integrated ? 4 : std::max<int>(gdp_wy_wave_,
                 (G_ > 0) ? (int) std::min<size_t>(128u, (4194304u) / ((size_t) G_ * blk_fl)) : gdp_wy_wave_);
@@ -31408,6 +31650,15 @@ class cuda_backend final : public backend {
             w.x16_bf16_src = w.onorm;
             w.x16_bf16_T   = T;
             w.x16_bf16_nin = (int) GdpV_;
+        } else
+#elif defined(MAYA_USE_SYCL)
+        if (Vh_ == 64 && sycl_bf16_gemm_ready(w, T, (int) GdpV_) && (l.wo.type == T_BF16 || l.wo.type == T_Q8_0)) {
+            gated_rmsnorm_fast64_kernel<<<grid_for(T * (int) G_, 8), 256, 0, st>>>(
+                w.o_all, w.gate, l.ssm_norm, w.onorm, rms_eps_, (int) G_, T, reinterpret_cast<uint16_t *>(w.x16));
+            w.x16_is_bf16 = true;
+            w.x16_src     = w.onorm;
+            w.x16_T       = T;
+            w.x16_n_in    = (int) GdpV_;
         } else
 #endif
         if (Vh_ == 64) {
@@ -31544,8 +31795,19 @@ class cuda_backend final : public backend {
             const int n_pairs = T * (int) k_;
             const int cap_u   = (max_owned > 0 && max_owned < (int) n_exp_) ? max_owned : (int) n_exp_;
             const int max_u   = std::min<int>(cap_u, n_pairs);
+#if defined(MAYA_USE_SYCL)
+            const bool sycl_exl3_tile = is_exl3_type(up_m.type) && is_exl3_type(dn_m.type) &&
+                                        (L_ % 128) == 0 && (Fx_ % 128) == 0 &&
+                                        n_pairs >= 256 && w.moe_tile_u != nullptr && w.moe_tile_c0 != nullptr && w.moe_n_tiles != nullptr;
+            moe_group_kernel<<<1, 256, 0, st>>>(ids_d, n_pairs, (int) n_exp_,
+                                                w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, up_tbl,
+                                                sycl_exl3_tile ? w.moe_tile_u : nullptr,
+                                                sycl_exl3_tile ? w.moe_tile_c0 : nullptr,
+                                                sycl_exl3_tile ? w.moe_n_tiles : nullptr, 32);
+#else
             moe_group_kernel<<<1, 256, 0, st>>>(ids_d, n_pairs, (int) n_exp_,
                                                 w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, up_tbl);
+#endif
             NCCK(cudaGetLastError());
 #if defined(MAYA_USE_HIP)
             const bool up_wmma_ok = (up_m.type == T_MXFP4 || iq_gpu_wmma_supported(up_m.type));
@@ -31634,25 +31896,30 @@ class cuda_backend final : public backend {
                     (L_ % 128) == 0 && (Fx_ % 128) == 0) {
                     sycl::queue & sq = ::maya::sycl_compat::queue_of(st);
                     const int max_tiles = max_u + n_pairs / 32 + 1;
-                    const bool use_tile = (n_pairs >= 256 && w.moe_tile_u != nullptr && w.moe_tile_c0 != nullptr && w.moe_n_tiles != nullptr);
-                    if (use_tile) {
-                        moe_group_kernel<<<1, 256, 0, st>>>(ids_d, n_pairs, (int) n_exp_,
-                                                            w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, up_tbl,
-                                                            w.moe_tile_u, w.moe_tile_c0, w.moe_n_tiles, 32);
-                        NCCK(cudaGetLastError());
-                    }
+                    const bool use_tile = sycl_exl3_tile;
+                    static const bool fuse_up_dn_env = (env_flag("MAYA_NC_EXL3_FUSE_UP_DN") != 0);
+                    const size_t dn_xq_b = ((size_t) n_pairs * (size_t) Fx_ + 255u) & ~size_t(255u);
+                    const size_t dn_xs_b = (size_t) (Fx_ >> 7) * (size_t) n_pairs * sizeof(float);
+                    const size_t exp_up_cap_b = (size_t) n_pairs * (size_t) Fx_ * sizeof(float);
+                    const bool fuse_up_dn = fuse_up_dn_env && use_tile && (dn_m.exl3_su != nullptr) &&
+                                            (w.exp_up != nullptr) && (dn_xq_b + dn_xs_b <= exp_up_cap_b) &&
+                                            (w.w16 != nullptr && w.w16_cap * sizeof(__half) >= ((size_t) n_pairs * (size_t) L_ + 255u) + (size_t)(L_ >> 7) * (size_t) n_pairs * sizeof(float));
+                    int32_t * dn_xq_d = fuse_up_dn ? reinterpret_cast<int32_t *>(w.exp_up) : nullptr;
+                    float *   dn_xs_d = fuse_up_dn ? reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(w.exp_up) + dn_xq_b) : nullptr;
                     nc_sycl_exl3::launch_exl3_moe_up_grouped(sq, up_m.type, up_m.d, up_tbl, up_m.expert_stride,
                         up_m.exl3_su, up_m.exl3_svh, (int) L_, (int) Fx_, (int) k_,
                         w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, max_u,
                         latent_d, w.exp_up, w.w16, w.w16_cap * sizeof(__half), T * (int) k_,
                         use_tile ? w.moe_tile_u : nullptr, use_tile ? w.moe_tile_c0 : nullptr,
-                        use_tile ? w.moe_n_tiles : nullptr, use_tile ? max_tiles : 0);
+                        use_tile ? w.moe_n_tiles : nullptr, use_tile ? max_tiles : 0,
+                        fuse_up_dn ? dn_m.exl3_su : nullptr, dn_xq_d, dn_xs_d);
                     nc_sycl_exl3::launch_exl3_moe_down_grouped(sq, dn_m.type, dn_m.d, dn_tbl, dn_m.expert_stride,
                         dn_m.exl3_su, dn_m.exl3_svh, (int) Fx_, (int) L_,
                         w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, max_u,
                         wts_d, w.exp_up, dn_slot_out, w.w16, w.w16_cap * sizeof(__half), T * (int) k_,
                         use_tile ? w.moe_tile_u : nullptr, use_tile ? w.moe_tile_c0 : nullptr,
-                        use_tile ? w.moe_n_tiles : nullptr, use_tile ? max_tiles : 0);
+                        use_tile ? w.moe_n_tiles : nullptr, use_tile ? max_tiles : 0,
+                        dn_xq_d, dn_xs_d);
                 } else if (fp32_moe_env != 0 && up_m.type == T_MXFP4 && dn_m.type == T_MXFP4 &&
                     (L_ % 32) == 0 && (Fx_ % 32) == 0) {
                     sycl::queue & sq = ::maya::sycl_compat::queue_of(st);
@@ -34210,6 +34477,14 @@ class cuda_backend final : public backend {
             launch_bf16_up_down_pair(w, l.ffn_up_shexp, l.ffn_down_shexp, w.ffn_in, w.ffn_out, (int) Fx_, T, st);
             shexp_done = true;
         }
+#elif defined(MAYA_USE_SYCL)
+        if (!prefill_early && !l.has_host_stage &&
+            !(cpu_moe_ && l.n_ram > 0 && l.ram_n_parts > 0 && !moe_cpu_pool_ptrs_.empty() &&
+              (L_ % 32) == 0 && (Fx_ % 32) == 0 && (cpu_moe_max_t_ <= 0 || T <= cpu_moe_max_t_)) &&
+            has_prepped_bf16(w, w.ffn_in, T, (int) E_)) {
+            launch_bf16_up_down_pair(w, l.ffn_up_shexp, l.ffn_down_shexp, w.ffn_in, w.ffn_out, (int) Fx_, T, st);
+            shexp_done = true;
+        }
 #endif
         bool fused_rl = false;
         if (!prefill_early) {
@@ -36015,8 +36290,36 @@ class cuda_backend final : public backend {
                     launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, reuse_sc, st);
                 }
             }
+#if defined(MAYA_USE_SYCL)
+            const bool fuse_red_norm = sycl_bf16_gemm_ready(w, T, (int) L_) &&
+                                       (l.ffn_latent_up.type == T_BF16 || l.ffn_latent_up.type == T_Q8_0) &&
+                                       l.up_table_d == nullptr && L_ <= 4096 && (L_ & 3) == 0;
+            launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.up_table_d, l.dn_table_d,
+                                    w, w.latent, w.router_ids, w.router_wts,
+                                    fuse_red_norm ? w.buf_a : w.routed, T, st, 0, lat_bf16,
+                                    nullptr, nullptr, /*skip_reduce=*/fuse_red_norm);
+            if (fuse_red_norm) {
+                moe_down_reduce_rmsnorm_bf16_kernel<<<T, 256, (size_t) L_ * sizeof(float), st>>>(
+                    w.buf_a, l.ffn_routed_norm, reinterpret_cast<uint16_t *>(w.x16), (int) L_, (int) k_, rms_eps_);
+                NCCK(cudaGetLastError());
+                w.x16_is_bf16 = true;
+                w.x16_src     = w.routed_norm;
+                w.x16_T       = T;
+                w.x16_n_in    = (int) L_;
+                launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, T, true, st);
+                if (!shexp_done) {
+                    launch_bf16_up_down_pair(w, l.ffn_up_shexp, l.ffn_down_shexp, w.ffn_in, w.ffn_out, (int) Fx_, T, st);
+                }
+                if (combine_add) {
+                    add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, st>>>(w.ffn_out, w.routed_out, T * (int) E_);
+                    NCCK(cudaGetLastError());
+                }
+                return;
+            }
+#else
             launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.up_table_d, l.dn_table_d,
                                     w, w.latent, w.router_ids, w.router_wts, w.routed, T, st, 0, lat_bf16);
+#endif
         } else if (!moe_reduced) {
             moe_down_reduce_kernel<<<dim3((unsigned) grid_for((int) L_, 256), (unsigned) T, 1), 256, 0, st>>>(
                 w.buf_a, w.routed, (int) L_, (int) k_);
@@ -36653,6 +36956,30 @@ class cuda_backend final : public backend {
                 w.x16_is_bf16  = false;
                 w.x16_bf16_src = nullptr;
             }
+#elif defined(MAYA_USE_SYCL)
+            const bool want0 = (!early_sc && (l.wq.type == T_BF16 || l.wq.type == T_Q8_0));
+            const bool want1 = (early_sc && (l.ffn_gate_inp.type == T_BF16 || l.ffn_gate_inp.type == T_Q8_0));
+            if (sycl_bf16_gemm_ready(w, T, (int) E_)) {
+                if (want0) {
+                    bf16_0 = reinterpret_cast<uint16_t *>(w.x16);
+                    w.x16_is_bf16 = true;
+                    w.x16_src     = w.x;
+                    w.x16_T       = T;
+                    w.x16_n_in    = (int) E_;
+                } else if (want1) {
+                    bf16_1 = reinterpret_cast<uint16_t *>(w.x16);
+                    w.x16_is_bf16 = true;
+                    w.x16_src     = w.shortcut;
+                    w.x16_T       = T;
+                    w.x16_n_in    = (int) E_;
+                } else if (w.x16_src == w.x || w.x16_src == w.shortcut) {
+                    w.x16_is_bf16 = false;
+                    w.x16_src     = nullptr;
+                }
+            } else if (w.x16_src == w.x || w.x16_src == w.shortcut) {
+                w.x16_is_bf16 = false;
+                w.x16_src     = nullptr;
+            }
 #endif
             wide_read_rmsnorm2_kernel<<<T, 256, (size_t) (2 * E_) * sizeof(float), st>>>(
                 w.streams, l.hc_attn_read, l.attn_norm, w.x,
@@ -36724,6 +37051,17 @@ class cuda_backend final : public backend {
                 } else if (w.x16_bf16_src == w.ffn_in) {
                     w.x16_is_bf16  = false;
                     w.x16_bf16_src = nullptr;
+                }
+#elif defined(MAYA_USE_SYCL)
+                if (ffn_bf16 && sycl_bf16_gemm_ready(w, T, (int) E_)) {
+                    bf16_out = reinterpret_cast<uint16_t *>(w.x16);
+                    w.x16_is_bf16 = true;
+                    w.x16_src     = w.ffn_in;
+                    w.x16_T       = T;
+                    w.x16_n_in    = (int) E_;
+                } else if (w.x16_src == w.ffn_in) {
+                    w.x16_is_bf16 = false;
+                    w.x16_src     = nullptr;
                 }
 #endif
                 wide_write_read_rmsnorm_kernel<<<T, 256, (size_t) E_ * sizeof(float), st>>>(
